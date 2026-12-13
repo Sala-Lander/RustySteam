@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/steam-protos"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.75"
+
+# Shared versions for crates that will be added in later phases
+# (CM networking, auth, downloads, UI). Kept pinned here so every
+# crate in the workspace stays on the same version.
+[workspace.dependencies]
+prost = "0.13"
+prost-types = "0.13"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+thiserror = "2"
+anyhow = "1"
