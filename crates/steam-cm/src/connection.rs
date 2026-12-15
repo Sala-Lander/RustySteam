@@ -4,15 +4,19 @@
 
 use std::net::SocketAddr;
 
+use prost::Message;
+use steam_protos::CMsgProtoBufHeader;
 use thiserror::Error;
 use tokio::net::TcpStream;
 
 use crate::emsg::{
     K_EMSG_CHANNEL_ENCRYPT_REQUEST, K_EMSG_CHANNEL_ENCRYPT_RESPONSE, K_EMSG_CHANNEL_ENCRYPT_RESULT,
+    K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED, K_EMSG_SERVICE_METHOD_RESPONSE,
 };
 use crate::framing::{self, FramingError};
 use crate::handshake_messages::{ChannelEncryptRequest, ChannelEncryptResponse, ChannelEncryptResult};
 use crate::header::MsgHeader;
+use crate::proto_envelope::{self, EnvelopeError};
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -44,6 +48,7 @@ pub struct CmConnection {
     /// (`k_EUniversePublic` for the real Steam network). Callers building
     /// CMsgClientLogon et al. in a later phase need this.
     pub universe: u32,
+    next_job_id: u64,
 }
 
 impl std::fmt::Debug for CmConnection {
@@ -101,6 +106,7 @@ impl CmConnection {
             stream,
             session_key: session.plaintext,
             universe: request.universe,
+            next_job_id: 1,
         })
     }
 
@@ -115,6 +121,71 @@ impl CmConnection {
         let ciphertext = framing::read_packet(&mut self.stream).await?;
         Ok(steam_crypto::decrypt(&ciphertext, &self.session_key)?)
     }
+
+    /// Call a "service method" that doesn't require an established login
+    /// session - the mechanism the whole credentials/Steam Guard auth flow
+    /// rides on (`job_name` looks like `"Authentication.BeginAuthSessionViaCredentials#1"`,
+    /// matching the `service`/`rpc` names in the relevant `.proto` file).
+    ///
+    /// Blocks until the matching reply arrives, identified by `jobid_target`
+    /// echoing back the job id this call sent. Any other message received in
+    /// the meantime is currently dropped - fine while all we're doing is
+    /// this call-and-wait-for-one-reply pattern, but a client juggling
+    /// several concurrent jobs or unsolicited server pushes will need a
+    /// proper dispatcher in a later phase.
+    pub async fn call_service_method_unauthed<Req, Resp>(
+        &mut self,
+        job_name: &str,
+        request: &Req,
+    ) -> Result<Resp, ServiceMethodError>
+    where
+        Req: Message,
+        Resp: Message + Default,
+    {
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+
+        let header = CMsgProtoBufHeader {
+            jobid_source: Some(job_id),
+            target_job_name: Some(job_name.to_string()),
+            realm: Some(1),
+            steamid: Some(0),
+            ..Default::default()
+        };
+
+        let body = request.encode_to_vec();
+        let packet = proto_envelope::encode(
+            K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED,
+            &header,
+            &body,
+        );
+        self.send_encrypted(&packet).await?;
+
+        loop {
+            let payload = self.recv_decrypted().await?;
+            let envelope = proto_envelope::decode(&payload)?;
+
+            if envelope.header.jobid_target != Some(job_id) {
+                // Not our reply (or a message with no job id at all) - keep
+                // waiting for the one we're actually after.
+                continue;
+            }
+            if envelope.emsg != K_EMSG_SERVICE_METHOD_RESPONSE {
+                return Err(ServiceMethodError::UnexpectedReply { got: envelope.emsg });
+            }
+
+            let eresult = envelope.header.eresult.unwrap_or(crate::emsg::K_ERESULT_OK as i32);
+            if eresult != crate::emsg::K_ERESULT_OK as i32 {
+                return Err(ServiceMethodError::Failed {
+                    job_name: job_name.to_string(),
+                    eresult,
+                    error_message: envelope.header.error_message.clone(),
+                });
+            }
+
+            return Ok(Resp::decode(envelope.body)?);
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -123,4 +194,24 @@ pub enum RecvError {
     Framing(#[from] FramingError),
     #[error(transparent)]
     Decrypt(#[from] steam_crypto::symmetric::SymmetricError),
+}
+
+#[derive(Debug, Error)]
+pub enum ServiceMethodError {
+    #[error(transparent)]
+    Send(#[from] FramingError),
+    #[error(transparent)]
+    Recv(#[from] RecvError),
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError),
+    #[error("server replied with EMsg {got}, expected ServiceMethodResponse ({K_EMSG_SERVICE_METHOD_RESPONSE})")]
+    UnexpectedReply { got: u32 },
+    #[error("{job_name} failed: EResult {eresult}{}", error_message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default())]
+    Failed {
+        job_name: String,
+        eresult: i32,
+        error_message: Option<String>,
+    },
+    #[error("decoding the response failed: {0}")]
+    Decode(#[from] prost::DecodeError),
 }

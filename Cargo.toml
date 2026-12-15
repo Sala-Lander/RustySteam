@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/steam-protos", "crates/steam-crypto", "crates/steam-cm"]
+members = [
+    "crates/steam-protos",
+    "crates/steam-crypto",
+    "crates/steam-cm",
+    "crates/steam-auth",
+]
 
 [workspace.package]
 edition = "2021"

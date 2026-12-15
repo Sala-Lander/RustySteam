@@ -1,0 +1,109 @@
+//! The envelope every CM message uses once the channel is encrypted:
+//! `[emsg|PROTO_MASK (4 bytes LE)] [header_len (4 bytes LE)] [CMsgProtoBufHeader bytes] [body bytes]`.
+//!
+//! This is distinct from the plain 20-byte [`crate::header::MsgHeader`] used
+//! only for the three pre-encryption handshake messages.
+
+use prost::Message;
+use steam_protos::CMsgProtoBufHeader;
+use thiserror::Error;
+
+use crate::emsg::PROTO_MASK;
+
+const PREFIX_LEN: usize = 8;
+
+#[derive(Debug, Error)]
+pub enum EnvelopeError {
+    #[error("message is only {got} bytes, need at least the {PREFIX_LEN}-byte prefix")]
+    TooShortForPrefix { got: usize },
+    #[error("message type 0x{kind:08x} does not have the protobuf flag (0x{PROTO_MASK:08x}) set")]
+    NotProtobuf { kind: u32 },
+    #[error("header_len {header_len} exceeds the message's remaining {remaining} bytes")]
+    HeaderOverrun { header_len: usize, remaining: usize },
+    #[error("decoding CMsgProtoBufHeader failed: {0}")]
+    HeaderDecode(#[from] prost::DecodeError),
+}
+
+/// Encode `body` (already protobuf-serialized) wrapped in `header` and
+/// tagged with `emsg` (without the protobuf flag - this function sets it).
+pub fn encode(emsg: u32, header: &CMsgProtoBufHeader, body: &[u8]) -> Vec<u8> {
+    let header_bytes = header.encode_to_vec();
+    let kind = emsg | PROTO_MASK;
+
+    let mut out = Vec::with_capacity(PREFIX_LEN + header_bytes.len() + body.len());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A decoded envelope: the EMsg (protobuf flag stripped), the header, and
+/// the remaining raw body bytes (not yet decoded into a concrete message -
+/// the caller knows, from the EMsg/job id, which type that should be).
+#[derive(Debug)]
+pub struct DecodedEnvelope<'a> {
+    pub emsg: u32,
+    pub header: CMsgProtoBufHeader,
+    pub body: &'a [u8],
+}
+
+pub fn decode(payload: &[u8]) -> Result<DecodedEnvelope<'_>, EnvelopeError> {
+    if payload.len() < PREFIX_LEN {
+        return Err(EnvelopeError::TooShortForPrefix { got: payload.len() });
+    }
+    let kind = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    if kind & PROTO_MASK == 0 {
+        return Err(EnvelopeError::NotProtobuf { kind });
+    }
+    let emsg = kind & !PROTO_MASK;
+
+    let header_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let remaining = payload.len() - PREFIX_LEN;
+    if header_len > remaining {
+        return Err(EnvelopeError::HeaderOverrun { header_len, remaining });
+    }
+
+    let header_bytes = &payload[PREFIX_LEN..PREFIX_LEN + header_len];
+    let header = CMsgProtoBufHeader::decode(header_bytes)?;
+    let body = &payload[PREFIX_LEN + header_len..];
+
+    Ok(DecodedEnvelope { emsg, header, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_header_and_body() {
+        let header = CMsgProtoBufHeader {
+            jobid_source: Some(42),
+            target_job_name: Some("Authentication.BeginAuthSessionViaCredentials#1".into()),
+            ..Default::default()
+        };
+
+        let body = b"pretend this is a serialized request".to_vec();
+        let packet = encode(crate::emsg::K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED, &header, &body);
+
+        let decoded = decode(&packet).unwrap();
+        assert_eq!(
+            decoded.emsg,
+            crate::emsg::K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED
+        );
+        assert_eq!(decoded.header.jobid_source, Some(42));
+        assert_eq!(
+            decoded.header.target_job_name.as_deref(),
+            Some("Authentication.BeginAuthSessionViaCredentials#1")
+        );
+        assert_eq!(decoded.body, body.as_slice());
+    }
+
+    #[test]
+    fn rejects_non_protobuf_kind() {
+        let mut packet = vec![0u8; 8];
+        packet[0..4].copy_from_slice(&crate::emsg::K_EMSG_CHANNEL_ENCRYPT_REQUEST.to_le_bytes());
+        let err = decode(&packet).unwrap_err();
+        assert!(matches!(err, EnvelopeError::NotProtobuf { .. }));
+    }
+}

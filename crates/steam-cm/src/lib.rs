@@ -8,6 +8,7 @@ pub mod emsg;
 pub mod framing;
 pub mod handshake_messages;
 pub mod header;
+pub mod proto_envelope;
 
 pub use cm_list::discover_cm_servers;
-pub use connection::{CmConnection, ConnectError};
+pub use connection::{CmConnection, ConnectError, ServiceMethodError};
