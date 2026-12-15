@@ -110,6 +110,15 @@ impl CmConnection {
         })
     }
 
+    /// Hand out a fresh job id, unique for the lifetime of this connection.
+    /// Used by callers (steam-session) that need to correlate requests and
+    /// replies for message pairs this crate doesn't know about itself.
+    pub fn next_job_id(&mut self) -> u64 {
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        id
+    }
+
     /// Encrypt `payload` and send it as one framed packet.
     pub async fn send_encrypted(&mut self, payload: &[u8]) -> Result<(), FramingError> {
         let ciphertext = steam_crypto::encrypt(payload, &self.session_key);

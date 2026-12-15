@@ -11,4 +11,4 @@ pub mod header;
 pub mod proto_envelope;
 
 pub use cm_list::discover_cm_servers;
-pub use connection::{CmConnection, ConnectError, ServiceMethodError};
+pub use connection::{CmConnection, ConnectError, RecvError, ServiceMethodError};

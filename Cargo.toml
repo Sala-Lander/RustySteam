@@ -5,6 +5,7 @@ members = [
     "crates/steam-crypto",
     "crates/steam-cm",
     "crates/steam-auth",
+    "crates/steam-session",
 ]
 
 [workspace.package]

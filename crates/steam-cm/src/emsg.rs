@@ -19,10 +19,24 @@ pub const K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED: u32 = 9804;
 /// The server's reply to a service-method call, correlated back to the
 /// request via `jobid_target == jobid_source`.
 pub const K_EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
-/// A batch of other messages gzipped together. Not yet handled by this
-/// crate - `proto_envelope::decode` errors out cleanly if it ever shows up,
-/// rather than silently misinterpreting it as something else.
+/// The authenticated sibling of [`K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED`],
+/// used once a CM session is logged on (steam-session).
+pub const K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
+/// A batch of other messages gzipped (or just concatenated) together.
+/// Unwrapped by steam-session, not by this crate.
 pub const K_EMSG_MULTI: u32 = 1;
+/// Log on to an existing CM connection with a Steam account (steam-session).
+pub const K_EMSG_CLIENT_LOGON: u32 = 5514;
+/// The server's reply to [`K_EMSG_CLIENT_LOGON`].
+pub const K_EMSG_CLIENT_LOGON_RESPONSE: u32 = 751;
+/// Sent by the server after a successful logon, listing owned packages.
+pub const K_EMSG_CLIENT_LICENSE_LIST: u32 = 780;
+/// Request/response pair for fetching a depot's AES decryption key.
+pub const K_EMSG_CLIENT_GET_DEPOT_DECRYPTION_KEY: u32 = 5438;
+pub const K_EMSG_CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE: u32 = 5439;
+/// Request/response pair for fetching app/package metadata (PICS).
+pub const K_EMSG_CLIENT_PICS_PRODUCT_INFO_REQUEST: u32 = 8903;
+pub const K_EMSG_CLIENT_PICS_PRODUCT_INFO_RESPONSE: u32 = 8904;
 
 /// High bit of the message-type field: set on every message once the
 /// channel is encrypted, to mark it as using the protobuf header.
