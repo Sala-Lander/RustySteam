@@ -1,0 +1,24 @@
+[package]
+name = "steam-content"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The content system: CDN server directory, manifest request codes/CDN auth tokens, depot decryption keys, PICS app info, and downloading+decrypting+decompressing+verifying manifests and depot chunks."
+publish = false
+
+[dependencies]
+steam-session = { path = "../steam-session" }
+steam-cm = { path = "../steam-cm" }
+steam-protos = { path = "../steam-protos" }
+steam-crypto = { path = "../steam-crypto" }
+steam-vdf = { path = "../steam-vdf" }
+prost = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { workspace = true }
+zip = { workspace = true }
+lzma-rs = { workspace = true }
+zstd = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }

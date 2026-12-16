@@ -6,6 +6,8 @@ members = [
     "crates/steam-cm",
     "crates/steam-auth",
     "crates/steam-session",
+    "crates/steam-vdf",
+    "crates/steam-content",
 ]
 
 [workspace.package]
@@ -23,3 +25,11 @@ bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 thiserror = "2"
 anyhow = "1"
+
+# Phase 4 (content system / downloads) additions.
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+lzma-rs = "0.3"
+zstd = "0.13"
+base64 = "0.22"
+hex = "0.4"
