@@ -8,6 +8,7 @@ members = [
     "crates/steam-session",
     "crates/steam-vdf",
     "crates/steam-content",
+    "crates/steam-cli",
 ]
 
 [workspace.package]
@@ -33,3 +34,4 @@ lzma-rs = "0.3"
 zstd = "0.13"
 base64 = "0.22"
 hex = "0.4"
+rpassword = "7"
