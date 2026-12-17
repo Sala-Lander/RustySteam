@@ -1,7 +1,10 @@
 //! A small interactive smoke-test CLI, not a library: logs in against the
 //! real Steam network with a username/password/Steam Guard code
 //! (`steam-auth` + `steam-session`), prints whatever owned packages come
-//! back, and fetches one app's PICS info (`steam-content`).
+//! back, fetches one app's PICS info (`steam-content`), optionally
+//! installs one of its depots (`steam-install`), and - phase 6 - can then
+//! launch the installed app (`steam-launch`): parse its `config.launch`
+//! entries, pick the Windows one, and spawn the process.
 //!
 //! Run it with `cargo run -p steam-cli` and follow the prompts. Everything
 //! here is a thin, deliberately unpolished wrapper around the library
@@ -96,11 +99,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!("\n[5/6] PICS-info voor app {app_id}...");
+    println!("\n[5/5] PICS-info voor app {app_id} (installatie en launch volgen optioneel hierna)...");
     let app_info = print_app_info(&mut session, app_id).await;
 
     if let Some(app_info) = app_info {
-        maybe_install_depot(&mut session, app_id, &app_info).await;
+        let installed_dir = maybe_install_depot(&mut session, app_id, &app_info).await;
+        maybe_launch_app(app_id, &app_info, installed_dir.as_deref());
     }
 
     println!("\nKlaar.");
@@ -271,28 +275,36 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<st
 /// an older manifest yet) - that path is already covered by
 /// `steam-install`'s own unit tests; wiring up a real previous-manifest
 /// diff from the CLI is left for later.
-async fn maybe_install_depot(session: &mut LoggedOnSession, app_id: u32, app_info: &steam_content::AppInfo) {
+async fn maybe_install_depot(
+    session: &mut LoggedOnSession,
+    app_id: u32,
+    app_info: &steam_content::AppInfo,
+) -> Option<std::path::PathBuf> {
     let answer = prompt("\nEen depot downloaden en installeren? (j/N): ").unwrap_or_default();
     if !answer.eq_ignore_ascii_case("j") {
-        return;
+        return None;
     }
 
     let depot_id: u32 = match prompt("Depot-ID: ").ok().and_then(|s| s.parse().ok()) {
         Some(id) => id,
         None => {
             println!("  ongeldige depot-ID.");
-            return;
+            return None;
         }
     };
     let install_dir = prompt("Installatiemap: ").unwrap_or_default();
     if install_dir.is_empty() {
         println!("  geen map opgegeven, installatie overgeslagen.");
-        return;
+        return None;
     }
     let install_dir = std::path::PathBuf::from(install_dir);
 
-    if let Err(e) = install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
-        println!("  installatie mislukt: {e:#}");
+    match install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
+        Ok(()) => Some(install_dir),
+        Err(e) => {
+            println!("  installatie mislukt: {e:#}");
+            None
+        }
     }
 }
 
@@ -394,4 +406,78 @@ async fn install_depot_from_cdn(
         println!("  waarschuwing: {warning}");
     }
     Ok(())
+}
+
+/// Offer to launch the app - phase 6. Parses `config.launch`, picks the
+/// default Windows/x64 entry (`steam-launch`'s own selection logic - see
+/// that crate's docs for how it chooses among alternates/architectures),
+/// and spawns it. `installed_dir_hint` is the directory `maybe_install_depot`
+/// just installed to in this same run, if any, offered as the default so
+/// the common "install then launch in one go" flow doesn't ask twice; the
+/// user can still type a different directory (e.g. launching something
+/// installed in an earlier run of this CLI).
+///
+/// This genuinely spawns a process - on a machine that actually has the
+/// game installed at that path, running `steam-cli` with this answered
+/// "j" will start the real game. On a dev machine without the game (or on
+/// this project's own Linux dev sandbox, where a Windows .exe can't run at
+/// all), the spawn will simply fail and print why - that's expected, not
+/// a bug in this step.
+fn maybe_launch_app(app_id: u32, app_info: &steam_content::AppInfo, installed_dir_hint: Option<&Path>) {
+    let answer = prompt("\nDe app launchen? (j/N): ").unwrap_or_default();
+    if !answer.eq_ignore_ascii_case("j") {
+        return;
+    }
+
+    let default_label = installed_dir_hint
+        .map(|p| format!(" [{}]", p.display()))
+        .unwrap_or_default();
+    let typed = prompt(&format!("Installatiemap{default_label}: ")).unwrap_or_default();
+    let install_dir = if typed.is_empty() {
+        match installed_dir_hint {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                println!("  geen map opgegeven, launch overgeslagen.");
+                return;
+            }
+        }
+    } else {
+        std::path::PathBuf::from(typed)
+    };
+
+    let plan = match steam_launch::plan_launch(
+        app_info,
+        &install_dir,
+        app_id,
+        &steam_launch::Target::WINDOWS_X64,
+        true,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            println!("  launch-plan maken is mislukt: {e}");
+            return;
+        }
+    };
+
+    for warning in &plan.warnings {
+        println!("  waarschuwing: {warning}");
+    }
+    println!(
+        "  entry {}: {}{}",
+        plan.entry.index,
+        plan.command.executable_path.display(),
+        plan
+            .entry
+            .description
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default()
+    );
+    println!("  werkmap: {}", plan.command.working_dir.display());
+
+    let mut command = plan.command.command;
+    match command.spawn() {
+        Ok(child) => println!("  gestart (pid {}).", child.id()),
+        Err(e) => println!("  starten is mislukt: {e}"),
+    }
 }

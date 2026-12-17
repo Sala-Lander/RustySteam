@@ -9,6 +9,7 @@ members = [
     "crates/steam-vdf",
     "crates/steam-content",
     "crates/steam-install",
+    "crates/steam-launch",
     "crates/steam-cli",
 ]
 
@@ -36,3 +37,9 @@ zstd = "0.13"
 base64 = "0.22"
 hex = "0.4"
 rpassword = "7"
+
+# Phase 6 (game launching) addition - POSIX shell-style word splitting for
+# a launch entry's free-form "arguments" string (handles quoted substrings
+# with spaces, e.g. `-foo "some path"`), which a naive `split_whitespace`
+# would break on.
+shlex = "1"

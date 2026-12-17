@@ -18,6 +18,7 @@ steam-session = { path = "../steam-session" }
 steam-content = { path = "../steam-content" }
 steam-protos = { path = "../steam-protos" }
 steam-install = { path = "../steam-install" }
+steam-launch = { path = "../steam-launch" }
 prost = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
