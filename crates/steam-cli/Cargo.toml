@@ -17,7 +17,9 @@ steam-auth = { path = "../steam-auth" }
 steam-session = { path = "../steam-session" }
 steam-content = { path = "../steam-content" }
 steam-protos = { path = "../steam-protos" }
+steam-install = { path = "../steam-install" }
 prost = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 rpassword = { workspace = true }
+reqwest = { workspace = true }

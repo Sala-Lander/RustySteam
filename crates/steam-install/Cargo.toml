@@ -1,0 +1,21 @@
+[package]
+name = "steam-install"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Installation & local management: writing/assembling downloaded depot chunks into real files per the manifest, delta-updating against a previous manifest, directory/symlink handling, and local install state."
+publish = false
+
+[dependencies]
+steam-protos = { path = "../steam-protos" }
+steam-content = { path = "../steam-content" }
+steam-crypto = { path = "../steam-crypto" }
+thiserror = { workspace = true }
+hex = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"

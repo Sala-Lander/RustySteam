@@ -1609,10 +1609,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "prost",
+ "reqwest",
  "rpassword",
  "steam-auth",
  "steam-cm",
  "steam-content",
+ "steam-install",
  "steam-protos",
  "steam-session",
  "tokio",
@@ -1640,6 +1642,7 @@ name = "steam-content"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "hex",
  "lzma-rs",
  "prost",
@@ -1668,6 +1671,21 @@ dependencies = [
  "rsa",
  "sha1",
  "thiserror",
+]
+
+[[package]]
+name = "steam-install"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "steam-content",
+ "steam-crypto",
+ "steam-protos",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

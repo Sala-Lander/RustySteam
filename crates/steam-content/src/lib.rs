@@ -12,10 +12,12 @@
 //! 5. [`chunk`] - download, decrypt, decompress, and verify each chunk a
 //!    file is made of.
 //!
-//! Writing the resulting bytes out to actual files on disk, the HTTP
-//! fallback for oversized PICS responses, and full binary `package_info`
-//! parsing are explicitly out of scope here - they belong to a later
-//! "installation & local management" phase.
+//! [`pics::get_app_info`] now also drains multi-response PICS jobs
+//! correctly and supports the metadata-only HTTP fallback (see the `pics`
+//! module docs for what that does and doesn't cover). Writing the
+//! resulting bytes out to actual files on disk lives in the separate
+//! `steam-install` crate. Full binary `package_info` parsing remains out
+//! of scope.
 
 pub mod adler32;
 pub mod cdn_directory;

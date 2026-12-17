@@ -15,12 +15,15 @@
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use prost::Message as _;
 use steam_auth::{AuthSession, GuardKind, LoginTokens};
 use steam_cm::CmConnection;
+use steam_content::cdn_directory;
+use steam_install::{CdnChunkSource, InstallRequest, InstallState};
 use steam_session::{LogOnParams, LoggedOnSession};
 
 #[tokio::main]
@@ -93,8 +96,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!("\n[5/5] PICS-info voor app {app_id}...");
-    print_app_info(&mut session, app_id).await;
+    println!("\n[5/6] PICS-info voor app {app_id}...");
+    let app_info = print_app_info(&mut session, app_id).await;
+
+    if let Some(app_info) = app_info {
+        maybe_install_depot(&mut session, app_id, &app_info).await;
+    }
 
     println!("\nKlaar.");
     Ok(())
@@ -208,16 +215,19 @@ async fn collect_license_list(
     }
 }
 
-/// Fetch and print a short summary of one app's PICS info. Errors are
-/// printed rather than propagated - a missing/gated app shouldn't abort the
-/// whole run, since the point of this command is to be run repeatedly
-/// against different app ids while poking at the client.
-async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) {
-    let info = match steam_content::get_app_info(session, app_id, None).await {
+/// Fetch and print a short summary of one app's PICS info, returning it so
+/// the caller can reuse it (e.g. to look up a depot's manifest gid)
+/// without fetching it twice. Errors are printed rather than propagated -
+/// a missing/gated app shouldn't abort the whole run, since the point of
+/// this command is to be run repeatedly against different app ids while
+/// poking at the client.
+async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<steam_content::AppInfo> {
+    let http = reqwest::Client::new();
+    let info = match steam_content::get_app_info(&http, session, app_id, None, false).await {
         Ok(info) => info,
         Err(e) => {
             println!("  kon PICS-info niet ophalen: {e}");
-            return;
+            return None;
         }
     };
 
@@ -237,7 +247,7 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) {
 
     let Some(depots) = info.vdf.path("depots").and_then(|v| v.as_obj()) else {
         println!("  geen depots gevonden in de app-info.");
-        return;
+        return Some(info);
     };
 
     println!("  depots:");
@@ -250,4 +260,138 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) {
             None => println!("   - depot {depot_id}: (geen public manifest)"),
         }
     }
+
+    Some(info)
+}
+
+/// Offer to actually install one of the app's depots to disk - the first
+/// end-to-end exercise of the full phase4+5 pipeline (CDN discovery, depot
+/// key, manifest, chunk download, file assembly) from this CLI, against
+/// the real network. Always does a fresh/resume install (no diff against
+/// an older manifest yet) - that path is already covered by
+/// `steam-install`'s own unit tests; wiring up a real previous-manifest
+/// diff from the CLI is left for later.
+async fn maybe_install_depot(session: &mut LoggedOnSession, app_id: u32, app_info: &steam_content::AppInfo) {
+    let answer = prompt("\nEen depot downloaden en installeren? (j/N): ").unwrap_or_default();
+    if !answer.eq_ignore_ascii_case("j") {
+        return;
+    }
+
+    let depot_id: u32 = match prompt("Depot-ID: ").ok().and_then(|s| s.parse().ok()) {
+        Some(id) => id,
+        None => {
+            println!("  ongeldige depot-ID.");
+            return;
+        }
+    };
+    let install_dir = prompt("Installatiemap: ").unwrap_or_default();
+    if install_dir.is_empty() {
+        println!("  geen map opgegeven, installatie overgeslagen.");
+        return;
+    }
+    let install_dir = std::path::PathBuf::from(install_dir);
+
+    if let Err(e) = install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
+        println!("  installatie mislukt: {e:#}");
+    }
+}
+
+async fn install_depot_from_cdn(
+    session: &mut LoggedOnSession,
+    app_id: u32,
+    depot_id: u32,
+    app_info: &steam_content::AppInfo,
+    install_dir: &Path,
+) -> Result<()> {
+    let manifest_id = steam_content::public_manifest_gid(app_info, depot_id)
+        .ok_or_else(|| anyhow!("depot {depot_id} heeft geen public manifest"))?;
+
+    println!("  depot-sleutel ophalen...");
+    let depot_key = steam_content::get_depot_decryption_key(session, app_id, depot_id)
+        .await
+        .context("depot-sleutel ophalen is mislukt")?;
+
+    println!("  CDN-servers opzoeken...");
+    let servers = cdn_directory::get_servers_for_steam_pipe(session, 0, None)
+        .await
+        .context("CDN-serverlijst ophalen is mislukt")?;
+    let server = cdn_directory::pick_server(&servers)
+        .ok_or_else(|| anyhow!("geen CDN-server beschikbaar"))?
+        .clone();
+
+    println!("  manifest-requestcode opvragen...");
+    let request_code = cdn_directory::get_manifest_request_code(
+        session, app_id, depot_id, manifest_id, "public",
+    )
+    .await
+    .context("manifest-requestcode opvragen is mislukt")?;
+
+    let cdn_auth_token = match cdn_directory::get_cdn_auth_token(
+        session,
+        app_id,
+        depot_id,
+        server.host.as_deref().unwrap_or_default(),
+    )
+    .await
+    {
+        Ok(resp) => resp.token,
+        Err(e) => {
+            println!("  (geen CDN auth-token gekregen, ga verder zonder: {e})");
+            None
+        }
+    };
+
+    let content = steam_content::ContentClient::new();
+    println!("  manifest downloaden (depot {depot_id}, manifest {manifest_id})...");
+    let manifest = content
+        .download_manifest(&server, depot_id, manifest_id, Some(request_code), Some(&depot_key))
+        .await
+        .context("manifest downloaden is mislukt")?;
+    println!(
+        "  {} bestand(en) in de manifest, downloaden...",
+        manifest.payload.mappings.len()
+    );
+
+    let state_path = install_dir.join(".rustysteam-state.json");
+    let mut state = InstallState::load(&state_path).unwrap_or_default();
+
+    let source = CdnChunkSource {
+        content: &content,
+        server: &server,
+        depot_key: &depot_key,
+        cdn_auth_token: cdn_auth_token.as_deref(),
+    };
+
+    let stats = steam_install::install_depot(
+        &source,
+        InstallRequest {
+            depot_id,
+            app_id,
+            manifest: &manifest,
+            old_manifest: None,
+            install_dir,
+        },
+        &mut state,
+        |filename| println!("   - {filename}"),
+    )
+    .await
+    .map_err(|e| anyhow!("{e}"))?;
+
+    state
+        .save(&state_path)
+        .context("installatiestatus opslaan is mislukt")?;
+
+    println!(
+        "  klaar: {} geschreven, {} ongewijzigd, {} map(pen), {} symlink(s), {} byte(s) gedownload, {} byte(s) hergebruikt",
+        stats.files_written,
+        stats.files_unchanged,
+        stats.directories_created,
+        stats.symlinks_created,
+        stats.bytes_downloaded,
+        stats.bytes_reused
+    );
+    for warning in &stats.warnings {
+        println!("  waarschuwing: {warning}");
+    }
+    Ok(())
 }

@@ -260,6 +260,58 @@ impl LoggedOnSession {
         }
     }
 
+    /// Send a plain protobuf message whose job can legitimately produce
+    /// *more than one* job-correlated reply before it's done - PICS product
+    /// info being the motivating case (`CMsgClientPICSProductInfoResponse`
+    /// carries its own `response_pending` flag, and SteamKit's
+    /// `SteamApps.PICSGetProductInfo` keeps collecting replies for the same
+    /// job id via `AsyncJobMultiple` until one arrives with
+    /// `response_pending == false` - confirmed in `SteamApps.cs`/
+    /// `Callbacks.cs`). `more_pending` inspects each decoded response and
+    /// returns whether to keep waiting for another one on the same job.
+    pub async fn call_message_multi<Req, Resp>(
+        &mut self,
+        request_emsg: u32,
+        response_emsg: u32,
+        request: &Req,
+        mut more_pending: impl FnMut(&Resp) -> bool,
+    ) -> Result<Vec<Resp>, SessionError>
+    where
+        Req: Message,
+        Resp: Message + Default,
+    {
+        let job_id = self.connection.next_job_id();
+        let header = CMsgProtoBufHeader {
+            jobid_source: Some(job_id),
+            steamid: Some(self.steam_id),
+            client_sessionid: Some(self.session_id),
+            realm: Some(1),
+            ..Default::default()
+        };
+        let packet = proto_envelope::encode(request_emsg, &header, &request.encode_to_vec());
+        self.connection.send_encrypted(&packet).await?;
+
+        let mut responses = Vec::new();
+        loop {
+            let msg = self.recv_message().await?;
+            if msg.header.jobid_target != Some(job_id) {
+                continue;
+            }
+            if msg.emsg != response_emsg {
+                return Err(SessionError::UnexpectedReply {
+                    expected: response_emsg,
+                    got: msg.emsg,
+                });
+            }
+            let response = Resp::decode(msg.body.as_slice())?;
+            let keep_waiting = more_pending(&response);
+            responses.push(response);
+            if !keep_waiting {
+                return Ok(responses);
+            }
+        }
+    }
+
     /// Call an authenticated "service method" (`ContentServerDirectory.*`
     /// and friends) - the logged-on sibling of
     /// `CmConnection::call_service_method_unauthed`.

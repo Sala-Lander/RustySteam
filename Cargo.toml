@@ -8,6 +8,7 @@ members = [
     "crates/steam-session",
     "crates/steam-vdf",
     "crates/steam-content",
+    "crates/steam-install",
     "crates/steam-cli",
 ]
 
