@@ -248,6 +248,82 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Render `value` (almost always a [`Vdf::Obj`]) back into text VDF, under
+/// `root_key`, matching the exact on-disk formatting real Steam itself
+/// writes: one literal tab character per nesting level, a tab (not a
+/// space) between a same-line key and its value, and the opening/closing
+/// `{`/`}` of a nested object each on their own line at the owning key's
+/// indent depth. Confirmed byte-for-byte (`od -c`) against a real
+/// `libraryfolders.vdf` fixture bundled with the `keyvalues-parser` crate
+/// (`LovecraftianHorror/vdf-rs`, `keyvalues-serde/examples/libraryfolders.vdf`) -
+/// every line is `{tabs}"key"\t"value"\n` or `{tabs}"key"\n{tabs}{\n...{tabs}}\n`,
+/// and the file ends with exactly one trailing newline after the final `}`.
+///
+/// This is the writer side of this module's hand-rolled, intentionally
+/// small VDF support (see module docs for why no existing crate was used),
+/// needed now that `steam-install`'s `acf` module writes real
+/// `appmanifest_<id>.acf` files rather than only ever parsing VDF that
+/// Steam itself produced.
+pub fn write(root_key: &str, value: &Vdf) -> String {
+    let mut out = String::new();
+    write_quoted_key(&mut out, root_key);
+    out.push('\n');
+    write_value(&mut out, value, 0);
+    out.push('\n');
+    out
+}
+
+fn write_quoted_key(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+fn write_value(out: &mut String, value: &Vdf, depth: usize) {
+    match value {
+        // A bare top-level string value (no real appmanifest needs this -
+        // the root is always an object - but handled so `write` never
+        // panics on an unusual tree).
+        Vdf::Str(s) => write_quoted_key(out, s),
+        Vdf::Obj(pairs) => {
+            out.push_str(&"\t".repeat(depth));
+            out.push_str("{\n");
+            for (key, child) in pairs {
+                out.push_str(&"\t".repeat(depth + 1));
+                write_quoted_key(out, key);
+                match child {
+                    Vdf::Str(s) => {
+                        out.push('\t');
+                        write_quoted_key(out, s);
+                        out.push('\n');
+                    }
+                    Vdf::Obj(_) => {
+                        out.push('\n');
+                        write_value(out, child, depth + 1);
+                    }
+                }
+            }
+            out.push_str(&"\t".repeat(depth));
+            out.push('}');
+            // A nested object's closing brace needs its own newline too,
+            // except the very last one (the root's), which `write` itself
+            // appends - handled by always adding it here and letting
+            // `write` add exactly one more after the top-level call.
+            if depth > 0 {
+                out.push('\n');
+            }
+        }
+    }
+}
+
 impl fmt::Display for Vdf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -348,5 +424,53 @@ mod tests {
         let vdf = "\"root\" { \"a\" \"1\" }\0\0\0";
         let (_, value) = parse(vdf).unwrap();
         assert_eq!(value.get("a").unwrap().as_str(), Some("1"));
+    }
+
+    #[test]
+    fn write_matches_real_steam_formatting_byte_for_byte() {
+        // Matches the exact bytes of a real libraryfolders.vdf fixture
+        // (od -c'd against keyvalues-parser's bundled example): one tab
+        // per depth, tab (not space) between a same-line key and value,
+        // braces on their own line, one trailing newline.
+        let value = Vdf::Obj(vec![(
+            "0".to_string(),
+            Vdf::Obj(vec![("path".to_string(), Vdf::Str("C:\\Steam".to_string()))]),
+        )]);
+        let rendered = write("libraryfolders", &value);
+        assert_eq!(
+            rendered,
+            "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\"C:\\\\Steam\"\n\t}\n}\n"
+        );
+    }
+
+    #[test]
+    fn write_then_parse_round_trips() {
+        let original = Vdf::Obj(vec![
+            ("appid".to_string(), Vdf::Str("440".to_string())),
+            (
+                "InstalledDepots".to_string(),
+                Vdf::Obj(vec![(
+                    "441".to_string(),
+                    Vdf::Obj(vec![
+                        ("manifest".to_string(), Vdf::Str("123456".to_string())),
+                        ("size".to_string(), Vdf::Str("789".to_string())),
+                    ]),
+                )]),
+            ),
+        ]);
+        let rendered = write("AppState", &original);
+        let (key, parsed) = parse(&rendered).unwrap();
+        assert_eq!(key, "AppState");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn write_escapes_quotes_and_backslashes_in_keys_and_values() {
+        let value = Vdf::Obj(vec![("na\"me".to_string(), Vdf::Str("C:\\Games\\Foo".to_string()))]);
+        let rendered = write("root", &value);
+        assert_eq!(rendered, "\"root\"\n{\n\t\"na\\\"me\"\t\"C:\\\\Games\\\\Foo\"\n}\n");
+        // and it parses back to the original, unescaped values
+        let (_, parsed) = parse(&rendered).unwrap();
+        assert_eq!(parsed.get("na\"me").unwrap().as_str(), Some("C:\\Games\\Foo"));
     }
 }

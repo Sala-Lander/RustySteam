@@ -11,6 +11,7 @@ publish = false
 steam-protos = { path = "../steam-protos" }
 steam-content = { path = "../steam-content" }
 steam-crypto = { path = "../steam-crypto" }
+steam-vdf = { path = "../steam-vdf" }
 thiserror = { workspace = true }
 hex = { workspace = true }
 serde = { version = "1", features = ["derive"] }

@@ -18,7 +18,13 @@
 //!   of the above together.
 //! - [`state`] - [`state::InstallState`], the local record of which depot
 //!   is installed where, at which manifest id.
+//! - [`acf`] - [`acf::write_app_manifest`], writing a real,
+//!   Valve-compatible `appmanifest_<appid>.acf` alongside an install, for
+//!   interop with ACF-aware tools (including the real Steam client, if
+//!   pointed at the right folder) - purely additive on top of `state`'s
+//!   own internal JSON record, never a replacement for it.
 
+pub mod acf;
 pub mod chunk_diff;
 pub mod chunk_verify;
 pub mod flags;
@@ -28,6 +34,7 @@ pub mod source;
 pub mod state;
 pub mod symlink;
 
+pub use acf::{AcfDepot, AcfError, AppManifestInfo};
 pub use install::{install_depot, InstallError, InstallRequest, InstallStats};
 pub use path::{sanitize_relative_path, PathError};
 pub use source::{CdnChunkSource, ChunkSource};

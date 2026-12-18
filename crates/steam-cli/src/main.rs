@@ -26,6 +26,7 @@ use prost::Message as _;
 use steam_auth::{AuthSession, GuardKind, LoginTokens};
 use steam_cm::CmConnection;
 use steam_content::cdn_directory;
+use steam_install::acf::{AcfDepot, AppManifestInfo};
 use steam_install::{CdnChunkSource, InstallRequest, InstallState};
 use steam_session::{LogOnParams, LoggedOnSession};
 
@@ -451,7 +452,61 @@ async fn install_depot_from_cdn(
     for warning in &stats.warnings {
         println!("  waarschuwing: {warning}");
     }
+
+    write_acf_manifest(session, app_id, app_info, install_dir, depot_id, manifest_id, &manifest);
+
     Ok(())
+}
+
+/// Best-effort write of a real, Valve-compatible `appmanifest_<app_id>.acf`
+/// next to `install_dir` (see `steam_install::acf` module docs for exactly
+/// where and why there) - so an ACF-aware tool, including the real Steam
+/// client if pointed at the right folder, can recognize this install. A
+/// failure here is only ever printed, never propagated: the depot is
+/// already fully installed and usable at this point regardless of whether
+/// this convenience file could be written.
+fn write_acf_manifest(
+    session: &LoggedOnSession,
+    app_id: u32,
+    app_info: &steam_content::AppInfo,
+    install_dir: &Path,
+    depot_id: u32,
+    manifest_id: u64,
+    manifest: &steam_content::DepotManifest,
+) {
+    let name = app_info.vdf.path("common.name").and_then(steam_vdf::Vdf::as_str);
+    // Not parsed anywhere else in this project yet (see AppManifestInfo's
+    // own doc comment) - best-effort straight from the raw PICS tree.
+    let build_id = app_info
+        .vdf
+        .path("depots.branches.public.buildid")
+        .and_then(steam_vdf::Vdf::as_str)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let last_updated = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let depots = [AcfDepot {
+        depot_id,
+        manifest_id,
+        size_bytes: manifest.metadata.cb_disk_original.unwrap_or(0),
+    }];
+    let info = AppManifestInfo {
+        app_id,
+        name,
+        install_dir,
+        build_id,
+        last_updated,
+        last_owner: Some(session.steam_id),
+        depots: &depots,
+    };
+
+    match steam_install::acf::write_app_manifest(&info) {
+        Ok(path) => println!("  appmanifest geschreven: {}", path.display()),
+        Err(e) => println!("  appmanifest schrijven is mislukt (installatie blijft geldig): {e}"),
+    }
 }
 
 /// Offer to launch the app - phase 6. Parses `config.launch`, picks the

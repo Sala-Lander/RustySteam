@@ -1637,6 +1637,7 @@ dependencies = [
  "steam-launch",
  "steam-protos",
  "steam-session",
+ "steam-vdf",
  "tokio",
 ]
 
@@ -1705,6 +1706,7 @@ dependencies = [
  "steam-content",
  "steam-crypto",
  "steam-protos",
+ "steam-vdf",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
