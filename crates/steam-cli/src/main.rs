@@ -38,12 +38,8 @@ async fn main() -> Result<()> {
         rpassword::prompt_password("Steam-wachtwoord (niet zichtbaar): ").context("wachtwoord lezen mislukt")?;
     let app_id = prompt_app_id()?;
 
-    println!("\n[1/5] CM-servers opzoeken...");
-    let addrs = steam_cm::discover_cm_servers(0)
-        .await
-        .context("CM-serverlijst ophalen is mislukt")?;
-    println!("  {} adres(sen) gevonden, verbinden...", addrs.len());
-    let mut connection = connect_to_any(&addrs).await?;
+    println!("\n[1/5] CM-server opzoeken en verbinden...");
+    let mut connection = connect_to_cm().await?;
     println!("  verbonden (universe = {})", connection.universe);
 
     println!("\n[2/5] Inloggen met gebruikersnaam/wachtwoord...");
@@ -131,10 +127,60 @@ fn prompt_app_id() -> Result<u32> {
         .with_context(|| format!("'{raw}' is geen geldige App-ID"))
 }
 
+/// Connect to a CM server, preferring the websocket gateway and only
+/// falling back to plain TCP if every websocket attempt failed. Earlier
+/// versions of this CLI only ever tried plain TCP ("netfilter") CM
+/// servers; that protocol still works, but hung or failed specifically at
+/// `BeginAuthSessionViaCredentials` far more often in practice than it
+/// should have, because Valve's netfilter CM fleet has become
+/// comparatively unreliable for new, non-official clients at exactly that
+/// "no session yet" stage. Websocket CM (`wss://.../cmsocket/`, TLS-secured,
+/// no extra handshake - see `steam_cm::connection` module docs) is the path
+/// the real Steam client and other independent open-source Rust Steam
+/// clients (`steam-vent`, `vapour-protocol`) actually rely on, so it's
+/// tried first here.
+async fn connect_to_cm() -> Result<CmConnection> {
+    match steam_cm::discover_cm_websocket_servers(0).await {
+        Ok(urls) => {
+            println!("  {} websocket-adres(sen) gevonden, verbinden...", urls.len());
+            match connect_to_any_websocket(&urls).await {
+                Ok(connection) => return Ok(connection),
+                Err(e) => eprintln!("  websocket-verbinding volledig mislukt, probeer TCP als terugval: {e:#}"),
+            }
+        }
+        Err(e) => eprintln!("  websocket-serverlijst ophalen mislukt, probeer TCP als terugval: {e}"),
+    }
+
+    let addrs = steam_cm::discover_cm_servers(0)
+        .await
+        .context("CM-serverlijst ophalen (TCP) is mislukt")?;
+    println!("  {} TCP-adres(sen) gevonden, verbinden...", addrs.len());
+    connect_to_any_tcp(&addrs).await
+}
+
+/// Try every discovered websocket URL in order and connect to the first
+/// one that accepts the connection.
+async fn connect_to_any_websocket(urls: &[String]) -> Result<CmConnection> {
+    let mut last_error = None;
+    for url in urls {
+        match CmConnection::connect_websocket(url).await {
+            Ok(connection) => return Ok(connection),
+            Err(e) => {
+                eprintln!("  kon niet verbinden met {url}: {e}");
+                last_error = Some(e);
+            }
+        }
+    }
+    Err(match last_error {
+        Some(e) => anyhow!(e).context("geen enkele websocket-CM-server was bereikbaar"),
+        None => anyhow!("de websocket-serverlijst was leeg"),
+    })
+}
+
 /// Try every discovered CM address in order and connect to the first one
 /// that accepts the connection - the directory sometimes returns servers
 /// that are temporarily unreachable.
-async fn connect_to_any(addrs: &[SocketAddr]) -> Result<CmConnection> {
+async fn connect_to_any_tcp(addrs: &[SocketAddr]) -> Result<CmConnection> {
     let mut last_error = None;
     for addr in addrs {
         match CmConnection::connect(*addr).await {

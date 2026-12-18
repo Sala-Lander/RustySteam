@@ -1,13 +1,42 @@
-//! A connection to one CM server: opens the TCP socket, performs the
-//! channel-encryption handshake, and afterwards exchanges encrypted,
-//! length-framed packets.
+//! A connection to one CM server, over either of two completely different
+//! transports - see `cm_list` module docs for why the websocket one is the
+//! one to prefer:
+//!
+//! - **Plain TCP** (`connect`): opens a raw socket and performs this
+//!   crate's own channel-encryption handshake (RSA-wrapped AES session
+//!   key), then exchanges encrypted, `VT01`-length-framed packets
+//!   ([`crate::framing`]).
+//! - **WebSocket** (`connect_websocket`): opens a `wss://` connection
+//!   (TLS via `tokio-tungstenite`) and sends/receives each message as one
+//!   whole binary WebSocket frame - **no** channel-encryption handshake
+//!   and **no** `VT01` framing on top, since the WebSocket frame boundary
+//!   already delimits one message and TLS already secures the transport.
+//!   Confirmed against two independent, actively maintained open-source
+//!   Rust Steam clients - `steam-vent`'s `transport/websocket.rs` (its own
+//!   doc comment: outgoing data is wrapped as `WsMessage::binary(msg)`
+//!   *unchanged*, no length prefix, no magic bytes) and its
+//!   `connection/raw.rs` (the very first message it sends after the
+//!   websocket connects is `CMsgClientHello`, with no RSA/AES step
+//!   anywhere in between) - and `vapour-protocol`'s `connection.rs` (its
+//!   websocket path never touches `steam_crypto`-equivalent code at all).
+//!
+//! Both produce the same [`CmConnection`], and every method above the
+//! transport layer (`send_encrypted`, `recv_decrypted`,
+//! `call_service_method_unauthed`, and everything steam-session/steam-auth
+//! build on top) works identically regardless of which one was used to
+//! connect - callers don't need to know or care which transport they got,
+//! other than picking which `connect*` function to call in the first
+//! place.
 
 use std::net::SocketAddr;
 
+use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use steam_protos::CMsgProtoBufHeader;
 use thiserror::Error;
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::emsg::{
     K_EMSG_CHANNEL_ENCRYPT_REQUEST, K_EMSG_CHANNEL_ENCRYPT_RESPONSE, K_EMSG_CHANNEL_ENCRYPT_RESULT,
@@ -17,6 +46,15 @@ use crate::framing::{self, FramingError};
 use crate::handshake_messages::{ChannelEncryptRequest, ChannelEncryptResponse, ChannelEncryptResult};
 use crate::header::MsgHeader;
 use crate::proto_envelope::{self, EnvelopeError};
+
+/// The universe this connection reported it's in. Over plain TCP this comes
+/// from the server's own `ChannelEncryptRequest`; the websocket gateway
+/// skips that handshake entirely (see module docs), so a websocket
+/// connection always reports this value instead - `k_EUniversePublic`, the
+/// only universe the real, public Steam network uses (and the only one
+/// this whole project targets - see steam-crypto's hardcoded "Public"
+/// universe RSA key from phase 2).
+pub const K_EUNIVERSE_PUBLIC_ASSUMED_FOR_WEBSOCKET: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -38,15 +76,32 @@ pub enum ConnectError {
     UnexpectedSecondMessage { got: u32 },
     #[error("server rejected the handshake: EResult {0}")]
     Rejected(u32),
+    #[error("connecting the websocket failed: {0}")]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
 }
 
-/// An established, encrypted connection to a CM server.
+/// The underlying transport a [`CmConnection`] was opened over - see this
+/// module's doc comment for how the two differ.
+enum Transport {
+    Tcp(TcpStream),
+    // Boxed: a WebSocketStream is ~1.4KB, more than 30x TcpStream's size,
+    // which would otherwise make every CmConnection pay for the websocket
+    // case's size even over plain TCP (clippy::large_enum_variant).
+    WebSocket(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+}
+
+/// An established connection to a CM server, over either transport.
 pub struct CmConnection {
-    stream: TcpStream,
-    session_key: [u8; steam_crypto::symmetric::KEY_LEN],
-    /// The universe advertised in the server's ChannelEncryptRequest
-    /// (`k_EUniversePublic` for the real Steam network). Callers building
-    /// CMsgClientLogon et al. in a later phase need this.
+    transport: Transport,
+    /// `Some` for a TCP connection (the AES session key from the
+    /// channel-encryption handshake); `None` for a websocket connection,
+    /// which never performs that handshake and relies on the websocket's
+    /// own TLS instead - see module docs.
+    session_key: Option<[u8; steam_crypto::symmetric::KEY_LEN]>,
+    /// The universe this connection is in - from the server's
+    /// `ChannelEncryptRequest` for TCP, or
+    /// [`K_EUNIVERSE_PUBLIC_ASSUMED_FOR_WEBSOCKET`] for websocket (see that
+    /// constant's docs). Callers building CMsgClientLogon et al. need this.
     pub universe: u32,
     next_job_id: u64,
 }
@@ -54,16 +109,24 @@ pub struct CmConnection {
 impl std::fmt::Debug for CmConnection {
     // Hand-written so the session key is never accidentally printed/logged.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let transport = match &self.transport {
+            Transport::Tcp(stream) => format!("Tcp({:?})", stream.peer_addr().ok()),
+            Transport::WebSocket(_) => "WebSocket".to_string(),
+        };
         f.debug_struct("CmConnection")
-            .field("peer_addr", &self.stream.peer_addr().ok())
+            .field("transport", &transport)
             .field("universe", &self.universe)
-            .field("session_key", &"<redacted>")
+            .field("session_key", &self.session_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
 
 impl CmConnection {
-    /// Connect to `addr` and run the full channel-encryption handshake.
+    /// Connect to `addr` over plain TCP and run the full channel-encryption
+    /// handshake. Still works as a protocol, but
+    /// [`connect_websocket`](Self::connect_websocket) is the one to prefer
+    /// for a real login attempt - see this module's and `cm_list`'s doc
+    /// comments for why.
     pub async fn connect(addr: SocketAddr) -> Result<Self, ConnectError> {
         let mut stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true).ok();
@@ -103,9 +166,23 @@ impl CmConnection {
         }
 
         Ok(Self {
-            stream,
-            session_key: session.plaintext,
+            transport: Transport::Tcp(stream),
+            session_key: Some(session.plaintext),
             universe: request.universe,
+            next_job_id: 1,
+        })
+    }
+
+    /// Connect to a CM websocket gateway at `url` (a `wss://.../cmsocket/`
+    /// URL, as returned by [`crate::cm_list::discover_cm_websocket_servers`]).
+    /// No channel-encryption handshake runs - see this module's doc comment
+    /// for why that's correct, not a gap.
+    pub async fn connect_websocket(url: &str) -> Result<Self, ConnectError> {
+        let (ws_stream, _response) = tokio_tungstenite::connect_async(url).await?;
+        Ok(Self {
+            transport: Transport::WebSocket(Box::new(ws_stream)),
+            session_key: None,
+            universe: K_EUNIVERSE_PUBLIC_ASSUMED_FOR_WEBSOCKET,
             next_job_id: 1,
         })
     }
@@ -119,16 +196,58 @@ impl CmConnection {
         id
     }
 
-    /// Encrypt `payload` and send it as one framed packet.
+    /// Send `payload` as one message - AES-encrypted and `VT01`-framed over
+    /// TCP, or as one raw binary websocket frame (already TLS-secured)
+    /// over websocket. Despite the name (kept for API stability - every
+    /// caller above this crate uses it unchanged regardless of transport),
+    /// "encrypted" only literally applies to the TCP case; see module docs.
     pub async fn send_encrypted(&mut self, payload: &[u8]) -> Result<(), FramingError> {
-        let ciphertext = steam_crypto::encrypt(payload, &self.session_key);
-        framing::write_packet(&mut self.stream, &ciphertext).await
+        match (&mut self.transport, &self.session_key) {
+            (Transport::Tcp(stream), Some(key)) => {
+                let ciphertext = steam_crypto::encrypt(payload, key);
+                framing::write_packet(stream, &ciphertext).await
+            }
+            (Transport::WebSocket(ws), _) => ws
+                .send(WsMessage::Binary(payload.to_vec()))
+                .await
+                .map_err(FramingError::WebSocket),
+            (Transport::Tcp(_), None) => {
+                unreachable!("a Tcp transport always has a session key - set together in connect()")
+            }
+        }
     }
 
-    /// Receive one framed packet and decrypt it.
+    /// Receive one message - decrypted from a `VT01`-framed TCP packet, or
+    /// read as one binary websocket frame. See [`send_encrypted`](Self::send_encrypted)
+    /// for why the name still applies to both.
     pub async fn recv_decrypted(&mut self) -> Result<Vec<u8>, RecvError> {
-        let ciphertext = framing::read_packet(&mut self.stream).await?;
-        Ok(steam_crypto::decrypt(&ciphertext, &self.session_key)?)
+        match (&mut self.transport, &self.session_key) {
+            (Transport::Tcp(stream), Some(key)) => {
+                let ciphertext = framing::read_packet(stream).await?;
+                Ok(steam_crypto::decrypt(&ciphertext, key)?)
+            }
+            (Transport::WebSocket(ws), _) => loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Binary(bytes))) => return Ok(bytes),
+                    // Control frames and stray text frames carry no CM
+                    // message - tungstenite already answers Ping with Pong
+                    // internally, so these just mean "nothing for us yet".
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Text(_) | WsMessage::Frame(_))) => {
+                        continue
+                    }
+                    Some(Ok(WsMessage::Close(frame))) => {
+                        return Err(RecvError::WebSocketClosed {
+                            reason: frame.map(|f| f.to_string()),
+                        })
+                    }
+                    Some(Err(e)) => return Err(RecvError::WebSocket(e)),
+                    None => return Err(RecvError::WebSocketClosed { reason: None }),
+                }
+            },
+            (Transport::Tcp(_), None) => {
+                unreachable!("a Tcp transport always has a session key - set together in connect()")
+            }
+        }
     }
 
     /// Call a "service method" that doesn't require an established login
@@ -203,6 +322,10 @@ pub enum RecvError {
     Framing(#[from] FramingError),
     #[error(transparent)]
     Decrypt(#[from] steam_crypto::symmetric::SymmetricError),
+    #[error(transparent)]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("the websocket connection closed{}", reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
+    WebSocketClosed { reason: Option<String> },
 }
 
 #[derive(Debug, Error)]

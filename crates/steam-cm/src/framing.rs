@@ -21,6 +21,14 @@ pub enum FramingError {
     BadMagic { found: [u8; 4] },
     #[error("packet length {0} exceeds the {MAX_PACKET_LEN}-byte sanity limit")]
     TooLarge(u32),
+    /// A websocket connection's equivalent of the two errors above - this
+    /// type otherwise only applies to TCP framing, but is reused here
+    /// (rather than introducing a second, near-identical error type) since
+    /// every caller above `steam-cm` already matches on `FramingError`
+    /// through `#[from]` and doesn't need to care which transport produced
+    /// the failure.
+    #[error("websocket error sending/receiving a CM message: {0}")]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
 }
 
 /// Read one framed packet's payload from `stream`.
