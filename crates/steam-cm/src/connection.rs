@@ -32,7 +32,7 @@ use std::net::SocketAddr;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
-use steam_protos::CMsgProtoBufHeader;
+use steam_protos::{CMsgClientHello, CMsgProtoBufHeader};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -40,7 +40,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::emsg::{
     K_EMSG_CHANNEL_ENCRYPT_REQUEST, K_EMSG_CHANNEL_ENCRYPT_RESPONSE, K_EMSG_CHANNEL_ENCRYPT_RESULT,
-    K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED, K_EMSG_SERVICE_METHOD_RESPONSE,
+    K_EMSG_CLIENT_HELLO, K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED,
+    K_EMSG_SERVICE_METHOD_RESPONSE,
 };
 use crate::framing::{self, FramingError};
 use crate::handshake_messages::{ChannelEncryptRequest, ChannelEncryptResponse, ChannelEncryptResult};
@@ -55,6 +56,12 @@ use crate::proto_envelope::{self, EnvelopeError};
 /// this whole project targets - see steam-crypto's hardcoded "Public"
 /// universe RSA key from phase 2).
 pub const K_EUNIVERSE_PUBLIC_ASSUMED_FOR_WEBSOCKET: u32 = 1;
+
+/// `CMsgClientHello.protocol_version` / `CMsgClientLogon.protocol_version` -
+/// the same fixed protocol constant (SteamKit's `MsgClientLogon.CurrentProtocol`).
+/// Duplicated here (steam-session has its own copy for the logon message)
+/// because this crate can't depend on steam-session.
+const CLIENT_PROTOCOL_VERSION: u32 = 65580;
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -176,15 +183,32 @@ impl CmConnection {
     /// Connect to a CM websocket gateway at `url` (a `wss://.../cmsocket/`
     /// URL, as returned by [`crate::cm_list::discover_cm_websocket_servers`]).
     /// No channel-encryption handshake runs - see this module's doc comment
-    /// for why that's correct, not a gap.
+    /// for why that's correct, not a gap. `CMsgClientHello` is sent right
+    /// away instead, before the connection is handed back to the caller.
     pub async fn connect_websocket(url: &str) -> Result<Self, ConnectError> {
         let (ws_stream, _response) = tokio_tungstenite::connect_async(url).await?;
-        Ok(Self {
+        let mut connection = Self {
             transport: Transport::WebSocket(Box::new(ws_stream)),
             session_key: None,
             universe: K_EUNIVERSE_PUBLIC_ASSUMED_FOR_WEBSOCKET,
             next_job_id: 1,
-        })
+        };
+
+        // Confirmed against steam-vent's connection/raw.rs (see module docs):
+        // a websocket CM connection has no channel-encryption handshake to
+        // mark the start of a real client session, so CMsgClientHello takes
+        // its place - sent immediately, before any service-method call.
+        let hello = CMsgClientHello {
+            protocol_version: Some(CLIENT_PROTOCOL_VERSION),
+        };
+        let packet = proto_envelope::encode(
+            K_EMSG_CLIENT_HELLO,
+            &CMsgProtoBufHeader::default(),
+            &hello.encode_to_vec(),
+        );
+        connection.send_encrypted(&packet).await?;
+
+        Ok(connection)
     }
 
     /// Hand out a fresh job id, unique for the lifetime of this connection.

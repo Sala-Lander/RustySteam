@@ -49,7 +49,23 @@ pub struct RawMessage {
 /// a couple of client-identity fields Steam expects on every logon.
 pub struct LogOnParams<'a> {
     pub account_name: &'a str,
-    pub access_token: &'a str,
+    /// Despite `CMsgClientLogon`'s wire field being named `access_token`,
+    /// this must be the **refresh token** from `steam-auth`'s
+    /// `PollAuthSessionStatus` (`LoginTokens::refresh_token`), not the
+    /// short-lived `access_token` - confirmed directly against Valve's own
+    /// SteamKit sample (`Samples/1a.Authentication/Program.cs`), whose
+    /// comment reads "we are using RefreshToken for logging on here" right
+    /// above `LogOnDetails.AccessToken = pollResponse.RefreshToken`. Sending
+    /// the access token here instead is accepted by nothing - CM tears down
+    /// the connection right after `CMsgClientLogon` is sent, with no
+    /// `ClientLogOnResponse` at all.
+    pub refresh_token: &'a str,
+    /// The account's full 64-bit SteamID, from `AuthSession::steamid`
+    /// (itself `BeginAuthSessionViaCredentials`'s response). Confirmed
+    /// against SteamKit's `SteamUser.LogOn`: the header's `steamid` is
+    /// populated with this *before* the first `CMsgClientLogon` is ever
+    /// sent, not left unset until a response comes back.
+    pub steam_id: u64,
     pub cell_id: u32,
     /// Shown to Valve/other sessions as this device's name; purely cosmetic.
     pub machine_name: &'a str,
@@ -122,19 +138,34 @@ impl LoggedOnSession {
     ) -> Result<(Self, Vec<steam_protos::c_msg_client_license_list::License>), LogOnError> {
         let job_id = connection.next_job_id();
 
+        // Deliberately not sent: `machine_id`. SteamKit populates it via
+        // `HardwareUtils.GetMachineID()`, a specific binary KeyValues blob
+        // of SHA1-hashed hardware identifiers (BIOS serial, MAC address,
+        // ...) that anti-abuse systems expect - not something to fabricate
+        // with placeholder bytes. Confirmed not required for a normal
+        // logon to succeed; revisit if a later phase needs VAC-trusted
+        // sessions.
         let request = CMsgClientLogon {
             protocol_version: Some(PROTOCOL_VERSION),
             cell_id: Some(params.cell_id),
             client_language: Some("english".to_string()),
             client_os_type: Some(OS_TYPE_WINDOWS as u32),
             should_remember_password: Some(true),
+            supports_rate_limit_response: Some(true),
+            // SteamKit's LogOn() sets chat_mode = 2 (the current unified
+            // chat system) whenever it's not the default; steam-vent's own
+            // logon unconditionally sends the same value.
+            chat_mode: Some(2),
+            client_supplied_steam_id: Some(params.steam_id),
             account_name: Some(params.account_name.to_string()),
-            access_token: Some(params.access_token.to_string()),
+            access_token: Some(params.refresh_token.to_string()),
             machine_name: Some(params.machine_name.to_string()),
             ..Default::default()
         };
         let header = CMsgProtoBufHeader {
             jobid_source: Some(job_id),
+            steamid: Some(params.steam_id),
+            client_sessionid: Some(0),
             realm: Some(1),
             ..Default::default()
         };

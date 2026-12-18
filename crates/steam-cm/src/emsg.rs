@@ -25,6 +25,13 @@ pub const K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
 /// A batch of other messages gzipped (or just concatenated) together.
 /// Unwrapped by steam-session, not by this crate.
 pub const K_EMSG_MULTI: u32 = 1;
+/// The first message a client sends on a websocket CM connection (no
+/// channel-encryption handshake runs there, so this takes its place as the
+/// server's cue that a real client is on the other end) - confirmed against
+/// `enums_clientserver.proto`'s `k_EMsgClientHello = 9805` and against
+/// `steam-vent`'s `connection/raw.rs`, which sends it immediately after the
+/// websocket connects, before anything else.
+pub const K_EMSG_CLIENT_HELLO: u32 = 9805;
 /// Log on to an existing CM connection with a Steam account (steam-session).
 pub const K_EMSG_CLIENT_LOGON: u32 = 5514;
 /// The server's reply to [`K_EMSG_CLIENT_LOGON`].

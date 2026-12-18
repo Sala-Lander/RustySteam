@@ -71,7 +71,8 @@ async fn main() -> Result<()> {
         connection,
         LogOnParams {
             account_name: &username,
-            access_token: &tokens.access_token,
+            refresh_token: &tokens.refresh_token,
+            steam_id: auth_session.steamid,
             cell_id: 0,
             machine_name: "RustySteam CLI",
         },
