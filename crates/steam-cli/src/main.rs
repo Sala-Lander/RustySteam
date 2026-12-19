@@ -853,6 +853,13 @@ fn maybe_launch_app(app_id: u32, app_info: &steam_content::AppInfo, installed_di
     );
     println!("  werkmap: {}", plan.command.working_dir.display());
 
+    if !plan.command.executable_path.exists() {
+        println!(
+            "  let op: het spelbestand {} bestaat niet in deze map. Is de juiste depot geinstalleerd? Voor Helltaker bevat alleen depot 1289311 (Windows 64-bit) Helltaker.exe; 1289315 bevat alleen lokale taalbestanden.",
+            plan.command.executable_path.display()
+        );
+    }
+
     let mut command = plan.command.command;
     match command.spawn() {
         Ok(child) => println!("  gestart (pid {}).", child.id()),
