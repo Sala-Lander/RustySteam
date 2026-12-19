@@ -29,7 +29,7 @@ use steam_cm::CmConnection;
 use steam_content::cdn_directory;
 use steam_install::acf::{AcfDepot, AppManifestInfo};
 use steam_install::{CdnChunkSource, InstallRequest, InstallState};
-use steam_session::{LogOnParams, LoggedOnSession};
+use steam_session::{LogOnError, LogOnParams, LoggedOnSession};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -77,41 +77,69 @@ async fn main() -> Result<()> {
     let mut connection = connect_to_cm().await?;
     println!("  verbonden (universe = {})", connection.universe);
 
+    // Kept in memory for the whole run: lets the CLI open a fresh CM
+    // connection and log on again with the same refresh token if Steam
+    // drops the first connection while the CLI waits for user input.
+    let relogin: Relogin;
+
     let (mut session, mut licenses) = if reuse_stored {
         let login = match stored.as_ref() {
             Some(login) => login,
             None => return Err(anyhow!("interne fout: opgeslagen login ontbreekt")),
         };
         println!("\n[2/5] Inloggen met het opgeslagen token (geen wachtwoord nodig)...");
-        let failed = LoggedOnSession::log_on(
-            connection,
-            LogOnParams {
-                account_name: &login.account_name,
-                refresh_token: &login.refresh_token,
-                steam_id: login.steam_id,
-                cell_id: 0,
-                machine_name: "RustySteam CLI",
-            },
-        )
-        .await;
-        match failed {
+        let info = Relogin {
+            account_name: login.account_name.clone(),
+            refresh_token: login.refresh_token.clone(),
+            steam_id: login.steam_id,
+        };
+        let mut attempt = log_on_with_token(connection, &info).await;
+        // A dropped websocket is not a rejected token. Try once more on a
+        // brand-new connection before concluding the token is bad.
+        if let Err(e) = &attempt {
+            if !matches!(e, LogOnError::Rejected(_)) {
+                println!(
+                    "  verbinding viel weg tijdens het inloggen ({e}); nieuwe verbinding proberen..."
+                );
+                match connect_to_cm().await {
+                    Ok(fresh_connection) => {
+                        attempt = log_on_with_token(fresh_connection, &info).await;
+                    }
+                    Err(connect_error) => {
+                        eprintln!("  nieuwe verbinding maken is mislukt: {connect_error:#}");
+                    }
+                }
+            }
+        }
+        match attempt {
             Ok((session, licenses)) => {
                 println!(
                     "  ingelogd als '{}'. SteamID = {}",
                     login.account_name, session.steam_id
                 );
                 println!("\n[3/5] CMsgClientLogon versturen... (overgeslagen: token werkte direct)");
+                relogin = info;
                 (session, licenses)
             }
             Err(e) => {
-                // Steam no longer accepts this refresh token (expired,
-                // revoked, logged out elsewhere). Drop it so the next run
-                // asks for the password again instead of retrying it.
-                if let Some(path) = session_path.as_deref() {
-                    let _ = steam_auth::remove_session(path);
+                // Only drop the saved login when Steam itself rejected it
+                // (expired/revoked token, wrong account name). A network
+                // problem must never delete it.
+                let token_rejected = matches!(
+                    &e,
+                    LogOnError::Rejected(code)
+                        if matches!(*code, 5 | 8 | 12 | 15 | 18 | 26 | 27)
+                );
+                if token_rejected {
+                    if let Some(path) = session_path.as_deref() {
+                        let _ = steam_auth::remove_session(path);
+                    }
+                    return Err(anyhow::Error::new(e).context(
+                        "Steam accepteert de opgeslagen login niet meer; de opgeslagen login is verwijderd - start opnieuw en log in met je wachtwoord",
+                    ));
                 }
                 return Err(anyhow::Error::new(e).context(
-                    "CMsgClientLogon met de opgeslagen login is mislukt; de opgeslagen login is verwijderd - start opnieuw en log in met je wachtwoord",
+                    "inloggen met de opgeslagen login is mislukt (Steam heeft niet geweigerd); de opgeslagen login blijft bewaard - start opnieuw en probeer het nog eens",
                 ));
             }
         }
@@ -189,6 +217,11 @@ async fn main() -> Result<()> {
                 Err(e) => println!("  login opslaan is mislukt (inloggen werkt verder wel): {e}"),
             }
         }
+        relogin = Relogin {
+            account_name: account_name.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            steam_id: auth_session.steamid,
+        };
         (session, licenses)
     };
 
@@ -212,12 +245,49 @@ async fn main() -> Result<()> {
     let app_info = print_app_info(&mut session, app_id).await;
 
     if let Some(app_info) = app_info {
-        let installed_dir = maybe_install_depot(&mut session, app_id, &app_info).await;
+        let installed_dir = maybe_install_depot(&mut session, app_id, &app_info, &relogin).await;
         maybe_launch_app(app_id, &app_info, installed_dir.as_deref());
     }
 
     println!("\nKlaar.");
     Ok(())
+}
+
+/// The login pieces needed to log on to CM again later in the same run.
+struct Relogin {
+    account_name: String,
+    refresh_token: String,
+    steam_id: u64,
+}
+
+async fn log_on_with_token(
+    connection: CmConnection,
+    relogin: &Relogin,
+) -> Result<(LoggedOnSession, Vec<steam_protos::c_msg_client_license_list::License>), LogOnError> {
+    LoggedOnSession::log_on(
+        connection,
+        LogOnParams {
+            account_name: &relogin.account_name,
+            refresh_token: &relogin.refresh_token,
+            steam_id: relogin.steam_id,
+            cell_id: 0,
+            machine_name: "RustySteam CLI",
+        },
+    )
+    .await
+}
+
+/// Open a fresh CM connection and log on again with the refresh token held
+/// in memory. Steam's websocket gateway closes connections that stay silent
+/// for a while (the official client sends heartbeats; this CLI does not), so
+/// a connection opened before a long prompt may already be gone by the time
+/// the next request is sent.
+async fn reconnect(relogin: &Relogin) -> Result<LoggedOnSession> {
+    let connection = connect_to_cm().await?;
+    let (session, _licenses) = log_on_with_token(connection, relogin)
+        .await
+        .context("opnieuw inloggen met het token is mislukt")?;
+    Ok(session)
 }
 
 fn unix_now() -> u64 {
@@ -279,7 +349,10 @@ fn report_invalid_password_hint(error: &steam_auth::AuthError, username: &str) {
 }
 
 fn prompt_app_id() -> Result<u32> {
-    const DEFAULT_APP_ID: u32 = 440; // Team Fortress 2 - free, good default for a PICS smoke test.
+    // Helltaker: free, small (about 65 MB download), single-player, no
+    // anti-cheat, and it starts without the official Steam client running -
+    // a better smoke-test default than a 30 GB multiplayer game like TF2.
+    const DEFAULT_APP_ID: u32 = 1289310;
     let raw = prompt(&format!("App-ID voor PICS-info [{DEFAULT_APP_ID}]: "))?;
     if raw.is_empty() {
         return Ok(DEFAULT_APP_ID);
@@ -466,9 +539,15 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<st
         let Ok(depot_id) = key.parse::<u32>() else {
             continue; // "branches", "baselanguages" etc. live alongside depot ids here too
         };
+        let depot_name = info
+            .vdf
+            .path(&format!("depots.{depot_id}.name"))
+            .and_then(|v| v.as_str())
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default();
         match steam_content::public_manifest_gid(&info, depot_id) {
-            Some(gid) => println!("   - depot {depot_id}: public manifest gid {gid}"),
-            None => println!("   - depot {depot_id}: (geen public manifest)"),
+            Some(gid) => println!("   - depot {depot_id}{depot_name}: public manifest gid {gid}"),
+            None => println!("   - depot {depot_id}{depot_name}: (geen public manifest)"),
         }
     }
 
@@ -486,6 +565,7 @@ async fn maybe_install_depot(
     session: &mut LoggedOnSession,
     app_id: u32,
     app_info: &steam_content::AppInfo,
+    relogin: &Relogin,
 ) -> Option<std::path::PathBuf> {
     if !confirm("Een depot downloaden en installeren?", false) {
         return None;
@@ -504,6 +584,19 @@ async fn maybe_install_depot(
         return None;
     }
     let install_dir = std::path::PathBuf::from(install_dir);
+
+    // The user just spent time typing at the prompts, and this CLI sends no
+    // heartbeat, so Steam's websocket gateway has likely dropped the CM
+    // connection by now (the next request would fail with "Connection
+    // reset"). Open a fresh connection and log on again before the first
+    // CM call of the install.
+    println!("  opnieuw verbinden met Steam voor de installatie...");
+    match reconnect(relogin).await {
+        Ok(fresh_session) => *session = fresh_session,
+        Err(e) => println!(
+            "  waarschuwing: opnieuw verbinden is mislukt ({e:#}); probeer de bestaande verbinding"
+        ),
+    }
 
     match install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
         Ok(()) => Some(install_dir),
