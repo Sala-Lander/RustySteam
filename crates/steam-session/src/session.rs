@@ -232,7 +232,15 @@ impl LoggedOnSession {
     }
 
     fn decode_and_queue(&mut self, payload: &[u8]) -> Result<(), SessionError> {
-        let envelope = proto_envelope::decode(payload)?;
+        let envelope = match proto_envelope::decode(payload) {
+            Ok(envelope) => envelope,
+            // Steam sometimes pushes old struct-format messages without the
+            // protobuf flag (seen live right after logon: EMsg 798,
+            // k_EMsgClientUpdateGuestPassesList). This client has no use for
+            // them, so skip them instead of failing the logon or request.
+            Err(proto_envelope::EnvelopeError::NotProtobuf { .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
         if envelope.emsg == K_EMSG_MULTI {
             let multi_msg = CMsgMulti::decode(envelope.body)?;
             let sub_packets = multi::unwrap(

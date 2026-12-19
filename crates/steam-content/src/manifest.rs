@@ -200,20 +200,41 @@ fn decrypt_filenames(
     payload: &mut ContentManifestPayload,
     depot_key: &[u8; steam_crypto::symmetric::KEY_LEN],
 ) -> Result<(), ManifestError> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
     for mapping in &mut payload.mappings {
-        let Some(filename) = mapping.filename.take() else {
-            continue;
-        };
-        let encrypted = STANDARD.decode(filename.trim())?;
-        let mut decrypted = steam_crypto::decrypt(&encrypted, depot_key)?;
-        if decrypted.last() == Some(&0) {
-            decrypted.pop();
+        if let Some(filename) = mapping.filename.take() {
+            mapping.filename = Some(decrypt_encrypted_name(&filename, depot_key)?);
         }
-        mapping.filename = Some(String::from_utf8(decrypted)?);
+        // Symlink targets are encrypted the same way as the filenames.
+        if let Some(linktarget) = mapping.linktarget.take() {
+            mapping.linktarget = Some(if linktarget.is_empty() {
+                linktarget
+            } else {
+                decrypt_encrypted_name(&linktarget, depot_key)?
+            });
+        }
     }
     Ok(())
+}
+
+/// Decrypt one base64-encoded, encrypted manifest string (filename or
+/// linktarget): Steam wraps the base64 text with newlines (seen live at 72
+/// characters), which strict base64 decoding rejects, so all whitespace is
+/// dropped first. The bytes are then the same ECB-encrypted-IV + CBC-PKCS7
+/// scheme `steam_crypto::decrypt` uses everywhere else, with a trailing NUL
+/// terminator after the UTF-8 name.
+fn decrypt_encrypted_name(
+    name: &str,
+    depot_key: &[u8; steam_crypto::symmetric::KEY_LEN],
+) -> Result<String, ManifestError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let cleaned: String = name.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let encrypted = STANDARD.decode(cleaned)?;
+    let mut decrypted = steam_crypto::decrypt(&encrypted, depot_key)?;
+    if let Some(nul) = decrypted.iter().position(|&b| b == 0) {
+        decrypted.truncate(nul);
+    }
+    Ok(String::from_utf8(decrypted)?)
 }
 
 #[cfg(test)]
@@ -290,5 +311,34 @@ mod tests {
             payload.mappings[0].filename.as_deref(),
             Some("bin\\game.exe")
         );
+    }
+
+    #[test]
+    fn decrypts_newline_wrapped_base64_filenames_and_linktargets() {
+        let key = [0x7Au8; steam_crypto::symmetric::KEY_LEN];
+        let filename = base64::engine::general_purpose::STANDARD
+            .encode(steam_crypto::encrypt(b"Helltaker_Data/sharedassets0.assets\0", &key));
+        // Steam wraps the base64 in newlines; decoding must ignore them.
+        let wrapped: String = filename
+            .as_bytes()
+            .chunks(72)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let link = base64::engine::general_purpose::STANDARD
+            .encode(steam_crypto::encrypt(b"target/file\0", &key));
+        let mut payload = ContentManifestPayload {
+            mappings: vec![steam_protos::content_manifest_payload::FileMapping {
+                filename: Some(wrapped),
+                linktarget: Some(link),
+                ..Default::default()
+            }],
+        };
+        decrypt_filenames(&mut payload, &key).unwrap();
+        assert_eq!(
+            payload.mappings[0].filename.as_deref(),
+            Some("Helltaker_Data/sharedassets0.assets")
+        );
+        assert_eq!(payload.mappings[0].linktarget.as_deref(), Some("target/file"));
     }
 }
