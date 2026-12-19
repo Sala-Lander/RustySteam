@@ -554,12 +554,15 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<st
     Some(info)
 }
 
-/// Offer to actually install one of the app's depots to disk - the first
-/// end-to-end exercise of the full phase4+5 pipeline (CDN discovery, depot
-/// key, manifest, chunk download, file assembly) from this CLI, against
-/// the real network. Always does a fresh/resume install (no diff against
-/// an older manifest yet) - that path is already covered by
-/// `steam-install`'s own unit tests; wiring up a real previous-manifest
+/// Offer to actually install one or more of the app's depots to disk - the
+/// first end-to-end exercise of the full phase4+5 pipeline (CDN discovery,
+/// depot key, manifest, chunk download, file assembly) from this CLI,
+/// against the real network. Several depot ids can be given at once (comma
+/// or space separated, e.g. `1289311,1289315`); each is installed into the
+/// same directory, one after the other, and tracked per depot in the
+/// directory's `.rustysteam-state.json`. Always does a fresh/resume install
+/// (no diff against an older manifest yet) - that path is already covered
+/// by `steam-install`'s own unit tests; wiring up a real previous-manifest
 /// diff from the CLI is left for later.
 async fn maybe_install_depot(
     session: &mut LoggedOnSession,
@@ -571,13 +574,29 @@ async fn maybe_install_depot(
         return None;
     }
 
-    let depot_id: u32 = match prompt("Depot-ID: ").ok().and_then(|s| s.parse().ok()) {
-        Some(id) => id,
-        None => {
-            println!("  ongeldige depot-ID.");
-            return None;
+    let raw = prompt("Depot-ID('s), gescheiden door komma's (bv. 1289311,1289315): ")
+        .unwrap_or_default();
+    let mut depot_ids: Vec<u32> = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if part.is_empty() {
+            continue;
         }
-    };
+        match part.parse::<u32>() {
+            Ok(id) => {
+                if !depot_ids.contains(&id) {
+                    depot_ids.push(id);
+                }
+            }
+            Err(_) => {
+                println!("  '{part}' is geen geldige depot-ID; installatie overgeslagen.");
+                return None;
+            }
+        }
+    }
+    if depot_ids.is_empty() {
+        println!("  geen depot-ID opgegeven, installatie overgeslagen.");
+        return None;
+    }
     let install_dir = prompt("Installatiemap: ").unwrap_or_default();
     if install_dir.is_empty() {
         println!("  geen map opgegeven, installatie overgeslagen.");
@@ -585,26 +604,28 @@ async fn maybe_install_depot(
     }
     let install_dir = std::path::PathBuf::from(install_dir);
 
-    // The user just spent time typing at the prompts, and this CLI sends no
-    // heartbeat, so Steam's websocket gateway has likely dropped the CM
-    // connection by now (the next request would fail with "Connection
-    // reset"). Open a fresh connection and log on again before the first
-    // CM call of the install.
-    println!("  opnieuw verbinden met Steam voor de installatie...");
-    match reconnect(relogin).await {
-        Ok(fresh_session) => *session = fresh_session,
-        Err(e) => println!(
-            "  waarschuwing: opnieuw verbinden is mislukt ({e:#}); probeer de bestaande verbinding"
-        ),
-    }
+    let mut installed_dir = None;
+    for depot_id in depot_ids {
+        println!("\n  === depot {depot_id} ===");
+        // The user spent time typing at the prompts and a download can take
+        // a while, and this CLI sends no heartbeat, so Steam's websocket
+        // gateway has likely dropped the CM connection by now (the next
+        // request would fail with "Connection reset"). Open a fresh
+        // connection and log on again before the CM calls of each depot.
+        println!("  opnieuw verbinden met Steam voor de installatie...");
+        match reconnect(relogin).await {
+            Ok(fresh_session) => *session = fresh_session,
+            Err(e) => println!(
+                "  waarschuwing: opnieuw verbinden is mislukt ({e:#}); probeer de bestaande verbinding"
+            ),
+        }
 
-    match install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
-        Ok(()) => Some(install_dir),
-        Err(e) => {
-            println!("  installatie mislukt: {e:#}");
-            None
+        match install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
+            Ok(()) => installed_dir = Some(install_dir.clone()),
+            Err(e) => println!("  installatie van depot {depot_id} mislukt: {e:#}"),
         }
     }
+    installed_dir
 }
 
 async fn install_depot_from_cdn(
@@ -618,9 +639,18 @@ async fn install_depot_from_cdn(
         .ok_or_else(|| anyhow!("depot {depot_id} heeft geen public manifest"))?;
 
     println!("  depot-sleutel ophalen...");
-    let depot_key = steam_content::get_depot_decryption_key(session, app_id, depot_id)
-        .await
-        .context("depot-sleutel ophalen is mislukt")?;
+    let depot_key = match steam_content::get_depot_decryption_key(session, app_id, depot_id).await {
+        Ok(key) => key,
+        // EResult 15 (AccessDenied): Steam only hands out a depot key to an
+        // account that has a license for the app. Free games still have to
+        // be added to the library once before that is true.
+        Err(steam_content::DepotKeyError::Rejected(15)) => {
+            return Err(anyhow!(
+                "depot-sleutel ophalen is mislukt: Steam weigert de sleutel voor depot {depot_id} (EResult 15 = AccessDenied). Je account heeft waarschijnlijk geen licentie voor app {app_id}. Voeg het spel eerst (gratis) toe aan je bibliotheek op store.steampowered.com met hetzelfde account en probeer het opnieuw."
+            ));
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context("depot-sleutel ophalen is mislukt")),
+    };
 
     println!("  CDN-servers opzoeken...");
     let servers = cdn_directory::get_servers_for_steam_pipe(session, 0, None)

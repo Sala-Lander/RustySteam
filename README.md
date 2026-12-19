@@ -19,10 +19,12 @@ Target platform: Windows. UI framework: [iced](https://iced.rs).
 
 Quick smoke tests only: `cargo run -p steam-cli`. It logs in, lists packages, fetches PICS, installs a depot, and launches a game.
 
-The default app is Helltaker (1289310): free, single-player, about 65 MB, no anti-cheat, and it runs without the Steam client. Install depot 1289311 (Windows 64-bit, or 1289313 for 32-bit) and launch.
+The default app is Helltaker (1289310): free, single-player, about 65 MB, no anti-cheat, and it runs without the Steam client. Install depot 1289311 (Windows 64-bit) and 1289315 (tiny local depot) - type `1289311,1289315` at the depot prompt, several ids separated by commas are installed one after the other into the same folder. 1289313 is the 32-bit build (do not mix it with 1289311); 1289312 is macOS and 1289314 is Linux.
 
 Yes/no prompts accept `j`, `ja`, `y` and `yes` (empty answer picks the shown default).
 
 After a successful login the CLI saves the login to `%APPDATA%\RustySteam\session.json` (refresh token + guard data, plain text - treat it like a password). The next run can then log on without a password or Steam Guard code (`steam_auth::save_session` / `load_session` / `remove_session`). The file is only removed when Steam itself rejects the token; a network error keeps it. Before installing a depot the CLI opens a fresh connection and logs on again, because Steam drops a websocket that stays silent while the user types at the prompts.
 
 `EResult 5` from `BeginAuthSessionViaCredentials` means Steam rejected the account name/password pair: use the account name (not the email address) and type the password again.
+
+`EResult 15` (AccessDenied) while fetching a depot key means the account has no license for that app. Free games must be added to the Steam library once (on the store page, with the same account) before a depot key is handed out.
