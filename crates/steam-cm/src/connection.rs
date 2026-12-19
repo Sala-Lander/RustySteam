@@ -327,7 +327,13 @@ impl CmConnection {
                 Some(payload) => payload,
                 None => self.recv_decrypted().await?,
             };
-            let envelope = proto_envelope::decode(&payload)?;
+            let envelope = match proto_envelope::decode(&payload) {
+                Ok(envelope) => envelope,
+                // Old struct-format pushes (no protobuf flag) are not
+                // replies to this call - skip them rather than aborting.
+                Err(EnvelopeError::NotProtobuf { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            };
 
             if envelope.emsg == K_EMSG_MULTI {
                 let multi_msg = CMsgMulti::decode(envelope.body)?;
