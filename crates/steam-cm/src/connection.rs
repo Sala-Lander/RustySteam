@@ -32,7 +32,7 @@ use std::net::SocketAddr;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
-use steam_protos::{CMsgClientHello, CMsgProtoBufHeader};
+use steam_protos::{CMsgClientHello, CMsgMulti, CMsgProtoBufHeader};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -40,7 +40,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::emsg::{
     K_EMSG_CHANNEL_ENCRYPT_REQUEST, K_EMSG_CHANNEL_ENCRYPT_RESPONSE, K_EMSG_CHANNEL_ENCRYPT_RESULT,
-    K_EMSG_CLIENT_HELLO, K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED,
+    K_EMSG_CLIENT_HELLO, K_EMSG_MULTI, K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED,
     K_EMSG_SERVICE_METHOD_RESPONSE,
 };
 use crate::framing::{self, FramingError};
@@ -280,11 +280,13 @@ impl CmConnection {
     /// matching the `service`/`rpc` names in the relevant `.proto` file).
     ///
     /// Blocks until the matching reply arrives, identified by `jobid_target`
-    /// echoing back the job id this call sent. Any other message received in
-    /// the meantime is currently dropped - fine while all we're doing is
-    /// this call-and-wait-for-one-reply pattern, but a client juggling
-    /// several concurrent jobs or unsolicited server pushes will need a
-    /// proper dispatcher in a later phase.
+    /// echoing back the job id this call sent. Replies can arrive wrapped in
+    /// a `CMsgMulti` (seen live on unauthenticated auth calls); those are
+    /// unwrapped and each sub-message is checked in turn. Any other message
+    /// received in the meantime is currently dropped - fine while all we're
+    /// doing is this call-and-wait-for-one-reply pattern, but a client
+    /// juggling several concurrent jobs or unsolicited server pushes will
+    /// need a proper dispatcher in a later phase.
     pub async fn call_service_method_unauthed<Req, Resp>(
         &mut self,
         job_name: &str,
@@ -297,11 +299,13 @@ impl CmConnection {
         let job_id = self.next_job_id;
         self.next_job_id += 1;
 
+        // Same header shape `steam-cm-protocol` (the crate steamie uses)
+        // sends: job id, jobid_target = NO_JOB_ID (u64::MAX), and the method
+        // name. realm/steamid stay unset for an unauthenticated call.
         let header = CMsgProtoBufHeader {
             jobid_source: Some(job_id),
+            jobid_target: Some(u64::MAX),
             target_job_name: Some(job_name.to_string()),
-            realm: Some(1),
-            steamid: Some(0),
             ..Default::default()
         };
 
@@ -313,9 +317,29 @@ impl CmConnection {
         );
         self.send_encrypted(&packet).await?;
 
+        // Sub-packets unwrapped from a CMsgMulti go to the front of this
+        // queue and are checked before reading the next wire message; a
+        // Multi can even contain another Multi.
+        let mut unwrapped: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+
         loop {
-            let payload = self.recv_decrypted().await?;
+            let payload = match unwrapped.pop_front() {
+                Some(payload) => payload,
+                None => self.recv_decrypted().await?,
+            };
             let envelope = proto_envelope::decode(&payload)?;
+
+            if envelope.emsg == K_EMSG_MULTI {
+                let multi_msg = CMsgMulti::decode(envelope.body)?;
+                let sub_packets = crate::multi::unwrap(
+                    &multi_msg.message_body.unwrap_or_default(),
+                    multi_msg.size_unzipped.unwrap_or(0),
+                )?;
+                for sub in sub_packets.into_iter().rev() {
+                    unwrapped.push_front(sub);
+                }
+                continue;
+            }
 
             if envelope.header.jobid_target != Some(job_id) {
                 // Not our reply (or a message with no job id at all) - keep
@@ -362,6 +386,8 @@ pub enum ServiceMethodError {
     Envelope(#[from] EnvelopeError),
     #[error("server replied with EMsg {got}, expected ServiceMethodResponse ({K_EMSG_SERVICE_METHOD_RESPONSE})")]
     UnexpectedReply { got: u32 },
+    #[error(transparent)]
+    Multi(#[from] crate::multi::MultiError),
     #[error("{job_name} failed: EResult {eresult}{}", error_message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default())]
     Failed {
         job_name: String,

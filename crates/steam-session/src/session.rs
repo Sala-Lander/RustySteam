@@ -24,7 +24,7 @@ use steam_cm::{
 use steam_protos::{CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti, CMsgProtoBufHeader};
 use thiserror::Error;
 
-use crate::multi::{self, MultiError};
+use steam_cm::multi::{self, MultiError};
 
 /// `EOSType::Windows10`, confirmed against SteamKit's `EOSType` enum -
 /// good enough for every supported Windows version until the client cares

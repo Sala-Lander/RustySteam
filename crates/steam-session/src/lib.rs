@@ -3,7 +3,6 @@
 //! (`CMsgClientLogon`), then giving the rest of the client (content system,
 //! friends, ...) a logged-on session to send further requests over.
 
-mod multi;
 mod session;
 
 pub use session::{

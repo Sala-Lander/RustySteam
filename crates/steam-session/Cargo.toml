@@ -11,6 +11,5 @@ publish = false
 steam-cm = { path = "../steam-cm" }
 steam-protos = { path = "../steam-protos" }
 prost = { workspace = true }
-flate2 = "1"
 tokio = { workspace = true }
 thiserror = { workspace = true }

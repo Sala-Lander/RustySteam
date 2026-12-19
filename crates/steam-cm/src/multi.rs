@@ -1,12 +1,14 @@
 //! Unwrapping `CMsgMulti` - the server's way of batching several messages
-//! (e.g. the logon response and the license list) into one wire packet.
+//! into one wire packet. It does this for logged-on sessions (e.g. the
+//! license list) *and* for some unauthenticated service-method replies
+//! (seen live: `GetPasswordRSAPublicKey` answers arrived wrapped like this).
 //!
 //! Confirmed against SteamKit's `CMClient.HandleMulti`: the body is
 //! optionally gzip-compressed (iff `size_unzipped > 0`), and once
 //! decompressed is just `[u32 length (LE)][that many raw packet bytes]`
 //! repeated to the end - each "raw packet" being a complete, independently
 //! decodable message in the same framing `proto_envelope` already handles
-//! (so a sub-message can itself be another `CMsgMulti`; the caller is
+//! (so a sub-message can itself be another `CMsgMulti`; callers are
 //! expected to unwrap recursively).
 
 use std::io::Read;
