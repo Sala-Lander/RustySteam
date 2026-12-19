@@ -1,4 +1,5 @@
-//! Steam login: password encryption, Steam Guard, and polling for tokens.
+//! Steam login: password encryption, Steam Guard, polling for tokens, and
+//! (optionally) saving the resulting refresh token for the next run.
 //!
 //! Built directly on `steam-cm`'s `CmConnection` - the whole flow
 //! (`Authentication.GetPasswordRSAPublicKey`, `BeginAuthSessionViaCredentials`,
@@ -32,12 +33,20 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! To skip the password/Steam Guard next time, save the tokens with
+//! [`save_session`] (see the `store` module docs for what is stored, where,
+//! and the caveats) and reuse the refresh token on the next logon.
 
 mod flow;
 mod password;
+mod store;
 
 pub use flow::{
     begin_auth_session_via_credentials, poll_until_tokens, submit_steam_guard_code, AllowedConfirmation,
     AuthError, AuthSession, GuardKind, LoginTokens,
 };
 pub use password::{encrypt_password, EncryptedPassword, PasswordEncryptError};
+pub use store::{
+    default_session_path, load_session, remove_session, save_session, StoredLogin, StoreError,
+};

@@ -1,10 +1,11 @@
 //! A small interactive smoke-test CLI, not a library: logs in against the
 //! real Steam network with a username/password/Steam Guard code
-//! (`steam-auth` + `steam-session`), prints whatever owned packages come
-//! back, fetches one app's PICS info (`steam-content`), optionally
-//! installs one of its depots (`steam-install`), and - phase 6 - can then
-//! launch the installed app (`steam-launch`): parse its `config.launch`
-//! entries, pick the Windows one, and spawn the process.
+//! (`steam-auth` + `steam-session`), or with the refresh token saved by an
+//! earlier run, prints whatever owned packages come back, fetches one app's
+//! PICS info (`steam-content`), optionally installs one of its depots
+//! (`steam-install`), and - phase 6 - can then launch the installed app
+//! (`steam-launch`): parse its `config.launch` entries, pick the Windows
+//! one, and spawn the process.
 //!
 //! Run it with `cargo run -p steam-cli` and follow the prompts. Everything
 //! here is a thin, deliberately unpolished wrapper around the library
@@ -34,52 +35,162 @@ use steam_session::{LogOnParams, LoggedOnSession};
 async fn main() -> Result<()> {
     println!("=== RustySteam CLI - handmatige smoke test (login, licenses, PICS) ===\n");
 
-    let username = prompt("Steam-gebruikersnaam: ")?;
-    let password =
-        rpassword::prompt_password("Steam-wachtwoord (niet zichtbaar): ").context("wachtwoord lezen mislukt")?;
+    // A login saved by an earlier run: its refresh token is enough to log
+    // on again, so no username/password/Steam Guard is needed.
+    let session_path = steam_auth::default_session_path();
+    let stored = match session_path.as_deref() {
+        Some(path) => match steam_auth::load_session(path) {
+            Ok(login) => login,
+            Err(e) => {
+                eprintln!("  opgeslagen login lezen is mislukt (negeren): {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let reuse_stored = match &stored {
+        Some(login) => {
+            let place = session_path
+                .as_deref()
+                .map(|p| format!(" ({})", p.display()))
+                .unwrap_or_default();
+            println!("Opgeslagen login gevonden voor '{}'{place}.", login.account_name);
+            confirm("Doorgaan met de opgeslagen login (geen wachtwoord nodig)?", true)
+        }
+        None => false,
+    };
+
+    let mut credentials: Option<(String, String)> = None;
+    if !reuse_stored {
+        let username = prompt("Steam-accountnaam (niet je e-mailadres): ")?;
+        let password = rpassword::prompt_password("Steam-wachtwoord (niet zichtbaar): ")
+            .context("wachtwoord lezen mislukt")?;
+        // Only the length, never the password itself - lets the user spot
+        // an empty or badly pasted entry without echoing the secret.
+        println!("  wachtwoord ontvangen: {} tekens.", password.chars().count());
+        credentials = Some((username, password));
+    }
     let app_id = prompt_app_id()?;
 
     println!("\n[1/5] CM-server opzoeken en verbinden...");
     let mut connection = connect_to_cm().await?;
     println!("  verbonden (universe = {})", connection.universe);
 
-    println!("\n[2/5] Inloggen met gebruikersnaam/wachtwoord...");
-    let auth_session = steam_auth::begin_auth_session_via_credentials(
-        &mut connection,
-        &username,
-        &password,
-        "RustySteam CLI",
-        None,
-    )
-    .await
-    .context("BeginAuthSessionViaCredentials is mislukt")?;
-
-    let tokens = if auth_session.needs_no_guard() {
-        steam_auth::poll_until_tokens(&mut connection, &auth_session, 30)
-            .await
-            .context("inloggen zonder Steam Guard is mislukt")?
+    let (mut session, mut licenses) = if reuse_stored {
+        let login = match stored.as_ref() {
+            Some(login) => login,
+            None => return Err(anyhow!("interne fout: opgeslagen login ontbreekt")),
+        };
+        println!("\n[2/5] Inloggen met het opgeslagen token (geen wachtwoord nodig)...");
+        let failed = LoggedOnSession::log_on(
+            connection,
+            LogOnParams {
+                account_name: &login.account_name,
+                refresh_token: &login.refresh_token,
+                steam_id: login.steam_id,
+                cell_id: 0,
+                machine_name: "RustySteam CLI",
+            },
+        )
+        .await;
+        match failed {
+            Ok((session, licenses)) => {
+                println!(
+                    "  ingelogd als '{}'. SteamID = {}",
+                    login.account_name, session.steam_id
+                );
+                println!("\n[3/5] CMsgClientLogon versturen... (overgeslagen: token werkte direct)");
+                (session, licenses)
+            }
+            Err(e) => {
+                // Steam no longer accepts this refresh token (expired,
+                // revoked, logged out elsewhere). Drop it so the next run
+                // asks for the password again instead of retrying it.
+                if let Some(path) = session_path.as_deref() {
+                    let _ = steam_auth::remove_session(path);
+                }
+                return Err(anyhow::Error::new(e).context(
+                    "CMsgClientLogon met de opgeslagen login is mislukt; de opgeslagen login is verwijderd - start opnieuw en log in met je wachtwoord",
+                ));
+            }
+        }
     } else {
-        resolve_steam_guard(&mut connection, &auth_session).await?
-    };
-    println!(
-        "  ingelogd als '{}'.",
-        tokens.account_name.as_deref().unwrap_or(&username)
-    );
+        let (username, password) = match credentials {
+            Some(pair) => pair,
+            None => return Err(anyhow!("interne fout: geen wachtwoord gevraagd")),
+        };
+        // Saved guard data for this same account (e.g. left over from an
+        // older token that Steam no longer accepts) lets Steam skip asking
+        // for a Steam Guard code again.
+        let saved_guard_data = stored
+            .as_ref()
+            .filter(|login| login.account_name.eq_ignore_ascii_case(&username))
+            .and_then(|login| login.guard_data.clone());
 
-    println!("\n[3/5] CMsgClientLogon versturen...");
-    let (mut session, mut licenses) = LoggedOnSession::log_on(
-        connection,
-        LogOnParams {
-            account_name: &username,
-            refresh_token: &tokens.refresh_token,
-            steam_id: auth_session.steamid,
-            cell_id: 0,
-            machine_name: "RustySteam CLI",
-        },
-    )
-    .await
-    .context("CMsgClientLogon is mislukt")?;
-    println!("  ingelogd. SteamID = {}", session.steam_id);
+        println!("\n[2/5] Inloggen met accountnaam/wachtwoord...");
+        let auth_session = match steam_auth::begin_auth_session_via_credentials(
+            &mut connection,
+            &username,
+            &password,
+            "RustySteam CLI",
+            saved_guard_data,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(e) => {
+                report_invalid_password_hint(&e, &username);
+                return Err(anyhow::Error::new(e)
+                    .context("BeginAuthSessionViaCredentials is mislukt"));
+            }
+        };
+
+        let tokens = if auth_session.needs_no_guard() {
+            steam_auth::poll_until_tokens(&mut connection, &auth_session, 30)
+                .await
+                .context("inloggen zonder Steam Guard is mislukt")?
+        } else {
+            resolve_steam_guard(&mut connection, &auth_session).await?
+        };
+        let account_name = tokens.account_name.clone().unwrap_or_else(|| username.clone());
+        println!("  ingelogd als '{account_name}'.");
+
+        println!("\n[3/5] CMsgClientLogon versturen...");
+        let (session, licenses) = LoggedOnSession::log_on(
+            connection,
+            LogOnParams {
+                account_name: &account_name,
+                refresh_token: &tokens.refresh_token,
+                steam_id: auth_session.steamid,
+                cell_id: 0,
+                machine_name: "RustySteam CLI",
+            },
+        )
+        .await
+        .context("CMsgClientLogon is mislukt")?;
+        println!("  ingelogd. SteamID = {}", session.steam_id);
+
+        // Only save after the logon itself succeeded, so a token Steam
+        // rejects never ends up on disk.
+        if let Some(path) = session_path.as_deref() {
+            let login = steam_auth::StoredLogin {
+                account_name: account_name.clone(),
+                steam_id: auth_session.steamid,
+                refresh_token: tokens.refresh_token.clone(),
+                guard_data: tokens.new_guard_data.clone(),
+                saved_at: unix_now(),
+            };
+            match steam_auth::save_session(path, &login) {
+                Ok(()) => println!(
+                    "  login opgeslagen in {} - de volgende keer is geen wachtwoord nodig.",
+                    path.display()
+                ),
+                Err(e) => println!("  login opslaan is mislukt (inloggen werkt verder wel): {e}"),
+            }
+        }
+        (session, licenses)
+    };
 
     println!("\n[4/5] Owned packages/licenties...");
     if licenses.is_empty() {
@@ -109,6 +220,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn prompt(label: &str) -> Result<String> {
     print!("{label}");
     io::stdout().flush().context("stdout flushen mislukt")?;
@@ -117,6 +235,47 @@ fn prompt(label: &str) -> Result<String> {
         .read_line(&mut line)
         .context("invoer lezen mislukt")?;
     Ok(line.trim().to_string())
+}
+
+/// Ask a yes/no question. "j", "ja", "y" and "yes" (any capitalisation) all
+/// count as yes, so answering in Dutch or English both works; an empty
+/// answer picks `default_yes`, anything else is no.
+fn confirm(question: &str, default_yes: bool) -> bool {
+    let choices = if default_yes { "(J/n)" } else { "(j/N)" };
+    let answer = prompt(&format!("\n{question} {choices}: ")).unwrap_or_default();
+    if answer.is_empty() {
+        return default_yes;
+    }
+    matches!(answer.to_lowercase().as_str(), "j" | "ja" | "y" | "yes")
+}
+
+/// `EResult 5` (`InvalidPassword`) from `BeginAuthSessionViaCredentials`
+/// means Steam did not accept the account name / password pair - in
+/// practice a typo, a pasted password with extra characters, or an email
+/// address typed where Steam wants the account name. Print that in plain
+/// words before the raw error, since the bare "EResult 5" says nothing.
+fn report_invalid_password_hint(error: &steam_auth::AuthError, username: &str) {
+    let is_invalid_password = matches!(
+        error,
+        steam_auth::AuthError::ServiceMethod(steam_cm::ServiceMethodError::Failed {
+            eresult: 5,
+            ..
+        })
+    );
+    if !is_invalid_password {
+        return;
+    }
+
+    eprintln!("\n  Steam zei: EResult 5 (InvalidPassword) = accountnaam of wachtwoord onjuist.");
+    if username.contains('@') {
+        eprintln!(
+            "  Je vulde een e-mailadres in bij de accountnaam. Steam verwacht de accountnaam waarmee je inlogt, niet je e-mailadres."
+        );
+    } else {
+        eprintln!(
+            "  Controleer de accountnaam (niet je e-mailadres) en typ of plak het wachtwoord opnieuw. Let ook op Caps Lock."
+        );
+    }
 }
 
 fn prompt_app_id() -> Result<u32> {
@@ -328,8 +487,7 @@ async fn maybe_install_depot(
     app_id: u32,
     app_info: &steam_content::AppInfo,
 ) -> Option<std::path::PathBuf> {
-    let answer = prompt("\nEen depot downloaden en installeren? (j/N): ").unwrap_or_default();
-    if !answer.eq_ignore_ascii_case("j") {
+    if !confirm("Een depot downloaden en installeren?", false) {
         return None;
     }
 
@@ -484,10 +642,7 @@ fn write_acf_manifest(
         .and_then(steam_vdf::Vdf::as_str)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let last_updated = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let last_updated = unix_now();
 
     let depots = [AcfDepot {
         depot_id,
@@ -520,14 +675,13 @@ fn write_acf_manifest(
 /// installed in an earlier run of this CLI).
 ///
 /// This genuinely spawns a process - on a machine that actually has the
-/// game installed at that path, running `steam-cli` with this answered
-/// "j" will start the real game. On a dev machine without the game (or on
-/// this project's own Linux dev sandbox, where a Windows .exe can't run at
-/// all), the spawn will simply fail and print why - that's expected, not
-/// a bug in this step.
+/// game installed at that path, running `steam-cli` and answering the
+/// launch prompt with "j" will start the real game. On a dev machine
+/// without the game (or on this project's own Linux dev sandbox, where a
+/// Windows .exe can't run at all), the spawn will simply fail and print
+/// why - that's expected, not a bug in this step.
 fn maybe_launch_app(app_id: u32, app_info: &steam_content::AppInfo, installed_dir_hint: Option<&Path>) {
-    let answer = prompt("\nDe app launchen? (j/N): ").unwrap_or_default();
-    if !answer.eq_ignore_ascii_case("j") {
+    if !confirm("De app launchen?", false) {
         return;
     }
 
@@ -568,8 +722,7 @@ fn maybe_launch_app(app_id: u32, app_info: &steam_content::AppInfo, installed_di
         "  entry {}: {}{}",
         plan.entry.index,
         plan.command.executable_path.display(),
-        plan
-            .entry
+        plan.entry
             .description
             .as_deref()
             .map(|d| format!(" ({d})"))

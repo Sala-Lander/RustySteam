@@ -19,4 +19,8 @@ Target platform: Windows. UI framework: [iced](https://iced.rs).
 
 Quick smoke tests only: `cargo run -p steam-cli`. It logs in, lists packages, fetches PICS, installs a depot, and launches a game.
 
-Network code is tested with unit tests and a fake CM server, not yet confirmed against the live Steam network.
+Yes/no prompts accept `j`, `ja`, `y` and `yes` (empty answer picks the shown default).
+
+After a successful login the CLI saves the login to `%APPDATA%\RustySteam\session.json` (refresh token + guard data, plain text - treat it like a password). The next run can then log on without a password or Steam Guard code (`steam_auth::save_session` / `load_session` / `remove_session`).
+
+`EResult 5` from `BeginAuthSessionViaCredentials` means Steam rejected the account name/password pair: use the account name (not the email address) and type the password again.

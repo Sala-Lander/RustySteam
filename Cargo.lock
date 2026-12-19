@@ -1616,6 +1616,8 @@ dependencies = [
  "hex",
  "rand 0.8.8",
  "rsa",
+ "serde",
+ "serde_json",
  "steam-cm",
  "steam-protos",
  "thiserror 2.0.21",
