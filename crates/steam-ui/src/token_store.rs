@@ -204,7 +204,7 @@ mod dpapi {
     unsafe fn take_owned(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
         let slice = std::slice::from_raw_parts(out.pbData, out.cbData as usize);
         let owned = slice.to_vec();
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(out.pbData as *mut _)));
+        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out.pbData as *mut _));
         owned
     }
 
