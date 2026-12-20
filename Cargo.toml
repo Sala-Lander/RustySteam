@@ -11,6 +11,7 @@ members = [
     "crates/steam-install",
     "crates/steam-launch",
     "crates/steam-cli",
+    "crates/steam-ui",
 ]
 
 [workspace.package]
@@ -43,3 +44,12 @@ rpassword = "7"
 # with spaces, e.g. `-foo "some path"`), which a naive `split_whitespace`
 # would break on.
 shlex = "1"
+
+# UI phase additions. iced's "tokio" executor feature is enabled so the UI
+# can freely use tokio::time::sleep etc. inside Task::future/Task::perform -
+# matching the tokio runtime every backend crate above already uses, which
+# matters once this UI is wired to the real login/content/install/launch
+# calls instead of today's mock data.
+iced = { version = "0.14", default-features = true, features = ["tokio", "svg", "advanced"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,459 @@
+//! The login screen: account name + password, an optional Steam Guard
+//! step, and a "remember me" checkbox that - on success - saves the
+//! session via [`crate::token_store`] so next launch can skip straight
+//! past this screen.
+//!
+//! This phase has no real network: [`Step`] walks through the same shape
+//! the live flow will have (`steam_cm::CmConnection::connect` ->
+//! `steam_auth::begin_auth_session_via_credentials` -> optionally
+//! `submit_steam_guard_code` -> `steam_auth::poll_until_tokens` ->
+//! `steam_session::LoggedOnSession::log_on`, per `steam-cli`'s own
+//! `main.rs`) with each step replaced by a short simulated delay, so the
+//! loading/error states are real and wiring the real calls in later is a
+//! matter of swapping what each `Task` does, not how this screen is built.
+
+use iced::widget::{button, checkbox, column, container, row, text, text_input};
+use iced::{Alignment, Element, Length, Task};
+
+use crate::data::mock::{MOCK_PERSONA, MOCK_STEAM_ID, MOCK_STEP_DELAY};
+use crate::data::model::Account;
+use crate::icons::{self, icon};
+use crate::theme;
+use crate::token_store::CachedSession;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    AccountNameChanged(String),
+    PasswordChanged(String),
+    RememberMeToggled(bool),
+    GuardCodeChanged(String),
+    Submit,
+    SubmitGuardCode,
+    ContinueWithSavedSession,
+    UseDifferentAccount,
+    // Internal - the mock flow's steps, scheduled by `update` and never
+    // constructed by the view.
+    StepConnected,
+    StepCredentialsAccepted { needs_guard: bool },
+    StepGuardAccepted,
+    StepLoggedOn,
+}
+
+/// What `update` hands back to `app.rs` for the one thing this screen
+/// can't resolve on its own: finishing means switching screens.
+pub enum Outcome {
+    None,
+    LoggedIn { account: Account, remember: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// Nothing entered yet, or a previous attempt failed - the form is
+    /// editable and a submit is possible.
+    Idle,
+    Connecting,
+    SigningIn,
+    AwaitingGuardCode,
+    VerifyingGuard,
+    FinishingLogon,
+}
+
+impl Step {
+    fn is_busy(&self) -> bool {
+        !matches!(self, Step::Idle | Step::AwaitingGuardCode)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Step::Idle | Step::AwaitingGuardCode => "",
+            Step::Connecting => "Verbinden met Steam...",
+            Step::SigningIn => "Aanmelden...",
+            Step::VerifyingGuard => "Code verifiëren...",
+            Step::FinishingLogon => "Sessie starten...",
+        }
+    }
+}
+
+pub struct State {
+    account_name: String,
+    password: String,
+    remember_me: bool,
+    guard_code: String,
+    step: Step,
+    error: Option<String>,
+    /// A session [`token_store::load`] found at boot - offered as a
+    /// one-click "continue as" shortcut instead of the full form.
+    saved_session: Option<CachedSession>,
+}
+
+impl State {
+    pub fn new(saved_session: Option<CachedSession>) -> Self {
+        Self {
+            account_name: String::new(),
+            password: String::new(),
+            remember_me: saved_session.is_some(),
+            guard_code: String::new(),
+            step: Step::Idle,
+            error: None,
+            saved_session,
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> (Task<Message>, Outcome) {
+        match message {
+            Message::AccountNameChanged(v) => {
+                self.account_name = v;
+                (Task::none(), Outcome::None)
+            }
+            Message::PasswordChanged(v) => {
+                self.password = v;
+                (Task::none(), Outcome::None)
+            }
+            Message::RememberMeToggled(v) => {
+                self.remember_me = v;
+                (Task::none(), Outcome::None)
+            }
+            Message::GuardCodeChanged(v) => {
+                self.guard_code = v;
+                (Task::none(), Outcome::None)
+            }
+            Message::UseDifferentAccount => {
+                self.saved_session = None;
+                self.remember_me = false;
+                (Task::none(), Outcome::None)
+            }
+            Message::Submit => {
+                if self.account_name.trim().is_empty() || self.password.is_empty() {
+                    self.error = Some("Vul een gebruikersnaam en wachtwoord in.".to_string());
+                    return (Task::none(), Outcome::None);
+                }
+                self.error = None;
+                self.step = Step::Connecting;
+                (after_delay(Message::StepConnected), Outcome::None)
+            }
+            Message::StepConnected => {
+                self.step = Step::SigningIn;
+                (after_delay(mock_credentials_result(&self.account_name)), Outcome::None)
+            }
+            Message::StepCredentialsAccepted { needs_guard } => {
+                if needs_guard {
+                    self.step = Step::AwaitingGuardCode;
+                } else {
+                    self.step = Step::FinishingLogon;
+                    return (after_delay(Message::StepLoggedOn), Outcome::None);
+                }
+                (Task::none(), Outcome::None)
+            }
+            Message::SubmitGuardCode => {
+                if self.guard_code.trim().len() < 5 {
+                    self.error = Some("Voer de 5-tekens Steam Guard-code in.".to_string());
+                    return (Task::none(), Outcome::None);
+                }
+                self.error = None;
+                self.step = Step::VerifyingGuard;
+                (after_delay(Message::StepGuardAccepted), Outcome::None)
+            }
+            Message::StepGuardAccepted => {
+                self.step = Step::FinishingLogon;
+                (after_delay(Message::StepLoggedOn), Outcome::None)
+            }
+            Message::StepLoggedOn => {
+                self.step = Step::Idle;
+                let account = Account {
+                    persona_name: MOCK_PERSONA.to_string(),
+                    steam_id: MOCK_STEAM_ID,
+                };
+                (
+                    Task::none(),
+                    Outcome::LoggedIn {
+                        account,
+                        remember: self.remember_me,
+                    },
+                )
+            }
+            Message::ContinueWithSavedSession => {
+                let Some(saved) = self.saved_session.clone() else {
+                    return (Task::none(), Outcome::None);
+                };
+                self.step = Step::FinishingLogon;
+                let account = Account {
+                    persona_name: saved.persona_name,
+                    steam_id: saved.login.steam_id,
+                };
+                (
+                    Task::none(),
+                    Outcome::LoggedIn {
+                        account,
+                        remember: true,
+                    },
+                )
+            }
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let card: Element<'_, Message> = if let Some(saved) = &self.saved_session {
+            saved_session_card(saved, self.step.is_busy())
+        } else {
+            credentials_card(self, self.step.is_busy())
+        };
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::surface::base)
+            .into()
+    }
+}
+
+fn after_delay(message: Message) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(MOCK_STEP_DELAY).await;
+        },
+        move |()| message.clone(),
+    )
+}
+
+/// Stands in for `steam_auth::begin_auth_session_via_credentials` +
+/// `AuthSession::needs_no_guard`: any account name containing "guard"
+/// demos the Steam Guard step, everything else logs straight through -
+/// there is no real account to check a password against in this phase.
+fn mock_credentials_result(account_name: &str) -> Message {
+    let needs_guard = account_name.to_ascii_lowercase().contains("guard");
+    Message::StepCredentialsAccepted { needs_guard }
+}
+
+fn saved_session_card<'a>(saved: &CachedSession, busy: bool) -> Element<'a, Message> {
+    let continue_label = if busy { "Bezig..." } else { "Doorgaan" };
+    column![
+        icon(icons::USER, 40.0, theme::color::primary),
+        text(format!("Welkom terug, {}", saved.persona_name)).size(20),
+        text(format!("({})", saved.login.account_name)).size(12).style(|t: &iced::Theme| {
+            iced::widget::text::Style { color: Some(theme::color::muted(t)) }
+        }),
+        theme::space(Length::Shrink, Length::Fixed(12.0)),
+        button(text(continue_label).size(15))
+            .width(Length::Fixed(260.0))
+            .padding([12, 0])
+            .on_press_maybe((!busy).then_some(Message::ContinueWithSavedSession))
+            .style(theme::button_style::filled),
+        button(text("Een ander account gebruiken").size(13))
+            .on_press_maybe((!busy).then_some(Message::UseDifferentAccount))
+            .style(theme::button_style::text),
+    ]
+    .spacing(10)
+    .align_x(Alignment::Center)
+    .max_width(340)
+    .into()
+}
+
+fn credentials_card<'a>(state: &'a State, busy: bool) -> Element<'a, Message> {
+    let title = row![
+        icon(icons::LIBRARY, 22.0, theme::color::primary),
+        text("Aanmelden bij RustySteam").size(20),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut form = column![title].spacing(14).max_width(340);
+
+    if state.step == Step::AwaitingGuardCode {
+        form = form.push(
+            text("Voer de Steam Guard-code in die naar je e-mail of Authenticator is gestuurd.")
+                .size(13)
+                .style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        );
+        form = form.push(
+            text_input("Code", &state.guard_code)
+                .on_input(Message::GuardCodeChanged)
+                .on_submit(Message::SubmitGuardCode)
+                .padding(12)
+                .style(theme::input_style::normal),
+        );
+        form = form.push(
+            button(
+                row![
+                    text(if busy { "Bezig..." } else { "Bevestigen" }),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(12)
+            .on_press_maybe((!busy).then_some(Message::SubmitGuardCode))
+            .style(theme::button_style::filled),
+        );
+    } else {
+        form = form.push(
+            text_input("Gebruikersnaam", &state.account_name)
+                .on_input(Message::AccountNameChanged)
+                .padding(12)
+                .style(theme::input_style::normal),
+        );
+        form = form.push(
+            text_input("Wachtwoord", &state.password)
+                .secure(true)
+                .on_input(Message::PasswordChanged)
+                .on_submit(Message::Submit)
+                .padding(12)
+                .style(theme::input_style::normal),
+        );
+        form = form.push(
+            checkbox(state.remember_me)
+                .label("Onthoud mij op deze computer")
+                .on_toggle(Message::RememberMeToggled)
+                .style(theme::checkbox_style),
+        );
+        form = form.push(
+            button(text(if busy { state.step.label() } else { "Aanmelden" }))
+                .width(Length::Fill)
+                .padding(12)
+                .on_press_maybe((!busy).then_some(Message::Submit))
+                .style(theme::button_style::filled),
+        );
+    }
+
+    if let Some(error) = &state.error {
+        form = form.push(
+            row![
+                icon(icons::WARNING, 14.0, theme::color::danger),
+                text(error.clone()).size(12).style(|t: &iced::Theme| {
+                    iced::widget::text::Style { color: Some(theme::color::danger(t)) }
+                }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    form.align_x(Alignment::Center).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steam_auth::StoredLogin;
+
+    fn submitted(account_name: &str, password: &str) -> State {
+        let mut state = State::new(None);
+        let _ = state.update(Message::AccountNameChanged(account_name.to_string()));
+        let _ = state.update(Message::PasswordChanged(password.to_string()));
+        let (_, outcome) = state.update(Message::Submit);
+        assert!(matches!(outcome, Outcome::None));
+        state
+    }
+
+    #[test]
+    fn empty_credentials_are_rejected_before_any_step_starts() {
+        let mut state = State::new(None);
+        let (_, outcome) = state.update(Message::Submit);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::Idle);
+        assert!(state.error.is_some());
+    }
+
+    #[test]
+    fn a_normal_account_name_skips_steam_guard() {
+        let mut state = submitted("tester", "hunter2");
+        assert_eq!(state.step, Step::Connecting);
+
+        // `StepConnected` only advances to the "signing in" step and
+        // schedules the mock credentials check - it doesn't resolve the
+        // whole flow synchronously, same as the real async chain won't.
+        let (_, outcome) = state.update(Message::StepConnected);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::SigningIn);
+
+        let (_, outcome) = state.update(Message::StepCredentialsAccepted { needs_guard: false });
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::FinishingLogon);
+
+        let (_, outcome) = state.update(Message::StepLoggedOn);
+        assert!(matches!(outcome, Outcome::LoggedIn { remember: false, .. }));
+        assert_eq!(state.step, Step::Idle);
+    }
+
+    #[test]
+    fn an_account_name_containing_guard_walks_the_steam_guard_step() {
+        let mut state = submitted("guard-account", "hunter2");
+
+        let (_, outcome) = state.update(Message::StepConnected);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::SigningIn);
+
+        let (_, outcome) = state.update(Message::StepCredentialsAccepted { needs_guard: true });
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::AwaitingGuardCode);
+
+        // A too-short code is rejected without advancing the step.
+        let _ = state.update(Message::GuardCodeChanged("12".to_string()));
+        let (_, outcome) = state.update(Message::SubmitGuardCode);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::AwaitingGuardCode);
+        assert!(state.error.is_some());
+
+        let _ = state.update(Message::GuardCodeChanged("ABCDE".to_string()));
+        let (_, outcome) = state.update(Message::SubmitGuardCode);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(state.step, Step::VerifyingGuard);
+
+        let _ = state.update(Message::StepGuardAccepted);
+        assert_eq!(state.step, Step::FinishingLogon);
+
+        // `submitted()` never toggles "remember me" - that threading is its
+        // own test below - so the outcome here carries the default (off).
+        let (_, outcome) = state.update(Message::StepLoggedOn);
+        assert!(matches!(outcome, Outcome::LoggedIn { remember: false, .. }));
+    }
+
+    #[test]
+    fn remember_me_is_carried_through_into_the_logged_in_outcome() {
+        let mut state = State::new(None);
+        let _ = state.update(Message::RememberMeToggled(true));
+        let _ = state.update(Message::AccountNameChanged("tester".to_string()));
+        let _ = state.update(Message::PasswordChanged("hunter2".to_string()));
+        let _ = state.update(Message::Submit);
+        let _ = state.update(Message::StepConnected);
+        let _ = state.update(Message::StepCredentialsAccepted { needs_guard: false });
+        let (_, outcome) = state.update(Message::StepLoggedOn);
+        assert!(matches!(outcome, Outcome::LoggedIn { remember: true, .. }));
+    }
+
+    fn sample_cached_session(steam_id: u64) -> CachedSession {
+        CachedSession {
+            login: StoredLogin {
+                account_name: "tester".to_string(),
+                steam_id,
+                refresh_token: "token".to_string(),
+                guard_data: None,
+                saved_at: 0,
+            },
+            persona_name: "Tester".to_string(),
+        }
+    }
+
+    #[test]
+    fn continuing_with_a_saved_session_logs_in_without_the_form() {
+        let saved = sample_cached_session(123);
+        let mut state = State::new(Some(saved));
+        let (_, outcome) = state.update(Message::ContinueWithSavedSession);
+        match outcome {
+            Outcome::LoggedIn { account, remember } => {
+                assert_eq!(account.steam_id, 123);
+                assert!(remember);
+            }
+            Outcome::None => panic!("expected a LoggedIn outcome"),
+        }
+    }
+
+    #[test]
+    fn use_a_different_account_drops_the_saved_session() {
+        let saved = sample_cached_session(123);
+        let mut state = State::new(Some(saved));
+        let _ = state.update(Message::UseDifferentAccount);
+        assert!(state.saved_session.is_none());
+        assert!(!state.remember_me);
+    }
+}
