@@ -5,22 +5,44 @@
 //! survives a screen switch - the signed-in [`Account`] and the library
 //! itself, both of which the nav rail's three destinations all read from.
 
-use iced::widget::{button, column, container, row};
-use iced::{Element, Length, Subscription, Task};
+use iced::widget::{button, column, container, row, text};
+use iced::{Alignment, Element, Length, Subscription, Task};
 
 use crate::data::model::Account;
 use crate::icons::{self, icon};
+use crate::screens::settings::SpeedLimit;
 use crate::screens::{downloads, library, login, settings};
-use crate::theme;
+use crate::theme::{self, Accent, Tokens};
 use crate::token_store::{self, CachedSession};
-use steam_auth::StoredLogin;
+use crate::widgets::avatar::{self, Presence};
 use crate::widgets::title_bar;
+use steam_auth::StoredLogin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
     Library,
     Downloads,
     Settings,
+}
+
+impl NavDestination {
+    const ALL: [NavDestination; 3] = [NavDestination::Library, NavDestination::Downloads, NavDestination::Settings];
+
+    fn label(self) -> &'static str {
+        match self {
+            NavDestination::Library => "Bibliotheek",
+            NavDestination::Downloads => "Downloads",
+            NavDestination::Settings => "Instellingen",
+        }
+    }
+
+    fn icon(self) -> &'static [u8] {
+        match self {
+            NavDestination::Library => icons::LIBRARY,
+            NavDestination::Downloads => icons::DOWNLOADS,
+            NavDestination::Settings => icons::SETTINGS,
+        }
+    }
 }
 
 enum Screen {
@@ -49,6 +71,12 @@ pub struct App {
     /// boot tasks (capturing the window id, reading the disk cache) have
     /// reported back, in whichever order they finish.
     pending_saved_session: Option<Option<CachedSession>>,
+    /// The Settings screen's "Weergave" accent pick - repaints the whole
+    /// app, not just that screen, which is exactly why it lives up here
+    /// rather than inside `settings`'s own (stateless) view module.
+    accent: Accent,
+    speed_limit: SpeedLimit,
+    install_dir: String,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +101,9 @@ impl App {
             account: None,
             remember_me: false,
             pending_saved_session: None,
+            accent: Accent::default(),
+            speed_limit: SpeedLimit::Unlimited,
+            install_dir: "C:/RustySteam/steamapps/common/Hollow Knight/Downloads/Games".to_string(),
         };
 
         let capture_window_id = iced::window::oldest().map(|id| {
@@ -89,6 +120,10 @@ impl App {
 
     pub fn theme(&self) -> iced::Theme {
         theme::theme()
+    }
+
+    fn tokens(&self) -> Tokens {
+        Tokens { accent: self.accent }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -123,16 +158,13 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        let tokens = self.tokens();
         let subtitle = match &self.screen {
             Screen::Booting | Screen::Login(_) => None,
-            Screen::Main { nav } => Some(match nav {
-                NavDestination::Library => "Bibliotheek",
-                NavDestination::Downloads => "Downloads",
-                NavDestination::Settings => "Instellingen",
-            }),
+            Screen::Main { nav } => Some(nav.label()),
         };
 
-        let bar = title_bar::title_bar(subtitle, self.maximized).map(Message::TitleBar);
+        let bar = title_bar::title_bar(subtitle, self.maximized, tokens).map(Message::TitleBar);
 
         let body: Element<'_, Message> = match &self.screen {
             Screen::Booting => container(theme::space(Length::Fill, Length::Fill))
@@ -140,10 +172,8 @@ impl App {
                 .height(Length::Fill)
                 .style(theme::surface::base)
                 .into(),
-            Screen::Login(state) => state.view().map(Message::Login),
-            Screen::Main { nav } => row![self.nav_rail(*nav), self.main_content(*nav)]
-                .height(Length::Fill)
-                .into(),
+            Screen::Login(state) => state.view(tokens).map(Message::Login),
+            Screen::Main { nav } => row![self.nav_rail(*nav, tokens), self.main_content(*nav, tokens)].height(Length::Fill).into(),
         };
 
         container(column![bar, body].height(Length::Fill))
@@ -155,7 +185,21 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         match &self.screen {
-            Screen::Main { .. } => self.library.subscription().map(Message::Library),
+            Screen::Main { .. } => {
+                let ticks = self.library.subscription().map(Message::Library);
+                if self.library.wants_frame_ticks() {
+                    // Keeps the animated wave-progress canvases (library
+                    // detail panel, downloads cards) redrawing smoothly
+                    // between the slower `InstallTick`s that actually move
+                    // the underlying fraction - see `widgets::wave_progress`.
+                    Subscription::batch([ticks, iced::window::frames().map(|_| Message::Library(library::Message::FrameTick))])
+                } else {
+                    ticks
+                }
+            }
+            Screen::Login(state) if state.is_busy() => {
+                iced::window::frames().map(|_| Message::TitleBar(title_bar::Message::Noop))
+            }
             _ => Subscription::none(),
         }
     }
@@ -187,6 +231,7 @@ impl App {
                 iced::window::toggle_maximize(id)
             }
             title_bar::Message::Close => iced::window::close(id),
+            title_bar::Message::Noop => Task::none(),
         }
     }
 
@@ -266,39 +311,70 @@ impl App {
                 self.screen = Screen::Login(Box::new(login::State::new(None)));
                 Task::none()
             }
+            settings::Message::AccentChanged(accent) => {
+                self.accent = accent;
+                Task::none()
+            }
+            settings::Message::SpeedLimitChanged(limit) => {
+                self.speed_limit = limit;
+                Task::none()
+            }
         }
     }
 
-    fn nav_rail(&self, selected: NavDestination) -> Element<'_, Message> {
-        let item = |dest: NavDestination, svg: &'static [u8]| {
-            button(icon(svg, 20.0, theme::color::muted))
-                .width(Length::Fixed(48.0))
-                .height(Length::Fixed(48.0))
-                .padding(0)
-                .on_press(Message::NavSelected(dest))
-                .style(theme::button_style::nav_rail(dest == selected))
+    fn nav_rail(&self, selected: NavDestination, tokens: Tokens) -> Element<'_, Message> {
+        let item = |dest: NavDestination| {
+            let active = dest == selected;
+            button(
+                row![icon(dest.icon(), 18.0, move |_t| if active { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT }), text(dest.label()).size(13)]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 16])
+            .on_press(Message::NavSelected(dest))
+            .style(theme::button_style::nav_rail(active, tokens))
+        };
+
+        let user_chip: Element<'_, Message> = if let Some(account) = &self.account {
+            row![
+                avatar::avatar(&account.initial(), 36.0, Presence::Online, tokens),
+                column![
+                    text(account.persona_name.clone()).size(13),
+                    text("Online").size(11).style(|t: &iced::Theme| iced::widget::text::Style {
+                        color: Some(theme::color::muted(t))
+                    }),
+                ]
+                .spacing(2),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            theme::space(Length::Shrink, Length::Shrink).into()
         };
 
         container(
             column![
-                item(NavDestination::Library, icons::LIBRARY),
-                item(NavDestination::Downloads, icons::DOWNLOADS),
+                column(NavDestination::ALL.map(|d| item(d).into())).spacing(4),
                 theme::space(Length::Shrink, Length::Fill),
-                item(NavDestination::Settings, icons::SETTINGS),
+                container(user_chip).padding(12).width(Length::Fill).style(theme::surface::row),
             ]
             .spacing(10)
-            .padding([16, 8]),
+            .padding(12),
         )
-        .width(Length::Fixed(72.0))
+        .width(Length::Fixed(236.0))
         .height(Length::Fill)
-        .style(theme::surface::highest)
+        .style(theme::surface::low)
         .into()
     }
 
-    fn main_content(&self, nav: NavDestination) -> Element<'_, Message> {
+    fn main_content(&self, nav: NavDestination, tokens: Tokens) -> Element<'_, Message> {
         match nav {
-            NavDestination::Library => self.library.view().map(Message::Library),
-            NavDestination::Downloads => downloads::view(self.library.games()).map(Message::Downloads),
+            NavDestination::Library => self.library.view(tokens).map(Message::Library),
+            NavDestination::Downloads => {
+                downloads::view(self.library.games(), self.library.paused_progress(), tokens).map(Message::Downloads)
+            }
             NavDestination::Settings => {
                 let Some(account) = &self.account else {
                     return container(theme::space(Length::Fill, Length::Fill))
@@ -306,7 +382,8 @@ impl App {
                         .height(Length::Fill)
                         .into();
                 };
-                settings::view(account, self.remember_me).map(Message::Settings)
+                settings::view(account, self.remember_me, self.accent, self.speed_limit, &self.install_dir, tokens)
+                    .map(Message::Settings)
             }
         }
     }

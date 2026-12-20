@@ -1,101 +1,208 @@
-//! A first, small settings screen: the account info the title bar/library
-//! already show, the "remember me" toggle (mirrors
+//! The settings screen: account info, the "remember me" switch (mirrors
 //! [`crate::token_store`]/the login screen's checkbox, so turning it off
 //! here also clears the cached session immediately rather than waiting
-//! for the next login), and the install location placeholder every
-//! library client has.
-//!
-//! Everything else a real Steam client's settings has (downloads
-//! bandwidth caps, per-game launch options, interface language, ...) is
-//! out of scope for this first UI pass - this screen exists to prove the
-//! nav rail's third destination and to host the sign-out action, not to
-//! be feature-complete yet.
+//! for the next login), the accent-color switcher that repaints the whole
+//! app live, the install location + a (cosmetic, this phase has no real
+//! bandwidth throttle yet) download speed-limit picker, and an "about"
+//! card.
 
-use iced::widget::{button, checkbox, column, container, row, text};
+use iced::widget::{button, column, container, row, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 
 use crate::data::model::Account;
 use crate::icons::{self, icon};
-use crate::theme;
+use crate::theme::{self, Accent, Tokens};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedLimit {
+    Unlimited,
+    Mb10,
+    Mb5,
+}
+
+impl SpeedLimit {
+    pub const ALL: [SpeedLimit; 3] = [SpeedLimit::Unlimited, SpeedLimit::Mb10, SpeedLimit::Mb5];
+
+    fn label(self) -> &'static str {
+        match self {
+            SpeedLimit::Unlimited => "Onbeperkt",
+            SpeedLimit::Mb10 => "10 MB/s",
+            SpeedLimit::Mb5 => "5 MB/s",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message {
     RememberMeToggled(bool),
     SignOutRequested,
+    AccentChanged(Accent),
+    SpeedLimitChanged(SpeedLimit),
 }
 
-fn section<'a>(title: &'a str, content: Element<'a, Message>) -> Element<'a, Message> {
+fn card<'a>(title: &'a str, content: Element<'a, Message>) -> Element<'a, Message> {
     container(
         column![
-            text(title).size(13).style(|t: &iced::Theme| iced::widget::text::Style {
-                color: Some(theme::color::muted(t))
-            }),
+            text(title).size(14).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
             content,
         ]
-        .spacing(10),
+        .spacing(14),
     )
-    .padding(18)
-    .width(Length::Fixed(520.0))
-    .style(theme::surface::raised)
+    .padding(20)
+    .width(Length::Fixed(620.0))
+    .style(theme::surface::card)
     .into()
 }
 
-pub fn view<'a>(account: &'a Account, remember_me: bool) -> Element<'a, Message> {
-    let header = row![icon(icons::SETTINGS, 20.0, theme::color::primary), text("Instellingen").size(22)]
-        .spacing(10)
-        .align_y(Alignment::Center);
+fn row_label<'a>(title: &'a str, subtitle: Option<&'a str>) -> Element<'a, Message> {
+    let mut col = column![text(title).size(14)].spacing(3);
+    if let Some(s) = subtitle {
+        col = col.push(text(s).size(11).style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }));
+    }
+    col.into()
+}
 
-    let account_section = section(
+pub fn view<'a>(
+    account: &'a Account,
+    remember_me: bool,
+    accent: Accent,
+    speed_limit: SpeedLimit,
+    install_dir: &'a str,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    let header = row![
+        icon(icons::SETTINGS, 20.0, move |_t| tokens.primary()),
+        text("Instellingen").size(22).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let account_card = card(
         "Account",
         row![
-            icon(icons::USER, 28.0, theme::color::primary),
+            crate::widgets::avatar::avatar(&account.initial(), 48.0, crate::widgets::avatar::Presence::Online, tokens),
             column![
-                text(account.persona_name.clone()).size(15),
+                text(account.persona_name.clone()).size(15).font(iced::Font {
+                    weight: iced::font::Weight::Bold,
+                    ..iced::Font::DEFAULT
+                }),
                 text(format!("SteamID: {}", account.steam_id)).size(12).style(|t: &iced::Theme| {
                     iced::widget::text::Style { color: Some(theme::color::muted(t)) }
                 }),
             ]
-            .spacing(2),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into(),
-    );
-
-    let session_section = section(
-        "Sessie",
-        column![
-            checkbox(remember_me)
-                .label("Onthoud mij op deze computer")
-                .on_toggle(Message::RememberMeToggled)
-                .style(theme::checkbox_style),
-            button(row![icon(icons::LOGOUT, 14.0, theme::color::danger), text("Uitloggen")].spacing(8).align_y(Alignment::Center))
-                .padding([8, 14])
+            .spacing(3),
+            theme::space(Length::Fill, Length::Shrink),
+            button(row![icon(icons::LOGOUT, 14.0, theme::color::danger), text("Afmelden")].spacing(8).align_y(Alignment::Center))
+                .padding([10, 16])
                 .on_press(Message::SignOutRequested)
                 .style(theme::button_style::danger),
         ]
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into(),
+    );
+
+    let session_card = card(
+        "Sessie",
+        column![
+            row![
+                row_label("Sessie onthouden", Some("Het token wordt versleuteld opgeslagen met Windows DPAPI.")),
+                theme::space(Length::Fill, Length::Shrink),
+                toggler(remember_me).on_toggle(Message::RememberMeToggled).size(22).style(theme::switch_style(tokens)),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .into(),
+    );
+
+    let accent_card = card(
+        "Weergave",
+        column![
+            row_label("Accentkleur", Some("Kleurt knoppen, selecties en de voortgangsbalk.")),
+            row(Accent::ALL.map(|a| accent_swatch(a, a == accent).into())).spacing(14),
+        ]
         .spacing(12)
         .into(),
     );
 
-    let storage_section = section(
-        "Opslag",
-        row![
-            icon(icons::FOLDER, 18.0, theme::color::muted),
-            text("C:/RustySteam/steamapps").size(13),
+    let downloads_card = card(
+        "Downloads",
+        column![
+            column![
+                row_label("Installatiemap", None),
+                row![
+                    text_input("", install_dir).padding(10).style(theme::input_style::readonly),
+                    button(text("Wijzigen").size(13)).padding([10, 16]).style(theme::button_style::tonal(tokens)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+            column![
+                row_label("Snelheidslimiet", Some("Beperkt de downloadsnelheid.")),
+                row(SpeedLimit::ALL.map(|s| {
+                    button(text(s.label()).size(12))
+                        .padding([8, 14])
+                        .on_press(Message::SpeedLimitChanged(s))
+                        .style(theme::button_style::segmented(s == speed_limit, tokens))
+                        .into()
+                }))
+                .spacing(4),
+            ]
+            .spacing(8),
+        ]
+        .spacing(18)
+        .into(),
+    );
+
+    let about_card = card(
+        "Over",
+        column![
+            row![row_label("Versie", None), theme::space(Length::Fill, Length::Shrink), text("0.1.0 (UI-schil)").size(13)]
+                .align_y(Alignment::Center),
+            row![
+                row_label("Broncode", None),
+                theme::space(Length::Fill, Length::Shrink),
+                text("github.com/Sala-Lander/RustySteam").size(12).style(|t: &iced::Theme| {
+                    iced::widget::text::Style { color: Some(theme::color::muted(t)) }
+                }),
+            ]
+            .align_y(Alignment::Center),
         ]
         .spacing(10)
-        .align_y(Alignment::Center)
         .into(),
     );
 
     container(
-        column![header, account_section, session_section, storage_section]
-            .spacing(16),
+        iced::widget::scrollable(
+            column![header, account_card, session_card, accent_card, downloads_card, about_card].spacing(16),
+        )
+        .height(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)
     .padding(32)
     .style(theme::surface::base)
     .into()
+}
+
+fn accent_swatch<'a>(accent: Accent, selected: bool) -> Element<'a, Message> {
+    let color = Tokens { accent }.primary();
+    let swatch = container(theme::space(Length::Fixed(34.0), Length::Fixed(34.0))).style(move |_t: &iced::Theme| {
+        iced::widget::container::Style {
+            background: Some(iced::Background::Color(color)),
+            border: iced::Border {
+                color: if selected { theme::ON_SURFACE } else { iced::Color::TRANSPARENT },
+                width: 2.0,
+                radius: 17.0.into(),
+            },
+            ..iced::widget::container::Style::default()
+        }
+    });
+
+    button(column![swatch, text(accent.label()).size(10)].spacing(6).align_x(Alignment::Center))
+        .padding(4)
+        .on_press(Message::AccentChanged(accent))
+        .style(|_t: &iced::Theme, _s| iced::widget::button::Style::default())
+        .into()
 }

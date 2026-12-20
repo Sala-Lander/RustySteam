@@ -8,6 +8,8 @@
 
 use std::path::PathBuf;
 
+use super::art::GameArt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AppId(pub u32);
 
@@ -76,19 +78,13 @@ pub struct Game {
     pub depots: Vec<DepotId>,
     pub status: InstallStatus,
     pub last_played: Option<String>,
-    /// A stand-in for real header/library artwork: a single accent letter
-    /// drawn on a tinted tile (see `widgets::game_tile`) - deliberately not
-    /// a placeholder image file, since this phase has no CDN-fetched art
-    /// yet and a solid tile reads better than a broken-image icon.
-    pub accent: TileAccent,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TileAccent {
-    Primary,
-    Success,
-    Warning,
-    Danger,
+    /// A short blurb for the detail panel's description paragraph - mock
+    /// content, same spirit as everything else in `data::mock`.
+    pub description: String,
+    /// Real cover/hero art bundled for this phase's mock library - see
+    /// `data::art`'s doc comment for why these are real images rather than
+    /// placeholder tiles.
+    pub art: GameArt,
 }
 
 impl Game {
@@ -106,4 +102,17 @@ impl Game {
 pub struct Account {
     pub persona_name: String,
     pub steam_id: u64,
+}
+
+impl Account {
+    /// The single uppercase letter shown on the account's circular avatar
+    /// everywhere a real profile picture isn't fetched yet (nav rail,
+    /// settings, login's "welcome back" card).
+    pub fn initial(&self) -> String {
+        self.persona_name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string())
+    }
 }

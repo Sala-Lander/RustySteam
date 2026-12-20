@@ -9,14 +9,19 @@
 //! [`steam_content::public_manifest_gid`] /
 //! [`steam_install::InstallState`] for real is the next phase's job; this
 //! module is the seam that gets replaced.
+//!
+//! The six titles below (and their AppIDs/depot IDs) match the design
+//! reference's own mock-up one for one, since its bundled cover/hero art
+//! (see `data::art`) is keyed to exactly these games.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::data::model::{AppId, DepotId, Game, InstallStatus, Progress, TileAccent};
+use crate::data::art;
+use crate::data::model::{AppId, DepotId, Game, InstallStatus, Progress};
 
-pub const MOCK_PERSONA: &str = "RustySteam Tester";
-pub const MOCK_STEAM_ID: u64 = 76561197960287930;
+pub const MOCK_PERSONA: &str = "lander_calcoen";
+pub const MOCK_STEAM_ID: u64 = 76561199572191147;
 
 /// How long one simulated network step ("connecting", "signing in", ...)
 /// takes - tuned so the loading states are visible without feeling slow.
@@ -29,54 +34,77 @@ const INSTALL_TICK_FRACTION: f32 = 0.045;
 pub fn initial_games() -> Vec<Game> {
     vec![
         Game {
-            app_id: AppId(440),
-            name: "Team Fortress 2".to_string(),
+            app_id: AppId(367_520),
+            name: "Hollow Knight".to_string(),
             kind: "Game".to_string(),
-            depots: vec![DepotId(441)],
+            depots: vec![DepotId(367_521)],
+            status: InstallStatus::Installing {
+                progress: {
+                    let mut p = fresh_progress(9_200_000_000);
+                    p.bytes_done = 8_300_000_000;
+                    p.bytes_per_sec = 128_900_000;
+                    p
+                },
+            },
+            last_played: None,
+            description: "Verken het verlaten koninkrijk Hallownest. Een donkere metroidvania met scherpe gevechten en veel geheimen.".to_string(),
+            art: art::hollow_knight(),
+        },
+        Game {
+            app_id: AppId(1_145_360),
+            name: "Hades".to_string(),
+            kind: "Game".to_string(),
+            depots: vec![DepotId(1_145_361)],
             status: InstallStatus::Installed {
-                install_dir: PathBuf::from("C:/RustySteam/steamapps/common/Team Fortress 2"),
-                size_on_disk_bytes: 18_900_000_000,
+                install_dir: PathBuf::from("C:/RustySteam/steamapps/common/Hades"),
+                size_on_disk_bytes: 10_500_000_000,
             },
             last_played: Some("2 dagen geleden".to_string()),
-            accent: TileAccent::Primary,
+            description: "Vecht je uit de onderwereld in deze roguelike van Supergiant Games, met een meeslepend verhaal dat bij elke dood verder gaat.".to_string(),
+            art: art::hades(),
         },
         Game {
-            app_id: AppId(730),
-            name: "Counter-Strike 2".to_string(),
+            app_id: AppId(504_230),
+            name: "Celeste".to_string(),
             kind: "Game".to_string(),
-            depots: vec![DepotId(731)],
-            status: InstallStatus::UpdateAvailable {
-                install_dir: PathBuf::from("C:/RustySteam/steamapps/common/Counter-Strike Global Offensive"),
-            },
-            last_played: Some("Gisteren".to_string()),
-            accent: TileAccent::Warning,
-        },
-        Game {
-            app_id: AppId(570),
-            name: "Dota 2".to_string(),
-            kind: "Game".to_string(),
-            depots: vec![DepotId(571)],
+            depots: vec![DepotId(504_231)],
             status: InstallStatus::NotInstalled,
             last_played: None,
-            accent: TileAccent::Danger,
+            description: "Een precieze platformer over een berg beklimmen - en de innerlijke demonen die daarbij naar boven komen.".to_string(),
+            art: art::celeste(),
         },
         Game {
-            app_id: AppId(1172470),
-            name: "Apex Legends".to_string(),
+            app_id: AppId(413_150),
+            name: "Stardew Valley".to_string(),
             kind: "Game".to_string(),
-            depots: vec![DepotId(1172471)],
+            depots: vec![DepotId(413_151)],
+            status: InstallStatus::Installed {
+                install_dir: PathBuf::from("C:/RustySteam/steamapps/common/Stardew Valley"),
+                size_on_disk_bytes: 512_000_000,
+            },
+            last_played: None,
+            description: "Erf de oude boerderij van je opa en bouw een nieuw leven op - verbouw gewassen, leg vriendschappen en verken de mijnen.".to_string(),
+            art: art::stardew_valley(),
+        },
+        Game {
+            app_id: AppId(391_540),
+            name: "Undertale".to_string(),
+            kind: "Game".to_string(),
+            depots: vec![DepotId(391_541)],
+            status: InstallStatus::NotInstalled,
+            last_played: None,
+            description: "Een rollenspel waarin niemand hoeft te sterven - elk gevecht kan ook pratend worden opgelost.".to_string(),
+            art: art::undertale(),
+        },
+        Game {
+            app_id: AppId(1_289_310),
+            name: "Helltaker".to_string(),
+            kind: "Game".to_string(),
+            depots: vec![DepotId(1_289_311)],
             status: InstallStatus::NotInstalled,
             last_played: Some("3 weken geleden".to_string()),
-            accent: TileAccent::Success,
-        },
-        Game {
-            app_id: AppId(1245620),
-            name: "ELDEN RING".to_string(),
-            kind: "Game".to_string(),
-            depots: vec![DepotId(1245621)],
-            status: InstallStatus::NotInstalled,
-            last_played: None,
-            accent: TileAccent::Primary,
+            description: "Een kort puzzelavontuur over een man die een harem van demonen wil verzamelen.".to_string(),
+            art: art::helltaker(),
         },
     ]
 }

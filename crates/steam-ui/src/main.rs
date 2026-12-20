@@ -30,8 +30,8 @@ pub fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .window(window::Settings {
-            size: Size::new(1180.0, 760.0),
-            min_size: Some(Size::new(880.0, 560.0)),
+            size: Size::new(1320.0, 800.0),
+            min_size: Some(Size::new(1040.0, 600.0)),
             decorations: false,
             ..window::Settings::default()
         })
