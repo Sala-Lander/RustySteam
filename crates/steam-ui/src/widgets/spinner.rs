@@ -1,36 +1,67 @@
-//! A small continuously-rotating indicator, for the login screen's
-//! "Verbinden met Steam..." step and any other "busy, no known progress"
-//! moment - the mock-up's own `.spinner` (a CSS `@keyframes spin` ring
-//! with one brighter arc chasing around it). Same `theme::elapsed()`-driven
-//! canvas approach as `wave_progress`; see that module's doc comment for
-//! why there's no `Cache` reuse across frames.
+//! A small indeterminate arc spinner (rotating, with round caps).
 //!
-//! Drawn as a faint full ring plus a short comet-trail of dots (rather
-//! than a true stroked arc) so it only needs `Path::circle` - no
-//! dependency on the canvas crate's arc-segment path-builder shape.
+//! Used on buttons while launching/starting, in the connecting step list and
+//! on "Verbinden met Steam…". Rotation is driven by `time` in seconds, so it
+//! freezes automatically when the UI is not redrawing.
 
-use iced::widget::canvas::{self, Canvas, Path, Stroke};
+use std::f32::consts::TAU;
+
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{mouse, Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 use crate::theme;
 
-#[derive(Debug, Clone, Copy)]
 pub struct Spinner {
     size: f32,
     color: Color,
+    track: Color,
+    time: f32,
+    thickness: f32,
+    sweep: f32,
 }
 
 impl Spinner {
     pub fn new(size: f32, color: Color) -> Self {
-        Self { size, color }
+        Self {
+            size,
+            color,
+            track: theme::OUTLINE_VARIANT,
+            time: theme::elapsed().as_secs_f32(),
+            thickness: (size * 0.11).clamp(1.8, 3.4),
+            sweep: 0.72,
+        }
+    }
+
+    /// Explicit clock in seconds (defaults to the shared app clock).
+    pub fn at(mut self, seconds: f32) -> Self {
+        self.time = seconds;
+        self
+    }
+
+    pub fn track(mut self, color: Color) -> Self {
+        self.track = color;
+        self
+    }
+
+    pub fn track_visible(mut self, visible: bool) -> Self {
+        if !visible {
+            self.track = Color::TRANSPARENT;
+        }
+        self
+    }
+
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.thickness = thickness;
+        self
     }
 
     pub fn view<'a, M: 'a>(self) -> Element<'a, M> {
-        Canvas::new(self).width(Length::Fixed(self.size)).height(Length::Fixed(self.size)).into()
+        let size = self.size;
+        iced::widget::container(Canvas::new(self).width(Length::Fixed(size)).height(Length::Fixed(size))).into()
     }
 }
 
-impl<M> canvas::Program<M> for Spinner {
+impl<Message> canvas::Program<Message> for Spinner {
     type State = ();
 
     fn draw(
@@ -40,30 +71,43 @@ impl<M> canvas::Program<M> for Spinner {
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let cache = canvas::Cache::new();
-        let geometry = cache.draw(renderer, bounds.size(), |frame| {
-            let center = frame.center();
-            let radius = self.size / 2.0 - 3.0;
-            let ring_width = (self.size * 0.1).max(1.5);
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let radius = (bounds.width.min(bounds.height) - self.thickness) / 2.0;
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
 
+        if self.track.a > 0.01 {
+            let circle = Path::circle(center, radius);
             frame.stroke(
-                &Path::circle(center, radius),
-                Stroke::default().with_width(ring_width).with_color(theme::OUTLINE_VARIANT),
+                &circle,
+                Stroke::default().with_width(self.thickness * 0.7).with_color(self.track),
             );
+        }
 
-            let head = theme::elapsed().as_secs_f32() * 2.0 * std::f32::consts::TAU / 1.4;
-            const TRAIL: usize = 10;
-            for i in 0..TRAIL {
-                let fraction_back = i as f32 / TRAIL as f32;
-                let angle = head - fraction_back * std::f32::consts::TAU * 0.55;
-                let point = Point::new(center.x + radius * angle.cos(), center.y + radius * angle.sin());
-                let alpha = (1.0 - fraction_back).powf(1.6);
-                let dot_radius = ring_width * (0.5 + 0.5 * (1.0 - fraction_back));
-                frame.fill(&Path::circle(point, dot_radius), Color { a: alpha, ..self.color });
+        // Head rotates a little slower than one turn per second (M3-ish).
+        let start = self.time * TAU * 0.85;
+        let span = self.sweep * TAU;
+        let steps = 44;
+        let arc = Path::new(|builder| {
+            for i in 0..=steps {
+                let a = start + span * (i as f32 / steps as f32);
+                let p = Point::new(center.x + radius * a.cos(), center.y + radius * a.sin());
+                if i == 0 {
+                    builder.move_to(p);
+                } else {
+                    builder.line_to(p);
+                }
             }
         });
+        frame.stroke(
+            &arc,
+            Stroke::default()
+                .with_width(self.thickness)
+                .with_color(self.color)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round),
+        );
 
-        vec![geometry]
+        vec![frame.into_geometry()]
     }
 }

@@ -1,211 +1,304 @@
-//! The downloads screen: every game that's installing, queued, or has an
-//! update pending, in one place - the same information the library detail
-//! panel shows per-game, just gathered into a queue view the way Steam's
-//! own "Downloads" page works, with a pause/resume toggle per item.
-//!
-//! Pausing here only flips [`InstallStatus::Installing`] to
-//! [`InstallStatus::Queued`] (the library screen's ticker already skips
-//! anything that isn't `Installing`/`Launching`, so a queued item simply
-//! stops advancing) - there's no real download to actually suspend yet.
+//! Downloads screen: the active download card with its live wavy progress
+//! bar, the queue list (removable without a dialog), the "Voltooid" list of
+//! this session, and the plain disk-space meter.
 
-use std::collections::HashMap;
+use iced::widget::{column, container, progress_bar, row, scrollable, text};
+use iced::{Alignment, Element, Length, Theme};
 
-use iced::widget::{button, column, container, row, scrollable, text};
-use iced::{Alignment, Element, Length};
-
-use crate::data::model::{AppId, Game, InstallStatus, Progress};
+use crate::data::model::{AppId, InstallStatus};
 use crate::icons::{self, icon};
+use crate::screens::library;
 use crate::theme::{self, Tokens};
-use crate::widgets::game_tile;
+use crate::widgets::game_tile::{cover, install_progress, status_chip};
+use crate::widgets::m3button::AnimatedButton;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Message {
-    PauseResumeToggled(AppId),
-    CancelRequested(AppId),
-    UpdateRequested(AppId),
-    /// The header's "Alles pauzeren"/"Alles hervatten" toggle - pauses
-    /// every `Installing` item at once, or resumes every paused one,
-    /// whichever the button is currently showing.
     PauseAllToggled,
+    PauseToggled(AppId),
+    CancelRequested(AppId),
+    QueueRemove(AppId),
+    GoLibrary,
 }
 
-pub fn view<'a>(games: &'a [Game], paused_progress: &'a HashMap<AppId, Progress>, tokens: Tokens) -> Element<'a, Message> {
-    let active: Vec<&Game> = games
-        .iter()
-        .filter(|g| {
-            matches!(
-                g.status,
-                InstallStatus::Installing { .. } | InstallStatus::Queued | InstallStatus::UpdateAvailable { .. }
-            )
-        })
-        .collect();
+pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
+    let active = state.active_download();
+    let paused = active.map(|g| matches!(g.status, InstallStatus::Paused { .. })).unwrap_or(false);
+    let queued = state.queued();
+    let completed = state.completed();
 
-    let any_installing = active.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }));
+    let sub = if active.is_some() {
+        if paused { "Gepauzeerd" } else { "Bezig met downloaden" }
+    } else if !queued.is_empty() {
+        "In de wachtrij"
+    } else {
+        "Geen actieve downloads"
+    };
 
-    let mut header = row![
-        icon(icons::DOWNLOADS, 20.0, move |_t| tokens.primary()),
-        text("Downloads").size(22).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
-        theme::space(Length::Fill, Length::Shrink),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+    let mut head_children: Vec<Element<'_, Message>> = vec![
+        column![
+            text("Downloads")
+                .size(24)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text(sub).size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        ]
+        .spacing(3)
+        .into(),
+    ];
+    if active.is_some() {
+        let (label, icon_bytes, fg) = if paused {
+            ("Alles hervatten", icons::PLAY, tokens.on_secondary_container())
+        } else {
+            ("Alles pauzeren", icons::PAUSE, tokens.on_secondary_container())
+        };
+        let button = AnimatedButton::new(
+            row![icon(icon_bytes, 18.0, move |_t| fg), text(label).size(14)].spacing(8).align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::PauseAllToggled)
+        .style(theme::button_style::tonal(tokens));
+        head_children.push(container(button).width(Length::Fill).align_x(Alignment::End).into());
+    }
+    let head = row(head_children).align_y(Alignment::End).width(Length::Fill);
 
-    if !active.is_empty() {
-        let (label, glyph) = if any_installing { ("Alles pauzeren", icons::PAUSE) } else { ("Alles hervatten", icons::PLAY) };
-        header = header.push(
-            button(row![icon(glyph, 14.0, move |_t| tokens.on_secondary_container()), text(label).size(13)].spacing(8).align_y(Alignment::Center))
-                .padding([10, 18])
-                .on_press(Message::PauseAllToggled)
-                .style(theme::button_style::tonal(tokens)),
+    let mut body: Vec<Element<'_, Message>> = Vec::new();
+
+    // -- active download card -------------------------------------------
+    if let Some(game) = active {
+        let (progress, paused) = match &game.status {
+            InstallStatus::Installing { progress } => (progress, false),
+            InstallStatus::Paused { progress } => (progress, true),
+            _ => unreachable!(),
+        };
+        let pct_color = if paused { theme::WARNING } else { tokens.primary() };
+        let top = row![
+            status_chip::<Message>(&game.status, tokens),
+            theme::space(Length::Fill, Length::Shrink),
+            text(format!("{}%", progress.percent_floor()))
+                .size(22)
+                .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+                .style(move |_t: &Theme| iced::widget::text::Style { color: Some(pct_color) }),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(12);
+
+        let (pause_label, pause_icon, fg) = if paused {
+            ("Hervatten", icons::PLAY, tokens.on_secondary_container())
+        } else {
+            ("Pauzeren", icons::PAUSE, tokens.on_secondary_container())
+        };
+        let pause_btn = AnimatedButton::new(
+            row![icon(pause_icon, 18.0, move |_t| fg), text(pause_label).size(14)].spacing(8).align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::PauseToggled(game.app_id))
+        .style(theme::button_style::tonal(tokens));
+        let cancel_btn = AnimatedButton::new(
+            row![icon(icons::CLOSE, 18.0, |_t| theme::ERROR), text("Annuleren").size(14)].spacing(8).align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::CancelRequested(game.app_id))
+        .style(theme::button_style::outlined_danger);
+
+        let wave_time = if paused { state.frozen_time() } else { theme::now_secs() };
+        let info = column![
+            top,
+            text(game.name.clone())
+                .size(20)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            container(install_progress(progress, &game.size_label, paused, wave_time, tokens))
+                .padding(theme::padding4(14.0, 0.0, 0.0, 0.0)),
+            container(row![pause_btn, cancel_btn].spacing(8)).padding(theme::padding4(14.0, 0.0, 0.0, 0.0)),
+        ]
+        .spacing(0)
+        .width(Length::Fill);
+
+        body.push(
+            container(row![cover(game, 100.0, 132.0), info].spacing(18).align_y(Alignment::Start))
+                .width(Length::Fill)
+                .padding(18)
+                .style(theme::surface::card)
+                .into(),
+        );
+    } else if queued.is_empty() && completed.is_empty() {
+        // -- empty state --------------------------------------------------
+        let icon_circle = container(icon(icons::DOWNLOADS, 28.0, move |_t| tokens.on_secondary_container()))
+            .width(Length::Fixed(64.0))
+            .height(Length::Fixed(64.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_t: &Theme| container::Style {
+                background: Some(iced::Background::Color(tokens.secondary_container())),
+                border: iced::Border { radius: 32.0.into(), ..iced::Border::default() },
+                ..container::Style::default()
+            });
+        let go = AnimatedButton::new(text("Naar de bibliotheek").size(14))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::GoLibrary)
+            .style(theme::button_style::tonal(tokens));
+        let empty = container(
+            column![
+                icon_circle,
+                text("Geen actieve downloads")
+                    .size(18)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                text("Games die je installeert, verschijnen hier met hun voortgang.")
+                    .size(13)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                go,
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center)
+            .max_width(320.0),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(52.0, 24.0, 52.0, 24.0))
+        .align_x(Alignment::Center)
+        .style(theme::surface::card);
+        body.push(empty.into());
+    }
+
+    // -- queue -------------------------------------------------------------
+    if !queued.is_empty() {
+        body.push(section_title(format!("In de wachtrij ({})", queued.len())).into());
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for game in &queued {
+            let remove = AnimatedButton::new(icon(icons::TRASH, 19.0, theme::color::muted))
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .padding(0)
+                .clip_radius(theme::PILL)
+                .on_press(Message::QueueRemove(game.app_id))
+                .style(theme::button_style::icon);
+            let row_el = row![
+                cover(game, 36.0, 48.0),
+                column![
+                    text(game.name.clone())
+                        .size(14)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text(format!("{} · wacht op een vrije plek", game.size_label))
+                        .size(12)
+                        .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                remove,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            rows.push(container(row_el).width(Length::Fill).padding(theme::padding4(10.0, 12.0, 10.0, 14.0)).into());
+        }
+        body.push(
+            container(column(rows).width(Length::Fill))
+                .width(Length::Fill)
+                .clip(true)
+                .style(theme::surface::card)
+                .into(),
         );
     }
 
-    let body: Element<'_, Message> = if active.is_empty() {
-        container(
-            column![
-                icon(icons::CHECK, 32.0, theme::color::success),
-                text("Niets in de wachtrij").size(15),
-                text("Alles is up-to-date.").size(12).style(|t: &iced::Theme| {
-                    iced::widget::text::Style { color: Some(theme::color::muted(t)) }
-                }),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        scrollable(
-            column(active.into_iter().map(|g| download_row(g, paused_progress, tokens)).collect::<Vec<_>>())
-                .spacing(10)
-                .padding([4, 4]),
-        )
-        .height(Length::Fill)
-        .into()
-    };
-
-    let storage = storage_card(tokens);
-
-    container(column![header, body, storage].spacing(20))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(32)
-        .style(theme::surface::base)
-        .into()
-}
-
-fn download_row<'a>(game: &'a Game, paused_progress: &'a HashMap<AppId, Progress>, tokens: Tokens) -> Element<'a, Message> {
-    let id = game.app_id;
-    let is_paused = matches!(game.status, InstallStatus::Queued);
-
-    let progress_or_label: Element<'_, Message> = match &game.status {
-        InstallStatus::Installing { progress } => {
-            column![
-                game_tile::install_progress(progress, false, tokens),
-            ]
-            .into()
-        }
-        InstallStatus::Queued => {
-            if let Some(progress) = paused_progress.get(&id) {
-                game_tile::install_progress(progress, true, tokens)
-            } else {
-                text("Gepauzeerd")
+    // -- completed -----------------------------------------------------------
+    if !completed.is_empty() {
+        body.push(section_title("Voltooid".to_string()).into());
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for item in completed {
+            let done_icon = container(icon(icons::CHECK, 16.0, |_t| theme::SUCCESS))
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(theme::with_alpha(theme::SUCCESS, 0.14))),
+                    border: iced::Border { radius: 14.0.into(), ..iced::Border::default() },
+                    ..container::Style::default()
+                });
+            let row_el = row![
+                done_icon,
+                column![
+                    text(item.title.clone())
+                        .size(14)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text("Geïnstalleerd in deze sessie")
+                        .size(12)
+                        .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                text(item.size_label.clone())
                     .size(12)
-                    .style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                    .into()
-            }
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            rows.push(container(row_el).width(Length::Fill).padding(theme::padding4(10.0, 14.0, 10.0, 14.0)).into());
         }
-        InstallStatus::UpdateAvailable { .. } => text("Update klaar om te installeren")
-            .size(12)
-            .style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::warning(t)) })
-            .into(),
-        _ => theme::space(Length::Shrink, Length::Shrink).into(),
-    };
+        body.push(
+            container(column(rows).width(Length::Fill))
+                .width(Length::Fill)
+                .clip(true)
+                .style(theme::surface::card)
+                .into(),
+        );
+    }
 
-    let percent: Element<'_, Message> = if let InstallStatus::Installing { progress } = &game.status {
-        text(format!("{:.0}%", progress.fraction() * 100.0))
-            .size(22)
-            .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
-            .into()
-    } else {
-        theme::space(Length::Shrink, Length::Shrink).into()
-    };
-
-    let controls: Element<'_, Message> = if matches!(game.status, InstallStatus::UpdateAvailable { .. }) {
-        button(text("Bijwerken").size(13))
-            .padding([8, 14])
-            .on_press(Message::UpdateRequested(id))
-            .style(theme::button_style::tonal(tokens))
-            .into()
-    } else {
-        let (resume_label, resume_icon) = if is_paused { ("Hervatten", icons::PLAY) } else { ("Pauzeren", icons::PAUSE) };
-        row![
-            button(
-                row![icon(resume_icon, 14.0, move |_t| tokens.on_secondary_container()), text(resume_label).size(13)]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            )
-            .padding([8, 16])
-            .on_press(Message::PauseResumeToggled(id))
-            .style(theme::button_style::tonal(tokens)),
-            button(row![icon(icons::CLOSE, 14.0, |_t| theme::ERROR), text("Annuleren").size(13)].spacing(8).align_y(Alignment::Center))
-                .padding([8, 16])
-                .on_press(Message::CancelRequested(id))
-                .style(theme::button_style::outlined_danger),
-        ]
-        .spacing(10)
-        .into()
-    };
-
-    let top = row![
-        game_tile::cover(game, 64.0, 84.0),
+    // -- disk-space meter (plain bar, no wave) -----------------------------
+    let used = 0.767_f32;
+    let meter = progress_bar(0.0..=1.0, used)
+        .girth(Length::Fixed(6.0))
+        .length(Length::Fill)
+        .style(theme::progress_style(tokens));
+    let storage = container(
         column![
-            text(game.name.clone()).size(16).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
-            game_tile::status_chip(&game.status, tokens),
+            row![
+                row![icon(icons::DISK, 18.0, move |_t| tokens.primary()), text("Schijfruimte").size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                theme::space(Length::Fill, Length::Shrink),
+                text("214 GB vrij van 1 TB")
+                    .size(12)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            ]
+            .align_y(Alignment::Center),
+            meter,
+            text("C: · 786 GB gebruikt")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
         ]
-        .spacing(6)
-        .width(Length::Fill),
-        percent,
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center);
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(theme::padding4(16.0, 18.0, 18.0, 18.0))
+    .style(theme::surface::card);
+    body.push(container(storage).padding(theme::padding4(8.0, 0.0, 0.0, 0.0)).into());
 
-    let content = column![top, progress_or_label, row![theme::space(Length::Fill, Length::Shrink), controls]]
-        .spacing(14)
-        .padding(16);
+    let content = container(column(body).spacing(0).width(Length::Fill))
+        .width(Length::Fill)
+        .max_width(860.0);
 
-    container(content).width(Length::Fill).style(theme::surface::card).into()
+    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 28.0, 32.0, 28.0)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::scrollable_style);
+
+    column![container(head).width(Length::Fill).padding(theme::padding4(24.0, 28.0, 12.0, 28.0)), scroll]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-fn storage_card<'a>(tokens: Tokens) -> Element<'a, Message> {
-    let used_fraction = 0.77_f32;
+fn section_title<'a>(label: String) -> Element<'a, Message> {
     container(
-        row![
-            icon(icons::DISK, 16.0, theme::color::muted),
-            column![
-                text("Schijfruimte").size(13),
-                iced::widget::progress_bar(0.0..=1.0, used_fraction).girth(Length::Fixed(6.0)).style(move |_t: &iced::Theme| {
-                    iced::widget::progress_bar::Style {
-                        background: iced::Background::Color(tokens.secondary_container()),
-                        bar: iced::Background::Color(tokens.primary()),
-                        border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
-                    }
-                }),
-                text("214 GB vrij van 1 TB").size(11).style(|t: &iced::Theme| iced::widget::text::Style {
-                    color: Some(theme::color::muted(t))
-                }),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center),
+        text(label)
+            .size(14)
+            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
     )
-    .padding(16)
-    .width(Length::Fill)
-    .style(theme::surface::card)
+    .padding(theme::padding4(22.0, 4.0, 8.0, 4.0))
     .into()
 }

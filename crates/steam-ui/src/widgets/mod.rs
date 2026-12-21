@@ -1,5 +1,9 @@
 pub mod avatar;
+pub mod flow;
 pub mod game_tile;
+pub mod m3button;
+pub mod motion;
 pub mod spinner;
+pub mod switch;
 pub mod title_bar;
 pub mod wave_progress;

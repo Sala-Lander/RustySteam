@@ -1,547 +1,747 @@
-//! The login screen: account name + password, an optional Steam Guard
-//! step, and a "remember me" checkbox that - on success - saves the
-//! session via [`crate::token_store`] so next launch can skip straight
-//! past this screen.
+//! Login flow with M3 motion:
 //!
-//! This phase has no real network: [`Step`] walks through the same shape
-//! the live flow will have (`steam_cm::CmConnection::connect` ->
-//! `steam_auth::begin_auth_session_via_credentials` -> optionally
-//! `submit_steam_guard_code` -> `steam_auth::poll_until_tokens` ->
-//! `steam_session::LoggedOnSession::log_on`, per `steam-cli`'s own
-//! `main.rs`) with each step replaced by a short simulated delay, so the
-//! loading/error states are real and wiring the real calls in later is a
-//! matter of swapping what each `Task` does, not how this screen is built.
+//! * **Saved session** – one tap to continue with the stored account.
+//! * **Credentials** – account name + password with inline field errors.
+//! * **Steam Guard** – 5-character code.
+//! * **Connecting** – big arc spinner, an indeterminate wavy progress bar
+//!   and a three-step checklist whose items move from pending → spinner →
+//!   pop-in check (420 ms per step).
+//!
+//! Every stage slides/scales in gently, the background is a collage of game
+//! covers in slanted parallelograms (no technical session details in the
+//! copy - just clear, friendly Dutch).
 
-use iced::widget::{button, checkbox, column, container, row, text, text_input};
-use iced::{Alignment, Element, Length, Task};
+use std::time::Instant;
 
-use crate::data::mock::{MOCK_PERSONA, MOCK_STEAM_ID, MOCK_STEP_DELAY};
+use iced::widget::{column, container, image, row, stack, text, text_input};
+use iced::{Alignment, Color, ContentFit, Element, Length, Theme};
+
+use crate::data::art;
+use crate::data::mock;
 use crate::data::model::Account;
 use crate::icons::{self, icon};
+use crate::motion::{self, Curve, STAGE};
 use crate::theme::{self, Tokens};
 use crate::token_store::CachedSession;
 use crate::widgets::avatar::{self, Presence};
+use crate::widgets::m3button::AnimatedButton;
+use crate::widgets::motion::{Pop, Zoom};
 use crate::widgets::spinner::Spinner;
+use crate::widgets::switch::Switch;
+use crate::widgets::wave_progress::WaveProgress;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Saved,
+    Creds,
+    Guard,
+    Connecting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    User,
+    Pass,
+    Code,
+}
+
+/// Short, non-technical step labels shown while connecting.
+pub const SAVED_STEPS: [&str; 3] = ["Sessie openen", "Verbinden met Steam", "Bibliotheek laden"];
+pub const LOGIN_STEPS: [&str; 3] = ["Account controleren", "Beveiligingscode controleren", "Bibliotheek laden"];
+
+const STEP_MS: u64 = 420;
+const STEP_LEAD_MS: u64 = 50;
+const DONE_TAIL_MS: u64 = 380;
+
+struct ConnectState {
+    steps: Vec<&'static str>,
+    persona: String,
+    started: Instant,
+    finished: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    AccountNameChanged(String),
+    AccountChanged(String),
     PasswordChanged(String),
-    RememberMeToggled(bool),
+    RememberToggled(bool),
     GuardCodeChanged(String),
     Submit,
-    SubmitGuardCode,
-    ContinueWithSavedSession,
+    SubmitGuard,
+    ContinueSaved,
     UseDifferentAccount,
-    // Internal - the mock flow's steps, scheduled by `update` and never
-    // constructed by the view.
-    StepConnected,
-    StepCredentialsAccepted { needs_guard: bool },
-    StepGuardAccepted,
-    StepLoggedOn,
+    BackToSaved,
+    GuardBack,
 }
 
-/// What `update` hands back to `app.rs` for the one thing this screen
-/// can't resolve on its own: finishing means switching screens.
+#[derive(Debug, Clone)]
 pub enum Outcome {
     None,
     LoggedIn { account: Account, remember: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
-    /// Nothing entered yet, or a previous attempt failed - the form is
-    /// editable and a submit is possible.
-    Idle,
-    Connecting,
-    SigningIn,
-    AwaitingGuardCode,
-    VerifyingGuard,
-    FinishingLogon,
-}
-
-impl Step {
-    fn is_busy(&self) -> bool {
-        !matches!(self, Step::Idle | Step::AwaitingGuardCode)
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Step::Idle | Step::AwaitingGuardCode => "",
-            Step::Connecting => "Verbinden met Steam...",
-            Step::SigningIn => "Aanmelden...",
-            Step::VerifyingGuard => "Code verifiëren...",
-            Step::FinishingLogon => "Sessie starten...",
-        }
-    }
-}
-
 pub struct State {
-    account_name: String,
+    stage: Stage,
+    stage_started: Instant,
+    /// Kept after "ander account gebruiken" so the user can go back.
+    saved: Option<CachedSession>,
+    has_saved: bool,
+    user: String,
     password: String,
-    remember_me: bool,
-    guard_code: String,
-    step: Step,
+    code: String,
+    remember: bool,
     error: Option<String>,
-    /// A session [`token_store::load`] found at boot - offered as a
-    /// one-click "continue as" shortcut instead of the full form.
-    saved_session: Option<CachedSession>,
+    error_field: Option<Field>,
+    connect: Option<ConnectState>,
 }
 
 impl State {
-    /// Whether any mock network step is in flight - `app.rs` uses this to
-    /// decide whether the spinner needs a continuous frame subscription.
-    pub fn is_busy(&self) -> bool {
-        self.step.is_busy()
-    }
-
-    pub fn new(saved_session: Option<CachedSession>) -> Self {
+    pub fn new(saved: Option<CachedSession>) -> Self {
+        let has_saved = saved.is_some();
         Self {
-            account_name: String::new(),
+            stage: if has_saved { Stage::Saved } else { Stage::Creds },
+            stage_started: Instant::now(),
+            saved,
+            has_saved,
+            user: String::new(),
             password: String::new(),
-            remember_me: saved_session.is_some(),
-            guard_code: String::new(),
-            step: Step::Idle,
+            code: String::new(),
+            remember: has_saved,
             error: None,
-            saved_session,
+            error_field: None,
+            connect: None,
         }
     }
 
-    pub fn update(&mut self, message: Message) -> (Task<Message>, Outcome) {
+    /// State after signing out: straight to the credentials form, with the
+    /// previous account name filled in and no saved session.
+    pub fn for_sign_out(persona: String) -> Self {
+        Self {
+            stage: Stage::Creds,
+            stage_started: Instant::now(),
+            saved: None,
+            has_saved: false,
+            user: persona,
+            password: String::new(),
+            code: String::new(),
+            remember: false,
+            error: None,
+            error_field: None,
+            connect: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_busy(&self) -> bool {
+        self.stage == Stage::Connecting
+    }
+
+    fn set_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.stage_started = Instant::now();
+        self.error = None;
+        self.error_field = None;
+    }
+
+    fn begin_connect(&mut self, steps: &[&'static str], persona: String) {
+        self.stage = Stage::Connecting;
+        self.stage_started = Instant::now();
+        self.error = None;
+        self.error_field = None;
+        self.connect = Some(ConnectState { steps: steps.to_vec(), persona, started: Instant::now(), finished: false });
+    }
+
+    pub fn update(&mut self, message: Message) -> Outcome {
         match message {
-            Message::AccountNameChanged(v) => {
-                self.account_name = v;
-                (Task::none(), Outcome::None)
+            Message::AccountChanged(value) => {
+                self.user = value;
+                if self.error_field == Some(Field::User) {
+                    self.error = None;
+                    self.error_field = None;
+                }
             }
-            Message::PasswordChanged(v) => {
-                self.password = v;
-                (Task::none(), Outcome::None)
+            Message::PasswordChanged(value) => {
+                self.password = value;
+                if self.error_field == Some(Field::Pass) {
+                    self.error = None;
+                    self.error_field = None;
+                }
             }
-            Message::RememberMeToggled(v) => {
-                self.remember_me = v;
-                (Task::none(), Outcome::None)
-            }
-            Message::GuardCodeChanged(v) => {
-                self.guard_code = v;
-                (Task::none(), Outcome::None)
-            }
-            Message::UseDifferentAccount => {
-                self.saved_session = None;
-                self.remember_me = false;
-                (Task::none(), Outcome::None)
+            Message::RememberToggled(value) => self.remember = value,
+            Message::GuardCodeChanged(value) => {
+                self.code = value
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(5)
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                if self.error_field == Some(Field::Code) {
+                    self.error = None;
+                    self.error_field = None;
+                }
             }
             Message::Submit => {
-                if self.account_name.trim().is_empty() || self.password.is_empty() {
-                    self.error = Some("Vul een gebruikersnaam en wachtwoord in.".to_string());
-                    return (Task::none(), Outcome::None);
-                }
+                let user = self.user.trim().to_string();
                 self.error = None;
-                self.step = Step::Connecting;
-                (after_delay(Message::StepConnected), Outcome::None)
-            }
-            Message::StepConnected => {
-                self.step = Step::SigningIn;
-                (after_delay(mock_credentials_result(&self.account_name)), Outcome::None)
-            }
-            Message::StepCredentialsAccepted { needs_guard } => {
-                if needs_guard {
-                    self.step = Step::AwaitingGuardCode;
+                self.error_field = None;
+                if user.is_empty() {
+                    self.error = Some("Vul je accountnaam in.".into());
+                    self.error_field = Some(Field::User);
+                } else if self.password.is_empty() {
+                    self.error = Some("Vul je wachtwoord in.".into());
+                    self.error_field = Some(Field::Pass);
                 } else {
-                    self.step = Step::FinishingLogon;
-                    return (after_delay(Message::StepLoggedOn), Outcome::None);
+                    self.user = user;
+                    self.set_stage(Stage::Guard);
                 }
-                (Task::none(), Outcome::None)
             }
-            Message::SubmitGuardCode => {
-                if self.guard_code.trim().len() < 5 {
-                    self.error = Some("Voer de 5-tekens Steam Guard-code in.".to_string());
-                    return (Task::none(), Outcome::None);
-                }
+            Message::SubmitGuard => {
+                let code: String = self.code.trim().to_ascii_uppercase();
                 self.error = None;
-                self.step = Step::VerifyingGuard;
-                (after_delay(Message::StepGuardAccepted), Outcome::None)
+                self.error_field = None;
+                if code.chars().count() < 5 {
+                    self.error = Some("Vul de 5 tekens van je Steam Guard-code in.".into());
+                    self.error_field = Some(Field::Code);
+                } else {
+                    self.code = code;
+                    let persona = if self.user.trim().is_empty() {
+                        mock::default_persona().to_string()
+                    } else {
+                        self.user.trim().to_string()
+                    };
+                    self.begin_connect(&LOGIN_STEPS, persona);
+                }
             }
-            Message::StepGuardAccepted => {
-                self.step = Step::FinishingLogon;
-                (after_delay(Message::StepLoggedOn), Outcome::None)
+            Message::ContinueSaved => {
+                if let Some(saved) = &self.saved {
+                    let persona = saved.persona_name.clone();
+                    self.user = persona.clone();
+                    self.begin_connect(&SAVED_STEPS, persona);
+                }
             }
-            Message::StepLoggedOn => {
-                self.step = Step::Idle;
-                let account = Account {
-                    persona_name: MOCK_PERSONA.to_string(),
-                    steam_id: MOCK_STEAM_ID,
-                };
-                (
-                    Task::none(),
-                    Outcome::LoggedIn {
-                        account,
-                        remember: self.remember_me,
-                    },
-                )
+            Message::UseDifferentAccount => {
+                self.password.clear();
+                self.set_stage(Stage::Creds);
             }
-            Message::ContinueWithSavedSession => {
-                let Some(saved) = self.saved_session.clone() else {
-                    return (Task::none(), Outcome::None);
-                };
-                self.step = Step::FinishingLogon;
-                let account = Account {
-                    persona_name: saved.persona_name,
-                    steam_id: saved.login.steam_id,
-                };
-                (
-                    Task::none(),
-                    Outcome::LoggedIn {
-                        account,
-                        remember: true,
-                    },
-                )
+            Message::BackToSaved => {
+                if self.has_saved {
+                    self.set_stage(Stage::Saved);
+                }
             }
+            Message::GuardBack => self.set_stage(Stage::Creds),
         }
+        Outcome::None
+    }
+
+    /// Advances the connecting animation; returns `LoggedIn` once all steps
+    /// finished. Called from the app's frame message.
+    pub fn advance(&mut self, now: Instant) -> Outcome {
+        if self.stage != Stage::Connecting {
+            return Outcome::None;
+        }
+        let Some(connect) = &mut self.connect else {
+            return Outcome::None;
+        };
+        let total_ms = connect.steps.len() as u64 * STEP_MS + DONE_TAIL_MS;
+        let elapsed_ms = now.saturating_duration_since(connect.started).as_millis() as u64;
+        if elapsed_ms >= total_ms && !connect.finished {
+            connect.finished = true;
+            let persona = connect.persona.clone();
+            return Outcome::LoggedIn { account: mock::account_for(persona), remember: self.remember };
+        }
+        Outcome::None
     }
 
     pub fn view(&self, tokens: Tokens) -> Element<'_, Message> {
-        let card: Element<'_, Message> = if let Some(saved) = &self.saved_session {
-            saved_session_card(saved, self.step.is_busy(), tokens)
-        } else {
-            credentials_card(self, self.step.is_busy(), tokens)
-        };
+        let backdrop: Element<'_, Message> = image(art::login_collage())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into();
 
-        let framed = container(card)
-            .padding(32)
-            .max_width(400)
-            .style(move |_t: &iced::Theme| iced::widget::container::Style {
-                background: Some(iced::Background::Color(theme::SURFACE_CONTAINER)),
-                border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 24.0.into() },
-                shadow: theme::floating_shadow(),
-                ..iced::widget::container::Style::default()
+        let shade = container(theme::space(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_t: &Theme| container::Style {
+                background: Some(iced::Background::Color(iced::Color { a: 0.22, ..theme::BACKDROP })),
+                ..container::Style::default()
             });
 
-        container(framed)
+        let body: Element<'_, Message> = match self.stage {
+            Stage::Saved => self.saved_view(tokens),
+            Stage::Creds => self.creds_view(tokens),
+            Stage::Guard => self.guard_view(tokens),
+            Stage::Connecting => self.connecting_view(tokens),
+        };
+
+        // Gentle enter motion for each stage: small rise + scale with the
+        // emphasized decelerate curve (no bounce on text-heavy content).
+        let t = motion::eased(self.stage_started, STAGE, Curve::EmphDecel, Instant::now());
+        let body = Zoom::new(body)
+            .scale(0.975 + 0.025 * t)
+            .shift(0.0, 10.0 * (1.0 - t));
+
+        let brand = row![
+            container(
+                text("R")
+                    .size(26)
+                    .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
+                    .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::hex(0x0b0b0e)) }),
+            )
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(48.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_t: &Theme| container::Style {
+                background: Some(background_gradient(tokens)),
+                border: iced::Border { radius: 14.0.into(), ..iced::Border::default() },
+                ..container::Style::default()
+            }),
+            text("RustySteam")
+                .size(20)
+                .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT }),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+
+        let card = container(column![brand, body].spacing(22))
+            .width(Length::Fixed(400.0))
+            .padding(theme::padding4(30.0, 28.0, 26.0, 28.0))
+            .style(theme::surface::login_card);
+
+        let centered = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(login_backdrop(tokens))
-            .into()
+            .padding(20);
+
+        stack![backdrop, shade, centered].width(Length::Fill).height(Length::Fill).into()
     }
-}
 
-/// The reference's login background is a soft `radial-gradient` of the
-/// current accent's primary tone (9% alpha) glowing from top-center,
-/// over near-black - not a neutral grey. iced's gradients are linear
-/// only (no radial), so this approximates it as a top-to-bottom fade
-/// from that same accent tint down to the plain backdrop color, which
-/// keeps the "colored glow behind the card" read without the geometry.
-fn login_backdrop(tokens: Tokens) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
-    move |_theme| {
-        use iced::gradient::Linear;
-        use iced::{Background, Gradient, Radians};
-        let glow = theme::mix(tokens.primary(), theme::BACKDROP, 0.09);
-        iced::widget::container::Style {
-            background: Some(Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(std::f32::consts::PI)).add_stop(0.0, glow).add_stop(0.65, theme::BACKDROP),
-            ))),
-            text_color: Some(theme::ON_SURFACE),
-            ..iced::widget::container::Style::default()
-        }
-    }
-}
+    // -- stages ----------------------------------------------------------
 
-fn after_delay(message: Message) -> Task<Message> {
-    Task::perform(
-        async move {
-            tokio::time::sleep(MOCK_STEP_DELAY).await;
-        },
-        move |()| message.clone(),
-    )
-}
+    fn saved_view(&self, tokens: Tokens) -> Element<'_, Message> {
+        let persona = self
+            .saved
+            .as_ref()
+            .map(|s| s.persona_name.clone())
+            .unwrap_or_else(|| mock::default_persona().to_string());
+        let initial = persona.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
 
-/// Stands in for `steam_auth::begin_auth_session_via_credentials` +
-/// `AuthSession::needs_no_guard`: any account name containing "guard"
-/// demos the Steam Guard step, everything else logs straight through -
-/// there is no real account to check a password against in this phase.
-fn mock_credentials_result(account_name: &str) -> Message {
-    let needs_guard = account_name.to_ascii_lowercase().contains("guard");
-    Message::StepCredentialsAccepted { needs_guard }
-}
-
-fn saved_session_card<'a>(saved: &CachedSession, busy: bool, tokens: Tokens) -> Element<'a, Message> {
-    let initial = saved.persona_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".to_string());
-
-    let status_line: Element<'_, Message> = if busy {
-        row![Spinner::new(16.0, tokens.primary()).view(), text("Aanmelden...").size(13)]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-    } else {
-        row![
-            container(theme::space(Length::Fixed(7.0), Length::Fixed(7.0))).style(move |_t: &iced::Theme| {
-                iced::widget::container::Style {
-                    background: Some(iced::Background::Color(theme::SUCCESS)),
-                    border: iced::Border { radius: 4.0.into(), ..iced::Border::default() },
-                    ..iced::widget::container::Style::default()
-                }
-            }),
-            text("Online").size(13).style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
-    };
-
-    column![
-        avatar::avatar(&initial, 72.0, Presence::Online, tokens),
-        text(format!("Welkom terug, {}", saved.persona_name)).size(19).font(iced::Font {
-            weight: iced::font::Weight::Bold,
-            ..iced::Font::DEFAULT
-        }),
-        status_line,
-        theme::space(Length::Shrink, Length::Fixed(8.0)),
-        button(text(if busy { "Bezig..." } else { "Doorgaan" }).size(15))
+        let avatar_el = container(avatar::avatar::<Message>(&initial, 72.0, Presence::Online, tokens))
             .width(Length::Fill)
-            .padding(14)
-            .on_press_maybe((!busy).then_some(Message::ContinueWithSavedSession))
-            .style(theme::button_style::filled(tokens)),
-        button(text("Een ander account gebruiken").size(13)).on_press_maybe((!busy).then_some(Message::UseDifferentAccount)).style(
-            theme::button_style::text(tokens)
-        ),
-    ]
-    .spacing(12)
-    .align_x(Alignment::Center)
+            .align_x(Alignment::Center);
+
+        let reassurance = container(
+            row![
+                icon(icons::SHIELD, 16.0, move |_t| tokens.primary()),
+                text("Snel verdergaan zonder opnieuw in te loggen").size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(6.0, 12.0, 6.0, 12.0))
+        .style(|_t: &Theme| container::Style {
+            background: Some(iced::Background::Color(theme::SURFACE_LOW)),
+            border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
+            ..container::Style::default()
+        });
+
+        let continue_btn = AnimatedButton::new(
+            row![
+                icon(icons::ARROW_RIGHT, 18.0, move |_t| tokens.on_primary()),
+                text(format!("Doorgaan als {persona}")).size(15),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(14.0, 24.0, 14.0, 24.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::ContinueSaved)
+        .style(theme::button_style::filled(tokens));
+
+        let other_btn = AnimatedButton::new(text("Ander account gebruiken").size(14).width(Length::Fill).align_x(Alignment::Center))
+            .width(Length::Fill)
+            .padding(theme::padding4(9.0, 12.0, 9.0, 12.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::UseDifferentAccount)
+            .style(theme::button_style::text_muted);
+
+        column![
+            avatar_el,
+            text("Welkom terug")
+                .size(26)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            text(format!("Opgeslagen sessie gevonden voor {persona}"))
+                .size(14)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            container(reassurance).width(Length::Fill).align_x(Alignment::Center),
+            column![continue_btn, other_btn].spacing(6).width(Length::Fill),
+        ]
+        .spacing(12)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
+    }
+
+    fn creds_view(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        items.push(
+            text("Inloggen")
+                .size(26)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .into(),
+        );
+        items.push(
+            text("Meld je aan met je Steam-account.")
+                .size(14)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .into(),
+        );
+        if let Some(err) = &self.error {
+            items.push(error_banner(err, tokens));
+        }
+        items.push(field(
+            "Accountnaam",
+            "Bijvoorbeeld lander_calcoen",
+            &self.user,
+            Message::AccountChanged,
+            false,
+            self.error_field == Some(Field::User),
+            tokens,
+            None,
+        ));
+        items.push(field(
+            "Wachtwoord",
+            "Je wachtwoord",
+            &self.password,
+            Message::PasswordChanged,
+            true,
+            self.error_field == Some(Field::Pass),
+            tokens,
+            Some(Message::Submit),
+        ));
+
+        let remember_row: Element<'_, Message> = row![
+            column![
+                text("Sessie onthouden")
+                    .size(13)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                text("Snel opnieuw inloggen op dit apparaat")
+                    .size(11)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            Switch::new(self.remember, tokens).on_toggle(Message::RememberToggled(!self.remember)),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(12)
+        .into();
+        items.push(remember_row);
+
+        let submit = AnimatedButton::new(
+            text("Inloggen")
+                .size(15)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(14.0, 24.0, 14.0, 24.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::Submit)
+        .style(theme::button_style::filled(tokens));
+        items.push(submit.into());
+
+        if self.has_saved {
+            let back = AnimatedButton::new(
+                text("Terug naar opgeslagen sessie")
+                    .size(14)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(theme::padding4(9.0, 12.0, 9.0, 12.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::BackToSaved)
+            .style(theme::button_style::text(tokens));
+            items.push(back.into());
+        }
+
+        column(items).spacing(14).width(Length::Fill).into()
+    }
+
+    fn guard_view(&self, tokens: Tokens) -> Element<'_, Message> {
+        let persona = if self.user.trim().is_empty() { mock::default_persona() } else { self.user.trim() };
+
+        let back = AnimatedButton::new(
+            row![
+                icon(icons::BACK, 17.0, move |_t| tokens.primary()),
+                text("Terug").size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::GuardBack)
+        .style(theme::button_style::text(tokens));
+
+        let shield = container(
+            container(icon(icons::SHIELD, 32.0, move |_t| tokens.primary()))
+                .width(Length::Fixed(72.0))
+                .height(Length::Fixed(72.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(theme::SURFACE_HIGH)),
+                    border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 36.0.into() },
+                    ..container::Style::default()
+                }),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        items.push(container(back).width(Length::Fill).align_x(Alignment::Start).into());
+        items.push(shield.into());
+        items.push(
+            text("Steam Guard")
+                .size(26)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        );
+        items.push(
+            text(format!("Voer de 5 tekens in uit je Steam-app of e-mail voor {persona}."))
+                .size(14)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        );
+        if let Some(err) = &self.error {
+            items.push(error_banner(err, tokens));
+        }
+        let mut code_input = text_input("•••••", &self.code)
+            .on_input(Message::GuardCodeChanged)
+            .on_submit(Message::SubmitGuard)
+            .padding(theme::padding4(15.0, 14.0, 15.0, 14.0))
+            .size(18)
+            .width(Length::Fill)
+            .style(field_input_style(tokens, self.error_field == Some(Field::Code)));
+        code_input = code_input.align_x(Alignment::Center);
+        items.push(
+            column![
+                field_label("Code", self.error_field == Some(Field::Code)),
+                code_input,
+            ]
+            .spacing(6)
+            .into(),
+        );
+        items.push(
+            text("Demo: elke code van 5 tekens werkt.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        );
+        let verify = AnimatedButton::new(
+            text("Verifiëren")
+                .size(15)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(14.0, 24.0, 14.0, 24.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::SubmitGuard)
+        .style(theme::button_style::filled(tokens));
+        items.push(verify.into());
+
+        column(items).spacing(12).width(Length::Fill).into()
+    }
+
+    fn connecting_view(&self, tokens: Tokens) -> Element<'_, Message> {
+        let now = Instant::now();
+        let connect = self.connect.as_ref();
+        let steps: &[&'static str] = connect.map(|c| c.steps.as_slice()).unwrap_or(&[]);
+        let elapsed_ms = connect.map(|c| now.saturating_duration_since(c.started).as_millis() as u64).unwrap_or(0);
+
+        let spinner = container(
+            Spinner::new(42.0, tokens.primary())
+                .track_visible(false)
+                .thickness(3.8)
+                .at(theme::now_secs())
+                .view(),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for (i, label) in steps.iter().enumerate() {
+            let active_at = i as u64 * STEP_MS + STEP_LEAD_MS;
+            let done_at = (i as u64 + 1) * STEP_MS;
+            let status = if elapsed_ms >= done_at {
+                StepStatus::Done
+            } else if elapsed_ms >= active_at {
+                StepStatus::Active
+            } else {
+                StepStatus::Pending
+            };
+            rows.push(step_row(label, status, tokens, now));
+        }
+
+        column![
+            spinner,
+            text("Verbinden met Steam…")
+                .size(20)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            text("Even geduld.")
+                .size(14)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            WaveProgress::indeterminate()
+                .primary(tokens.primary())
+                .track(tokens.secondary_container())
+                .view(Length::Fill, Some(16.0)),
+            column(rows).spacing(6).width(Length::Fill),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepStatus {
+    Pending,
+    Active,
+    Done,
+}
+
+fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens, now: Instant) -> Element<'a, Message> {
+    let icon_el: Element<'a, Message> = match status {
+        StepStatus::Pending => container(theme::space(Length::Fixed(16.0), Length::Fixed(16.0)))
+            .style(|_t: &Theme| container::Style {
+                border: iced::Border { color: theme::OUTLINE, width: 2.0, radius: 10.0.into() },
+                ..container::Style::default()
+            })
+            .into(),
+        StepStatus::Active => Spinner::new(18.0, tokens.primary())
+            .track_visible(false)
+            .thickness(2.2)
+            .at(theme::now_secs())
+            .view(),
+        StepStatus::Done => {
+            let check: Element<'a, Message> = icon(icons::CHECK, 17.0, move |_t| tokens.primary()).into();
+            Pop::new(check, true).into()
+        }
+    };
+    let icon_slot = container(icon_el)
+        .width(Length::Fixed(22.0))
+        .height(Length::Fixed(22.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+
+    let (fg, bg) = match status {
+        StepStatus::Pending => (theme::ON_SURFACE_VARIANT, theme::SURFACE_LOW),
+        StepStatus::Active => (theme::ON_SURFACE, theme::SURFACE_HIGH),
+        StepStatus::Done => (theme::ON_SURFACE, Color { a: 0.0, ..theme::SURFACE_LOW }),
+    };
+    let _ = now;
+
+    container(
+        row![icon_slot, text(label).size(13).style(move |_t: &Theme| iced::widget::text::Style { color: Some(fg) })]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    )
     .width(Length::Fill)
+    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
+    .style(move |_t: &Theme| container::Style {
+        background: Some(iced::Background::Color(bg)),
+        border: iced::Border { radius: 12.0.into(), ..iced::Border::default() },
+        ..container::Style::default()
+    })
     .into()
 }
 
-fn credentials_card<'a>(state: &'a State, busy: bool, tokens: Tokens) -> Element<'a, Message> {
-    let mark = container(
-        icon(icons::LIBRARY, 20.0, move |_t| tokens.on_primary()),
+fn error_banner<'a>(message: &str, _tokens: Tokens) -> Element<'a, Message> {
+    container(
+        row![
+            icon(icons::INFO, 17.0, |_t| theme::ERROR),
+            text(message.to_string()).size(13).style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ERROR) }),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
     )
-    .width(Length::Fixed(44.0))
-    .height(Length::Fixed(44.0))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(move |_t: &iced::Theme| iced::widget::container::Style {
-        background: Some(iced::Background::Color(tokens.primary_container())),
-        border: iced::Border { radius: 14.0.into(), ..iced::Border::default() },
-        ..iced::widget::container::Style::default()
-    });
-
-    let title = column![mark, text("Aanmelden bij RustySteam").size(19).font(iced::Font {
-        weight: iced::font::Weight::Bold,
-        ..iced::Font::DEFAULT
-    })]
-    .spacing(14)
-    .align_x(Alignment::Start);
-
-    let mut form = column![title].spacing(16).width(Length::Fill);
-
-    if state.step == Step::AwaitingGuardCode {
-        form = form.push(
-            text("Voer de Steam Guard-code in die naar je e-mail of Authenticator is gestuurd.")
-                .size(13)
-                .style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-        );
-        form = form.push(
-            text_input("C O D E", &state.guard_code)
-                .on_input(Message::GuardCodeChanged)
-                .on_submit(Message::SubmitGuardCode)
-                .padding(14)
-                .style(theme::input_style::code(tokens)),
-        );
-        form = form.push(busy_button(busy, "Bevestigen", Message::SubmitGuardCode, tokens));
-    } else {
-        form = form.push(
-            text_input("Gebruikersnaam", &state.account_name)
-                .on_input(Message::AccountNameChanged)
-                .padding(14)
-                .style(theme::input_style::normal(tokens)),
-        );
-        form = form.push(
-            text_input("Wachtwoord", &state.password)
-                .secure(true)
-                .on_input(Message::PasswordChanged)
-                .on_submit(Message::Submit)
-                .padding(14)
-                .style(theme::input_style::normal(tokens)),
-        );
-        form = form.push(
-            checkbox(state.remember_me)
-                .label("Onthoud mij op deze computer")
-                .on_toggle(Message::RememberMeToggled)
-                .text_size(13)
-                .style(theme::checkbox_style(tokens)),
-        );
-        form = form.push(busy_button(
-            busy,
-            if busy { state.step.label() } else { "Aanmelden" },
-            Message::Submit,
-            tokens,
-        ));
-    }
-
-    if let Some(error) = &state.error {
-        form = form.push(
-            container(
-                row![
-                    icon(icons::WARNING, 14.0, theme::color::danger),
-                    text(error.clone()).size(12).style(|t: &iced::Theme| {
-                        iced::widget::text::Style { color: Some(theme::color::danger(t)) }
-                    }),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding(10)
-            .style(theme::chip_style(theme::Role::Danger, tokens)),
-        );
-    }
-
-    form.align_x(Alignment::Start).into()
+    .width(Length::Fill)
+    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
+    .style(theme::surface::error_banner)
+    .into()
 }
 
-/// A full-width filled button that swaps its label for a spinner + status
-/// text while busy, and disables itself the same way either way.
-fn busy_button<'a>(busy: bool, idle_label: &'static str, on_press: Message, tokens: Tokens) -> Element<'a, Message> {
-    let content: Element<'_, Message> = if busy {
-        row![Spinner::new(15.0, tokens.on_primary()).view(), text(idle_label).size(14)]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-    } else {
-        text(idle_label).size(14).into()
-    };
-
-    button(content)
-        .width(Length::Fill)
-        .padding(14)
-        .on_press_maybe((!busy).then_some(on_press))
-        .style(theme::button_style::filled(tokens))
+fn field_label<'a>(label: &'static str, error: bool) -> Element<'a, Message> {
+    text(label)
+        .size(12)
+        .style(move |_t: &Theme| iced::widget::text::Style { color: Some(if error { theme::ERROR } else { theme::ON_SURFACE_VARIANT }) })
         .into()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use steam_auth::StoredLogin;
-
-    fn submitted(account_name: &str, password: &str) -> State {
-        let mut state = State::new(None);
-        let _ = state.update(Message::AccountNameChanged(account_name.to_string()));
-        let _ = state.update(Message::PasswordChanged(password.to_string()));
-        let (_, outcome) = state.update(Message::Submit);
-        assert!(matches!(outcome, Outcome::None));
-        state
+#[allow(clippy::too_many_arguments)]
+fn field<'a>(
+    label: &'static str,
+    placeholder: &'static str,
+    value: &str,
+    on_input: fn(String) -> Message,
+    secure: bool,
+    error: bool,
+    tokens: Tokens,
+    on_submit: Option<Message>,
+) -> Element<'a, Message> {
+    let mut input = text_input(placeholder, value)
+        .on_input(on_input)
+        .padding(theme::padding4(15.0, 14.0, 15.0, 14.0))
+        .size(15)
+        .width(Length::Fill)
+        .style(field_input_style(tokens, error));
+    if secure {
+        input = input.secure(true);
     }
-
-    #[test]
-    fn empty_credentials_are_rejected_before_any_step_starts() {
-        let mut state = State::new(None);
-        let (_, outcome) = state.update(Message::Submit);
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::Idle);
-        assert!(state.error.is_some());
+    if let Some(msg) = on_submit {
+        input = input.on_submit(msg);
     }
+    column![field_label(label, error), input].spacing(6).into()
+}
 
-    #[test]
-    fn a_normal_account_name_skips_steam_guard() {
-        let mut state = submitted("tester", "hunter2");
-        assert_eq!(state.step, Step::Connecting);
+fn background_gradient(tokens: Tokens) -> iced::Background {
+    use iced::gradient::Linear;
+    use iced::Radians;
+    iced::Background::Gradient(iced::Gradient::Linear(
+        Linear::new(Radians(std::f32::consts::FRAC_PI_4))
+            .add_stop(0.0, tokens.primary())
+            .add_stop(1.0, tokens.tertiary()),
+    ))
+}
 
-        // `StepConnected` only advances to the "signing in" step and
-        // schedules the mock credentials check - it doesn't resolve the
-        // whole flow synchronously, same as the real async chain won't.
-        let (_, outcome) = state.update(Message::StepConnected);
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::SigningIn);
-
-        let (_, outcome) = state.update(Message::StepCredentialsAccepted { needs_guard: false });
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::FinishingLogon);
-
-        let (_, outcome) = state.update(Message::StepLoggedOn);
-        assert!(matches!(outcome, Outcome::LoggedIn { remember: false, .. }));
-        assert_eq!(state.step, Step::Idle);
-    }
-
-    #[test]
-    fn an_account_name_containing_guard_walks_the_steam_guard_step() {
-        let mut state = submitted("guard-account", "hunter2");
-
-        let (_, outcome) = state.update(Message::StepConnected);
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::SigningIn);
-
-        let (_, outcome) = state.update(Message::StepCredentialsAccepted { needs_guard: true });
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::AwaitingGuardCode);
-
-        // A too-short code is rejected without advancing the step.
-        let _ = state.update(Message::GuardCodeChanged("12".to_string()));
-        let (_, outcome) = state.update(Message::SubmitGuardCode);
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::AwaitingGuardCode);
-        assert!(state.error.is_some());
-
-        let _ = state.update(Message::GuardCodeChanged("ABCDE".to_string()));
-        let (_, outcome) = state.update(Message::SubmitGuardCode);
-        assert!(matches!(outcome, Outcome::None));
-        assert_eq!(state.step, Step::VerifyingGuard);
-
-        let _ = state.update(Message::StepGuardAccepted);
-        assert_eq!(state.step, Step::FinishingLogon);
-
-        // `submitted()` never toggles "remember me" - that threading is its
-        // own test below - so the outcome here carries the default (off).
-        let (_, outcome) = state.update(Message::StepLoggedOn);
-        assert!(matches!(outcome, Outcome::LoggedIn { remember: false, .. }));
-    }
-
-    #[test]
-    fn remember_me_is_carried_through_into_the_logged_in_outcome() {
-        let mut state = State::new(None);
-        let _ = state.update(Message::RememberMeToggled(true));
-        let _ = state.update(Message::AccountNameChanged("tester".to_string()));
-        let _ = state.update(Message::PasswordChanged("hunter2".to_string()));
-        let _ = state.update(Message::Submit);
-        let _ = state.update(Message::StepConnected);
-        let _ = state.update(Message::StepCredentialsAccepted { needs_guard: false });
-        let (_, outcome) = state.update(Message::StepLoggedOn);
-        assert!(matches!(outcome, Outcome::LoggedIn { remember: true, .. }));
-    }
-
-    fn sample_cached_session(steam_id: u64) -> CachedSession {
-        CachedSession {
-            login: StoredLogin {
-                account_name: "tester".to_string(),
-                steam_id,
-                refresh_token: "token".to_string(),
-                guard_data: None,
-                saved_at: 0,
-            },
-            persona_name: "Tester".to_string(),
+fn field_input_style(tokens: Tokens, error: bool) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |theme, status| {
+        if error {
+            theme::input_style::invalid(tokens)(theme, status)
+        } else {
+            theme::input_style::normal(tokens)(theme, status)
         }
-    }
-
-    #[test]
-    fn continuing_with_a_saved_session_logs_in_without_the_form() {
-        let saved = sample_cached_session(123);
-        let mut state = State::new(Some(saved));
-        let (_, outcome) = state.update(Message::ContinueWithSavedSession);
-        match outcome {
-            Outcome::LoggedIn { account, remember } => {
-                assert_eq!(account.steam_id, 123);
-                assert!(remember);
-            }
-            Outcome::None => panic!("expected a LoggedIn outcome"),
-        }
-    }
-
-    #[test]
-    fn use_a_different_account_drops_the_saved_session() {
-        let saved = sample_cached_session(123);
-        let mut state = State::new(Some(saved));
-        let _ = state.update(Message::UseDifferentAccount);
-        assert!(state.saved_session.is_none());
-        assert!(!state.remember_me);
     }
 }

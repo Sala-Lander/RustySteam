@@ -11,9 +11,12 @@
 //! where that seam is, so the next phase swaps data sources in rather
 //! than rewriting screens.
 
+#![allow(dead_code)]
+
 mod app;
 mod data;
 mod icons;
+mod motion;
 mod screens;
 mod theme;
 mod token_store;

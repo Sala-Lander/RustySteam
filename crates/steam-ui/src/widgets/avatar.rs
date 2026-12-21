@@ -1,23 +1,51 @@
-//! A circular initial-letter avatar with a small online/offline status
-//! dot in its bottom-right corner - used by the nav rail's user chip, the
-//! settings "Account" card, and the login screen's "welcome back" card.
-//!
-//! There's no profile picture to fetch yet (same seam as everything else
-//! in `data::mock`), so this draws the mock-up's own fallback: a tonal
-//! circle with the account's first letter, exactly like the reference's
-//! `.avatar`/`.login-avatar` - just without an actual photo behind it.
+//! A circular initial-letter avatar with a small presence dot in its
+//! bottom-right corner - used by the nav rail's user chip, profile menu,
+//! settings account card and the login "welcome back" card.
 
 use iced::widget::{container, stack, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::theme::{self, Tokens};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
     Online,
+    Away,
+    DoNotDisturb,
+    Invisible,
     Offline,
-    /// No dot at all - the login card's avatar, before any session exists.
+    /// No dot at all (the login card's avatar).
     None,
+}
+
+impl Presence {
+    /// The statuses offered in the profile menu.
+    pub const SELECTABLE: [Presence; 4] = [
+        Presence::Online,
+        Presence::Away,
+        Presence::DoNotDisturb,
+        Presence::Invisible,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Presence::Online => "Online",
+            Presence::Away => "Afwezig",
+            Presence::DoNotDisturb => "Niet storen",
+            Presence::Invisible => "Onzichtbaar",
+            Presence::Offline => "Offline",
+            Presence::None => "",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Presence::Online => theme::SUCCESS,
+            Presence::Away => theme::WARNING,
+            Presence::DoNotDisturb => theme::ERROR,
+            Presence::Invisible | Presence::Offline | Presence::None => theme::OUTLINE,
+        }
+    }
 }
 
 pub fn avatar<'a, M: 'a>(initial: &str, size: f32, presence: Presence, tokens: Tokens) -> Element<'a, M> {
@@ -25,7 +53,9 @@ pub fn avatar<'a, M: 'a>(initial: &str, size: f32, presence: Presence, tokens: T
         text(initial.to_string())
             .size(size * 0.42)
             .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
-            .style(move |_t: &iced::Theme| iced::widget::text::Style { color: Some(tokens.on_primary_container()) }),
+            .style(move |_t: &iced::Theme| iced::widget::text::Style {
+                color: Some(tokens.on_primary_container()),
+            }),
     )
     .width(Length::Fixed(size))
     .height(Length::Fixed(size))
@@ -41,14 +71,15 @@ pub fn avatar<'a, M: 'a>(initial: &str, size: f32, presence: Presence, tokens: T
         return circle.into();
     }
 
-    let dot_size = (size * 0.3).max(10.0);
-    let dot_color = if presence == Presence::Online { theme::SUCCESS } else { theme::OUTLINE };
+    let dot_size = (size * 0.32).max(10.0);
+    let dot_color = presence.color();
+    let ring = if size >= 44.0 { 2.5 } else { 2.0 };
     let dot = container(theme::space(Length::Shrink, Length::Shrink))
         .width(Length::Fixed(dot_size))
         .height(Length::Fixed(dot_size))
         .style(move |_t: &iced::Theme| iced::widget::container::Style {
             background: Some(iced::Background::Color(dot_color)),
-            border: iced::Border { color: theme::SURFACE_CONTAINER, width: 2.0, radius: (dot_size / 2.0).into() },
+            border: iced::Border { color: theme::SURFACE_CONTAINER, width: ring, radius: (dot_size / 2.0 + ring).into() },
             ..iced::widget::container::Style::default()
         });
 

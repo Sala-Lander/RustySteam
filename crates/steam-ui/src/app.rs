@@ -1,22 +1,34 @@
-//! The top-level `iced::application` program: owns the window id (needed
-//! to turn the custom title bar's intents into real `window::drag` /
-//! `window::toggle_maximize` / `window::close` tasks), which of the three
-//! post-login screens is showing, and the one piece of state that
-//! survives a screen switch - the signed-in [`Account`] and the library
-//! itself, both of which the nav rail's three destinations all read from.
+//! Top-level `iced::application` program.
+//!
+//! Owns the window id (custom title bar intents), the login/main screen
+//! switch with M3 fade-through transitions, the nav rail with the clickable
+//! profile chip + popup menu, all dialogs (install, cancel, sign out,
+//! install folder, properties, uninstall) with expand-along-y motion, and
+//! the snackbar. A single `window::frames()` subscription runs while the
+//! window is open and drives *every* animation: login steps, wave bars,
+//! spinners, launch timers, dialog/snackbar lifecycles and download speed.
 
-use iced::widget::{button, column, container, row, text};
-use iced::{Alignment, Element, Length, Subscription, Task};
+use std::time::{Duration, Instant};
 
-use crate::data::model::Account;
+use iced::widget::{column, container, mouse_area, row, stack, text, text_input};
+use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+
+use crate::data::mock;
+use crate::data::model::{AppId, InstallStatus};
 use crate::icons::{self, icon};
+use crate::motion::{self, Curve, ANIM_VIEW_DELAY, ANIM_VIEW_IN, ANIM_VIEW_OUT, DIALOG_IN, DIALOG_OUT, SNACK_IN, SNACK_OUT};
 use crate::screens::settings::SpeedLimit;
 use crate::screens::{downloads, library, login, settings};
 use crate::theme::{self, Accent, Tokens};
 use crate::token_store::{self, CachedSession};
 use crate::widgets::avatar::{self, Presence};
+use crate::widgets::game_tile;
+use crate::widgets::m3button::AnimatedButton;
+use crate::widgets::motion::{Clip, ClipMode, Pop, Zoom};
 use crate::widgets::title_bar;
 use steam_auth::StoredLogin;
+
+pub const VIEW_TOTAL: Duration = Duration::from_millis(390);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
@@ -28,7 +40,7 @@ pub enum NavDestination {
 impl NavDestination {
     const ALL: [NavDestination; 3] = [NavDestination::Library, NavDestination::Downloads, NavDestination::Settings];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             NavDestination::Library => "Bibliotheek",
             NavDestination::Downloads => "Downloads",
@@ -45,50 +57,108 @@ impl NavDestination {
     }
 }
 
-enum Screen {
-    /// No window id yet - the very first frame, before `window::oldest()`
-    /// resolves. Drawn as an empty base surface so there's never a flash
-    /// of unstyled content.
-    Booting,
-    // Boxed: `login::State` carries several `String` fields and a cached
-    // session, making it much larger than the other variants - boxing
-    // keeps every `Screen` the size of the one active variant instead of
-    // the largest.
-    Login(Box<login::State>),
-    Main { nav: NavDestination },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenKind {
+    Login,
+    Main,
+}
+
+struct Transition {
+    started: Instant,
+}
+
+struct ViewTransition {
+    from: NavDestination,
+    started: Instant,
+}
+
+struct ProfileState {
+    opened_at: Instant,
+    closing_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+enum DialogKind {
+    Install(AppId),
+    CancelDownload(AppId),
+    SignOut,
+    DirEdit,
+    Properties(AppId),
+    Uninstall(AppId),
+}
+
+struct DialogState {
+    kind: DialogKind,
+    opened_at: Instant,
+    closing_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SnackAction {
+    PlayCompleted(AppId),
+}
+
+struct Snack {
+    message: String,
+    action: Option<(String, SnackAction)>,
+    shown_at: Instant,
+    closing_at: Option<Instant>,
 }
 
 pub struct App {
     window_id: Option<iced::window::Id>,
     maximized: bool,
-    screen: Screen,
+    booted: bool,
+    screen: ScreenKind,
+    transition: Option<Transition>,
+    logout_cleanup: bool,
+    login: Option<Box<login::State>>,
     library: library::State,
     account: Option<Account>,
     remember_me: bool,
-    /// `None` until [`Message::SavedSessionLoaded`] arrives; `Some(None)`
-    /// once it has, meaning "checked, nothing cached". Kept separate from
-    /// `window_id` so `Booting` -> `Login` only happens once *both*
-    /// boot tasks (capturing the window id, reading the disk cache) have
-    /// reported back, in whichever order they finish.
     pending_saved_session: Option<Option<CachedSession>>,
-    /// The Settings screen's "Weergave" accent pick - repaints the whole
-    /// app, not just that screen, which is exactly why it lives up here
-    /// rather than inside `settings`'s own (stateless) view module.
     accent: Accent,
     speed_limit: SpeedLimit,
     install_dir: String,
+    dir_input: String,
+    nav: NavDestination,
+    view_transition: Option<ViewTransition>,
+    presence: Presence,
+    profile: Option<ProfileState>,
+    dialog: Option<DialogState>,
+    snack: Option<Snack>,
 }
+
+use crate::data::model::Account;
 
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(iced::window::Id),
     SavedSessionLoaded(Option<CachedSession>),
+    Frame,
     TitleBar(title_bar::Message),
     NavSelected(NavDestination),
     Login(login::Message),
     Library(library::Message),
     Downloads(downloads::Message),
     Settings(settings::Message),
+    // Dialogs
+    DialogClose,
+    DialogScrim,
+    DialogNoop,
+    InstallConfirm(AppId),
+    CancelConfirm(AppId),
+    SignOutConfirm,
+    DirInputChanged(String),
+    DirSave,
+    UninstallAsk(AppId),
+    UninstallConfirm(AppId),
+    // Profile popup
+    ProfileToggle,
+    SetPresence(Presence),
+    ProfileSettings,
+    // Snackbar
+    SnackAction,
 }
 
 impl App {
@@ -96,14 +166,25 @@ impl App {
         let app = Self {
             window_id: None,
             maximized: false,
-            screen: Screen::Booting,
-            library: library::State::default(),
+            booted: false,
+            screen: ScreenKind::Login,
+            transition: None,
+            logout_cleanup: false,
+            login: None,
+            library: library::State::new(),
             account: None,
             remember_me: false,
             pending_saved_session: None,
             accent: Accent::default(),
             speed_limit: SpeedLimit::Unlimited,
-            install_dir: "C:/RustySteam/steamapps/common/Hollow Knight/Downloads/Games".to_string(),
+            install_dir: mock::default_install_dir(),
+            dir_input: String::new(),
+            nav: NavDestination::Library,
+            view_transition: None,
+            presence: Presence::Online,
+            profile: None,
+            dialog: None,
+            snack: None,
         };
 
         let capture_window_id = iced::window::oldest().map(|id| {
@@ -126,16 +207,18 @@ impl App {
         Tokens { accent: self.accent }
     }
 
+    pub fn subscription(&self) -> Subscription<Message> {
+        // Every animation (login steps, waves, spinners, ripples, dialogs,
+        // snackbar) reads `Instant::now()` while drawing, so the app simply
+        // asks for a redraw every frame while the window exists.
+        iced::window::frames().map(|_| Message::Frame)
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(id) => {
                 self.window_id = Some(id);
-                if matches!(self.screen, Screen::Booting) {
-                    // Only move past Booting once we also know whether a
-                    // saved session exists - see SavedSessionLoaded, which
-                    // may arrive before or after this message.
-                    self.enter_login_if_ready();
-                }
+                self.enter_login_if_ready();
                 Task::none()
             }
             Message::SavedSessionLoaded(saved) => {
@@ -143,79 +226,177 @@ impl App {
                 self.enter_login_if_ready();
                 Task::none()
             }
+            Message::Frame => {
+                self.on_frame();
+                Task::none()
+            }
             Message::TitleBar(msg) => self.handle_title_bar(msg),
             Message::NavSelected(dest) => {
-                if let Screen::Main { nav } = &mut self.screen {
-                    *nav = dest;
+                if self.screen == ScreenKind::Main {
+                    self.go_nav(dest);
                 }
                 Task::none()
             }
-            Message::Login(msg) => self.handle_login(msg),
-            Message::Library(msg) => self.library.update(msg).map(Message::Library),
-            Message::Downloads(msg) => self.handle_downloads(msg),
-            Message::Settings(msg) => self.handle_settings(msg),
-        }
-    }
-
-    pub fn view(&self) -> Element<'_, Message> {
-        let tokens = self.tokens();
-        let subtitle = match &self.screen {
-            Screen::Booting | Screen::Login(_) => None,
-            Screen::Main { nav } => Some(nav.label()),
-        };
-
-        let bar = title_bar::title_bar(subtitle, self.maximized, tokens).map(Message::TitleBar);
-
-        let body: Element<'_, Message> = match &self.screen {
-            Screen::Booting => container(theme::space(Length::Fill, Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(theme::surface::base)
-                .into(),
-            Screen::Login(state) => state.view(tokens).map(Message::Login),
-            Screen::Main { nav } => row![self.nav_rail(*nav, tokens), self.main_content(*nav, tokens)].height(Length::Fill).into(),
-        };
-
-        container(column![bar, body].height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::surface::base)
-            .into()
-    }
-
-    pub fn subscription(&self) -> Subscription<Message> {
-        match &self.screen {
-            Screen::Main { .. } => {
-                let ticks = self.library.subscription().map(Message::Library);
-                if self.library.wants_frame_ticks() {
-                    // Keeps the animated wave-progress canvases (library
-                    // detail panel, downloads cards) redrawing smoothly
-                    // between the slower `InstallTick`s that actually move
-                    // the underlying fraction - see `widgets::wave_progress`.
-                    Subscription::batch([ticks, iced::window::frames().map(|_| Message::Library(library::Message::FrameTick))])
-                } else {
-                    ticks
+            Message::Login(msg) => {
+                if let Some(state) = self.login.as_mut() {
+                    let _ = state.update(msg);
                 }
+                Task::none()
             }
-            Screen::Login(state) if state.is_busy() => {
-                iced::window::frames().map(|_| Message::TitleBar(title_bar::Message::Noop))
+            Message::Library(msg) => {
+                self.handle_library(msg);
+                Task::none()
             }
-            _ => Subscription::none(),
+            Message::Downloads(msg) => {
+                self.handle_downloads(msg);
+                Task::none()
+            }
+            Message::Settings(msg) => {
+                self.handle_settings(msg);
+                Task::none()
+            }
+            Message::DialogClose | Message::DialogScrim => {
+                self.close_dialog();
+                Task::none()
+            }
+            Message::DialogNoop => Task::none(),
+            Message::InstallConfirm(id) => {
+                self.confirm_install(id);
+                Task::none()
+            }
+            Message::CancelConfirm(id) => {
+                self.confirm_cancel(id);
+                Task::none()
+            }
+            Message::SignOutConfirm => {
+                self.confirm_sign_out();
+                Task::none()
+            }
+            Message::DirInputChanged(value) => {
+                self.dir_input = value;
+                Task::none()
+            }
+            Message::DirSave => {
+                self.save_dir();
+                Task::none()
+            }
+            Message::UninstallAsk(id) => {
+                self.open_dialog(DialogKind::Uninstall(id));
+                Task::none()
+            }
+            Message::UninstallConfirm(id) => {
+                self.confirm_uninstall(id);
+                Task::none()
+            }
+            Message::ProfileToggle => {
+                self.toggle_profile();
+                Task::none()
+            }
+            Message::SetPresence(presence) => {
+                self.presence = presence;
+                self.close_profile();
+                Task::none()
+            }
+            Message::ProfileSettings => {
+                self.close_profile();
+                self.go_nav(NavDestination::Settings);
+                Task::none()
+            }
+            Message::SnackAction => {
+                self.run_snack_action();
+                Task::none()
+            }
         }
     }
 
-    // -- internals -----------------------------------------------------
+    // -- lifecycle --------------------------------------------------------
 
     fn enter_login_if_ready(&mut self) {
-        if self.window_id.is_none() {
+        if self.booted || self.window_id.is_none() {
             return;
         }
         let Some(saved) = self.pending_saved_session.take() else {
             return;
         };
-        if matches!(self.screen, Screen::Booting) {
-            self.remember_me = saved.is_some();
-            self.screen = Screen::Login(Box::new(login::State::new(saved)));
+        self.remember_me = saved.is_some();
+        self.login = Some(Box::new(login::State::new(saved)));
+        self.screen = ScreenKind::Login;
+        self.booted = true;
+    }
+
+    fn on_frame(&mut self) {
+        let now = Instant::now();
+
+        // Finish closing animations.
+        if let Some(dialog) = &self.dialog {
+            if let Some(closing) = dialog.closing_at {
+                if now.saturating_duration_since(closing) >= DIALOG_OUT {
+                    self.dialog = None;
+                }
+            }
+        }
+        if let Some(profile) = &self.profile {
+            if let Some(closing) = profile.closing_at {
+                if now.saturating_duration_since(closing) >= SNACK_OUT {
+                    self.profile = None;
+                }
+            }
+        }
+        if let Some(snack) = &mut self.snack {
+            if snack.closing_at.is_none() && now.saturating_duration_since(snack.shown_at) >= Duration::from_millis(4000) {
+                snack.closing_at = Some(now);
+            }
+        }
+        if let Some(snack) = &self.snack {
+            if let Some(closing) = snack.closing_at {
+                if now.saturating_duration_since(closing) >= SNACK_OUT {
+                    self.snack = None;
+                }
+            }
+        }
+        if let Some(vt) = &self.view_transition {
+            if now.saturating_duration_since(vt.started) >= VIEW_TOTAL {
+                self.view_transition = None;
+            }
+        }
+        if let Some(transition) = &self.transition {
+            if now.saturating_duration_since(transition.started) >= VIEW_TOTAL {
+                self.transition = None;
+                if self.logout_cleanup {
+                    self.account = None;
+                    self.logout_cleanup = false;
+                    self.presence = Presence::Online;
+                }
+            }
+        }
+
+        // Login: advance the connecting steps.
+        if self.screen == ScreenKind::Login {
+            let mut outcome = None;
+            if let Some(state) = self.login.as_mut() {
+                if let login::Outcome::LoggedIn { account, remember } = state.advance(now) {
+                    outcome = Some((account, remember));
+                }
+            }
+            if let Some((account, remember)) = outcome {
+                self.finish_login(account, remember);
+            }
+        }
+
+        // Main: advance downloads and the launch timer.
+        if self.screen == ScreenKind::Main {
+            let event = self.library.advance(now, self.speed_limit);
+            match event {
+                library::Event::Completed(id) => {
+                    let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
+                    self.show_snack(format!("{title} is geïnstalleerd"), Some(("Spelen".into(), SnackAction::PlayCompleted(id))));
+                }
+                library::Event::Launched(id) => {
+                    let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
+                    self.show_snack(format!("{title} gestart · veel plezier!"), None);
+                }
+                library::Event::None => {}
+            }
         }
     }
 
@@ -231,170 +412,963 @@ impl App {
                 iced::window::toggle_maximize(id)
             }
             title_bar::Message::Close => iced::window::close(id),
-            title_bar::Message::Noop => Task::none(),
         }
     }
 
-    fn handle_login(&mut self, msg: login::Message) -> Task<Message> {
-        // The one piece of disk I/O this screen can trigger without
-        // finishing a login: dropping the cached session so the next
-        // boot doesn't show the "welcome back" card again. Handled here,
-        // not inside `login::State`, so every disk write/clear this app
-        // does lives in one place (see also the `LoggedIn`/`SignOut`
-        // branches below and in `handle_settings`).
-        if matches!(msg, login::Message::UseDifferentAccount) {
+    fn finish_login(&mut self, account: Account, remember: bool) {
+        self.remember_me = remember;
+        if remember {
+            let session = CachedSession {
+                login: StoredLogin {
+                    account_name: account.persona_name.clone(),
+                    steam_id: account.steam_id,
+                    refresh_token: "mock-refresh-token".to_string(),
+                    guard_data: None,
+                    saved_at: 0,
+                },
+                persona_name: account.persona_name.clone(),
+            };
+            let _ = token_store::save(&session);
+        } else {
             let _ = token_store::clear();
         }
+        let persona = account.persona_name.clone();
+        self.account = Some(account);
+        self.nav = NavDestination::Library;
+        self.view_transition = None;
+        self.profile = None;
+        self.dialog = None;
+        self.screen = ScreenKind::Main;
+        self.transition = Some(Transition { started: Instant::now() });
+        self.logout_cleanup = false;
+        self.library.set_install_dir(&self.install_dir);
+        self.show_snack(format!("Welkom terug, {persona}"), None);
+    }
 
-        let Screen::Login(state) = &mut self.screen else {
-            return Task::none();
+    // -- library / downloads / settings -----------------------------------
+
+    fn handle_library(&mut self, msg: library::Message) {
+        match msg {
+            library::Message::PrimaryAction(id) => self.primary_action(id),
+            library::Message::PauseToggled(id) => self.library.toggle_pause(id),
+            library::Message::CancelRequested(id) => self.open_dialog(DialogKind::CancelDownload(id)),
+            library::Message::PropertiesRequested(id) => self.open_dialog(DialogKind::Properties(id)),
+            library::Message::PauseAllToggled => self.library.toggle_pause_all(),
+            other => self.library.update(other),
+        }
+    }
+
+    fn primary_action(&mut self, id: AppId) {
+        let Some(game) = self.library.game(id).cloned() else {
+            return;
         };
-        let (task, outcome) = state.update(msg);
-        if let login::Outcome::LoggedIn { account, remember } = outcome {
-            self.remember_me = remember;
-            if remember {
-                let session = CachedSession {
-                    login: StoredLogin {
-                        account_name: account.persona_name.clone(),
-                        steam_id: account.steam_id,
-                        refresh_token: "mock-refresh-token".to_string(),
-                        guard_data: None,
-                        saved_at: 0,
-                    },
-                    persona_name: account.persona_name.clone(),
-                };
-                // Best-effort, same as every other local-state write in
-                // this app - a failed cache write just means the next
-                // launch asks to log in again, nothing is lost.
-                let _ = token_store::save(&session);
-            } else {
-                let _ = token_store::clear();
-            }
-            self.account = Some(account);
-            self.screen = Screen::Main {
-                nav: NavDestination::Library,
-            };
+        if self.library.is_launching(id) {
+            return;
         }
-        task.map(Message::Login)
-    }
-
-    fn handle_downloads(&mut self, msg: downloads::Message) -> Task<Message> {
-        match msg {
-            downloads::Message::PauseResumeToggled(id) => {
-                self.library.toggle_pause(id);
-                Task::none()
+        match game.status {
+            InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Queued => {
+                self.go_nav(NavDestination::Downloads);
             }
-            downloads::Message::CancelRequested(id) => {
-                self.library.cancel(id);
-                Task::none()
+            InstallStatus::Running => {
+                if self.library.stop(id) {
+                    self.show_snack(format!("{} gestopt", game.name), None);
+                }
             }
-            downloads::Message::UpdateRequested(id) => self
-                .library
-                .update(library::Message::UpdateRequested(id))
-                .map(Message::Library),
-            downloads::Message::PauseAllToggled => {
-                self.library.toggle_pause_all();
-                Task::none()
+            InstallStatus::NotInstalled | InstallStatus::Failed { .. } => {
+                self.open_dialog(DialogKind::Install(id));
             }
+            InstallStatus::Installed { .. } => {
+                self.library.launch(id, Instant::now());
+            }
+            InstallStatus::Launching => {}
         }
     }
 
-    fn handle_settings(&mut self, msg: settings::Message) -> Task<Message> {
+    fn handle_downloads(&mut self, msg: downloads::Message) {
         match msg {
-            settings::Message::RememberMeToggled(v) => {
-                self.remember_me = v;
-                if !v {
+            downloads::Message::PauseAllToggled => self.library.toggle_pause_all(),
+            downloads::Message::PauseToggled(id) => self.library.toggle_pause(id),
+            downloads::Message::CancelRequested(id) => self.open_dialog(DialogKind::CancelDownload(id)),
+            downloads::Message::QueueRemove(id) => {
+                let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
+                if self.library.cancel(id, self.speed_limit) {
+                    self.show_snack(format!("Download geannuleerd: {title}"), None);
+                } else {
+                    self.show_snack(format!("Uit wachtrij verwijderd: {title}"), None);
+                }
+            }
+            downloads::Message::GoLibrary => self.go_nav(NavDestination::Library),
+        }
+    }
+
+    fn handle_settings(&mut self, msg: settings::Message) {
+        match msg {
+            settings::Message::RememberToggled(value) => {
+                self.remember_me = value;
+                if !value {
                     let _ = token_store::clear();
                 }
-                Task::none()
             }
-            settings::Message::SignOutRequested => {
-                let _ = token_store::clear();
-                self.account = None;
-                self.remember_me = false;
-                self.screen = Screen::Login(Box::new(login::State::new(None)));
-                Task::none()
-            }
-            settings::Message::AccentChanged(accent) => {
-                self.accent = accent;
-                Task::none()
-            }
-            settings::Message::SpeedLimitChanged(limit) => {
-                self.speed_limit = limit;
-                Task::none()
+            settings::Message::SignOutRequested => self.open_dialog(DialogKind::SignOut),
+            settings::Message::AccentChanged(accent) => self.accent = accent,
+            settings::Message::SpeedLimitChanged(limit) => self.speed_limit = limit,
+            settings::Message::DirEditRequested => {
+                self.dir_input = self.install_dir.clone();
+                self.open_dialog(DialogKind::DirEdit);
             }
         }
     }
 
-    fn nav_rail(&self, selected: NavDestination, tokens: Tokens) -> Element<'_, Message> {
-        let item = |dest: NavDestination| {
-            let active = dest == selected;
-            button(
-                row![icon(dest.icon(), 18.0, move |_t| if active { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT }), text(dest.label()).size(13)]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([10, 16])
-            .on_press(Message::NavSelected(dest))
-            .style(theme::button_style::nav_rail(active, tokens))
-        };
+    // -- dialogs -----------------------------------------------------------
 
-        let user_chip: Element<'_, Message> = if let Some(account) = &self.account {
-            row![
-                avatar::avatar(&account.initial(), 36.0, Presence::Online, tokens),
-                column![
-                    text(account.persona_name.clone()).size(13),
-                    text("Online").size(11).style(|t: &iced::Theme| iced::widget::text::Style {
-                        color: Some(theme::color::muted(t))
-                    }),
-                ]
-                .spacing(2),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            theme::space(Length::Shrink, Length::Shrink).into()
+    fn open_dialog(&mut self, kind: DialogKind) {
+        let now = Instant::now();
+        let opened_at = match &self.dialog {
+            Some(existing) if existing.closing_at.is_none() => existing.opened_at,
+            _ => now,
         };
-
-        container(
-            column![
-                column(NavDestination::ALL.map(|d| item(d).into())).spacing(4),
-                theme::space(Length::Shrink, Length::Fill),
-                container(user_chip).padding(12).width(Length::Fill).style(theme::surface::row),
-            ]
-            .spacing(10)
-            .padding(12),
-        )
-        .width(Length::Fixed(236.0))
-        .height(Length::Fill)
-        .style(theme::surface::low)
-        .into()
+        self.dialog = Some(DialogState { kind, opened_at, closing_at: None });
     }
 
-    fn main_content(&self, nav: NavDestination, tokens: Tokens) -> Element<'_, Message> {
-        match nav {
-            NavDestination::Library => self.library.view(tokens).map(Message::Library),
-            NavDestination::Downloads => {
-                downloads::view(self.library.games(), self.library.paused_progress(), tokens).map(Message::Downloads)
+    fn close_dialog(&mut self) {
+        if let Some(dialog) = &mut self.dialog {
+            if dialog.closing_at.is_none() {
+                dialog.closing_at = Some(Instant::now());
             }
+        }
+    }
+
+    fn confirm_install(&mut self, id: AppId) {
+        let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
+        self.close_dialog();
+        let started = self.library.start_download(id, self.speed_limit);
+        self.go_nav(NavDestination::Downloads);
+        if started {
+            self.show_snack(format!("Download gestart: {title}"), None);
+        } else {
+            self.show_snack(format!("In wachtrij gezet: {title}"), None);
+        }
+    }
+
+    fn confirm_cancel(&mut self, id: AppId) {
+        let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
+        self.close_dialog();
+        let was_active = self.library.cancel(id, self.speed_limit);
+        if was_active {
+            self.show_snack(format!("Download geannuleerd: {title}"), None);
+        } else {
+            self.show_snack(format!("Uit wachtrij verwijderd: {title}"), None);
+        }
+    }
+
+    fn confirm_uninstall(&mut self, id: AppId) {
+        let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
+        self.close_dialog();
+        if self.library.uninstall(id) {
+            self.show_snack(format!("{title} verwijderd"), None);
+        }
+    }
+
+    fn save_dir(&mut self) {
+        let value = self.dir_input.trim().to_string();
+        self.close_dialog();
+        if !value.is_empty() {
+            self.install_dir = value.clone();
+            self.library.set_install_dir(&value);
+            self.show_snack("Installatiemap bijgewerkt", None);
+        }
+    }
+
+    fn confirm_sign_out(&mut self) {
+        let persona = self
+            .account
+            .as_ref()
+            .map(|a| a.persona_name.clone())
+            .unwrap_or_else(|| mock::default_persona().to_string());
+        let _ = token_store::clear();
+        self.remember_me = false;
+        self.dialog = None;
+        self.snack = None;
+        self.profile = None;
+        self.view_transition = None;
+        self.login = Some(Box::new(login::State::for_sign_out(persona)));
+        self.screen = ScreenKind::Login;
+        self.transition = Some(Transition { started: Instant::now() });
+        self.logout_cleanup = true;
+    }
+
+    // -- profile popup / snackbar -------------------------------------------
+
+    fn toggle_profile(&mut self) {
+        let now = Instant::now();
+        match &mut self.profile {
+            None => self.profile = Some(ProfileState { opened_at: now, closing_at: None }),
+            Some(profile) if profile.closing_at.is_some() => {
+                profile.opened_at = now;
+                profile.closing_at = None;
+            }
+            Some(profile) => profile.closing_at = Some(now),
+        }
+    }
+
+    fn close_profile(&mut self) {
+        if let Some(profile) = &mut self.profile {
+            if profile.closing_at.is_none() {
+                profile.closing_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn show_snack(&mut self, message: impl Into<String>, action: Option<(String, SnackAction)>) {
+        self.snack = Some(Snack { message: message.into(), action, shown_at: Instant::now(), closing_at: None });
+    }
+
+    fn run_snack_action(&mut self) {
+        let Some(snack) = self.snack.take() else {
+            return;
+        };
+        if let Some((_, SnackAction::PlayCompleted(id))) = snack.action {
+            self.library.update(library::Message::GameSelected(id));
+            self.go_nav(NavDestination::Library);
+            self.library.launch(id, Instant::now());
+        }
+    }
+
+    fn go_nav(&mut self, dest: NavDestination) {
+        if self.profile.is_some() {
+            self.close_profile();
+        }
+        if self.nav == dest {
+            return;
+        }
+        self.view_transition = Some(ViewTransition { from: self.nav, started: Instant::now() });
+        self.nav = dest;
+    }
+
+    // -- view --------------------------------------------------------------
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let tokens = self.tokens();
+        let now = Instant::now();
+        let subtitle = if self.booted && self.screen == ScreenKind::Main { Some(self.nav.label()) } else { None };
+        let bar = title_bar::title_bar(subtitle, self.maximized, tokens).map(Message::TitleBar);
+
+        let body: Element<'_, Message> = if self.booted {
+            self.body_with_transition(tokens, now)
+        } else {
+            container(theme::space(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::surface::base)
+                .into()
+        };
+
+        let base = container(column![bar, container(body).width(Length::Fill).height(Length::Fill)].height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::surface::base);
+
+        let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+        if let Some(dialog) = self.dialog_element(tokens, now) {
+            layers.push(dialog);
+        }
+        if let Some(snack) = self.snackbar_element(tokens, now) {
+            layers.push(snack);
+        }
+        if layers.len() == 1 {
+            layers.pop().unwrap()
+        } else {
+            stack(layers).width(Length::Fill).height(Length::Fill).into()
+        }
+    }
+
+    fn body_with_transition(&self, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+        let target: Element<'_, Message> = if self.screen == ScreenKind::Login {
+            self.render_login(tokens)
+        } else {
+            self.render_main(tokens, now)
+        };
+        let Some(transition) = &self.transition else {
+            return target;
+        };
+        let elapsed = now.saturating_duration_since(transition.started);
+        if elapsed >= VIEW_TOTAL {
+            return target;
+        }
+        let bg = theme::SURFACE;
+        let in_p = view_in_progress(transition.started, now);
+        let under = Zoom::new(target).scale(0.92 + 0.08 * in_p).fade(in_p, bg);
+        if elapsed < ANIM_VIEW_OUT {
+            let q = motion::progress(transition.started, ANIM_VIEW_OUT, now);
+            let old: Element<'_, Message> = if self.screen == ScreenKind::Main {
+                self.render_login(tokens)
+            } else {
+                self.render_main(tokens, now)
+            };
+            let over = Zoom::new(old).fade(1.0 - q, bg);
+            stack![under, over].width(Length::Fill).height(Length::Fill).into()
+        } else {
+            under.into()
+        }
+    }
+
+    fn render_login(&self, tokens: Tokens) -> Element<'_, Message> {
+        match &self.login {
+            Some(state) => container(state.view(tokens).map(Message::Login))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => container(theme::space(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::surface::base)
+                .into(),
+        }
+    }
+
+    fn render_main(&self, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+        let Some(account) = &self.account else {
+            return container(theme::space(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::surface::base)
+                .into();
+        };
+        let sidebar = self.sidebar(tokens, now);
+        let content = self.content_area(account, tokens, now);
+        row![sidebar, content].width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn content_area(&self, account: &Account, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+        let new_content = self.nav_content(account, self.nav, tokens, now);
+        let Some(vt) = &self.view_transition else {
+            return container(new_content).width(Length::Fill).height(Length::Fill).into();
+        };
+        let elapsed = now.saturating_duration_since(vt.started);
+        if elapsed >= VIEW_TOTAL {
+            return container(new_content).width(Length::Fill).height(Length::Fill).into();
+        }
+        let bg = theme::SURFACE;
+        let in_p = view_in_progress(vt.started, now);
+        let under = Zoom::new(new_content).scale(0.92 + 0.08 * in_p).fade(in_p, bg);
+        if elapsed < ANIM_VIEW_OUT {
+            let q = motion::progress(vt.started, ANIM_VIEW_OUT, now);
+            let old = self.nav_content(account, vt.from, tokens, now);
+            let over = Zoom::new(old).fade(1.0 - q, bg);
+            stack![under, over].width(Length::Fill).height(Length::Fill).into()
+        } else {
+            container(under).width(Length::Fill).height(Length::Fill).into()
+        }
+    }
+
+    fn nav_content(&self, account: &Account, nav: NavDestination, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+        match nav {
+            NavDestination::Library => self.library.view(tokens, now).map(Message::Library),
+            NavDestination::Downloads => downloads::view(&self.library, tokens).map(Message::Downloads),
             NavDestination::Settings => {
-                let Some(account) = &self.account else {
-                    return container(theme::space(Length::Fill, Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into();
-                };
                 settings::view(account, self.remember_me, self.accent, self.speed_limit, &self.install_dir, tokens)
                     .map(Message::Settings)
             }
         }
     }
+
+    fn sidebar(&self, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+        let mut nav_items: Vec<Element<'_, Message>> = Vec::new();
+        let download_count = self.library.downloading_count();
+        for dest in NavDestination::ALL {
+            let active = dest == self.nav;
+            let icon_color: iced::Color = if active { tokens.primary() } else { theme::ON_SURFACE_VARIANT };
+            let mut content: Vec<Element<'_, Message>> = vec![
+                icon(dest.icon(), 19.0, move |_| icon_color).into(),
+                text(dest.label())
+                    .size(14)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                    .into(),
+            ];
+            if dest == NavDestination::Downloads && download_count > 0 {
+                content.push(theme::space(Length::Fill, Length::Shrink).into());
+                content.push(badge(download_count, tokens));
+            }
+            nav_items.push(
+                AnimatedButton::new(row(content).spacing(14).align_y(Alignment::Center))
+                    .width(Length::Fill)
+                    .padding(theme::padding4(14.0, 16.0, 14.0, 16.0))
+                    .clip_radius(theme::PILL)
+                    .on_press(Message::NavSelected(dest))
+                    .style(theme::button_style::nav_rail(active, tokens))
+                    .into(),
+            );
+        }
+
+        // User chip: avatar + name + live status ("Speelt ..." while running).
+        let (initial, name) = match &self.account {
+            Some(account) => (account.initial(), account.persona_name.clone()),
+            None => ("?".to_string(), String::new()),
+        };
+        let (status_text, status_color, dot_presence) = match self.library.playing() {
+            Some(game) => (format!("Speelt {}", game.name), theme::SUCCESS, self.presence),
+            None => (self.presence.label().to_string(), theme::ON_SURFACE_VARIANT, self.presence),
+        };
+        let chip = AnimatedButton::new(
+            row![
+                avatar::avatar::<Message>(&initial, 34.0, dot_presence, tokens),
+                column![
+                    text(name)
+                        .size(13)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text(status_text)
+                        .size(11)
+                        .style(move |_t: &Theme| iced::widget::text::Style { color: Some(status_color) }),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(8.0, 10.0, 8.0, 10.0))
+        .clip_radius(16.0)
+        .on_press(Message::ProfileToggle)
+        .style(move |_t, _status| iced::widget::button::Style {
+            background: Some(iced::Background::Color(theme::SURFACE_CONTAINER)),
+            text_color: theme::ON_SURFACE,
+            border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 16.0.into() },
+            ..iced::widget::button::Style::default()
+        });
+
+        let base = column![column(nav_items).spacing(4), theme::space(Length::Shrink, Length::Fill), chip]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(theme::padding4(16.0, 12.0, 12.0, 12.0));
+
+        let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+        if let Some(profile) = &self.profile {
+            let reveal: f32 = match profile.closing_at {
+                None => motion::eased(profile.opened_at, SNACK_IN, Curve::EmphDecel, now).clamp(0.0, 1.0),
+                Some(closing_at) => {
+                    1.0 - motion::eased(closing_at, SNACK_OUT, Curve::EmphAccel, now).clamp(0.0, 1.0)
+                }
+            };
+            let popup = self.profile_popup(tokens);
+            let clipped = Clip::new(popup, ClipMode::Up { reveal }).shift(0.0, 10.0 * (1.0 - reveal));
+            let overlay = container(clipped)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Start)
+                .align_y(Alignment::End)
+                .padding(iced::Padding::new(0.0).left(12.0).right(12.0).bottom(76.0));
+            layers.push(overlay.into());
+        }
+
+        container(stack(layers).width(Length::Fill).height(Length::Fill))
+            .width(Length::Fixed(236.0))
+            .height(Length::Fill)
+            .style(theme::surface::low)
+            .into()
+    }
+
+    fn profile_popup(&self, tokens: Tokens) -> Element<'_, Message> {
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for presence in Presence::SELECTABLE {
+            let selected = presence == self.presence;
+            let dot_color = presence.color();
+            let mut content: Vec<Element<'_, Message>> = vec![
+                game_tile::dot(dot_color, 9.0),
+                text(presence.label())
+                    .size(13)
+                    .style(move |_t: &Theme| iced::widget::text::Style {
+                        color: Some(if selected { theme::ON_SURFACE } else { theme::ON_SURFACE_VARIANT }),
+                    })
+                    .into(),
+            ];
+            if selected {
+                content.push(theme::space(Length::Fill, Length::Shrink).into());
+                content.push(Pop::new(icon(icons::CHECK, 16.0, move |_| tokens.primary()), true).into());
+            }
+            rows.push(
+                AnimatedButton::new(row(content).spacing(10).align_y(Alignment::Center))
+                    .width(Length::Fill)
+                    .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
+                    .clip_radius(10.0)
+                    .on_press(Message::SetPresence(presence))
+                    .style(theme::button_style::plain_row(false, tokens))
+                    .into(),
+            );
+        }
+        rows.push(
+            container(container(theme::space(Length::Fill, Length::Fixed(1.0))).style(theme::surface::divider))
+                .padding(theme::padding4(6.0, 4.0, 6.0, 4.0))
+                .into(),
+        );
+        rows.push(
+            AnimatedButton::new(
+                row![
+                    icon(icons::SETTINGS, 17.0, theme::color::muted),
+                    text("Profielinstellingen").size(13),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
+            .clip_radius(10.0)
+            .on_press(Message::ProfileSettings)
+            .style(theme::button_style::plain_row(false, tokens))
+            .into(),
+        );
+        rows.push(
+            AnimatedButton::new(
+                row![
+                    icon(icons::LOGOUT, 17.0, |_t| theme::ERROR),
+                    text("Afmelden").size(13).style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ERROR) }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
+            .clip_radius(10.0)
+            .on_press(Message::Settings(settings::Message::SignOutRequested))
+            .style(theme::button_style::danger)
+            .into(),
+        );
+        container(column(rows).spacing(1).width(Length::Fill))
+            .width(Length::Fixed(212.0))
+            .padding(8)
+            .style(theme::surface::popover)
+            .into()
+    }
+
+    // -- dialog overlay ----------------------------------------------------
+
+    fn dialog_element(&self, tokens: Tokens, now: Instant) -> Option<Element<'_, Message>> {
+        let dialog = self.dialog.as_ref()?;
+        let (scrim_alpha, inset) = match dialog.closing_at {
+            None => {
+                let alpha = motion::eased(dialog.opened_at, DIALOG_IN, Curve::EffectsDefault, now).clamp(0.0, 1.0);
+                let t = motion::eased(dialog.opened_at, DIALOG_IN, Curve::EmphDecel, now).clamp(0.0, 1.0);
+                (alpha, motion::lerp(0.24, 0.0, t))
+            }
+            Some(closing_at) => {
+                let p = motion::progress(closing_at, motion::SCRIM_OUT, now);
+                let t = motion::eased(closing_at, DIALOG_OUT, Curve::EmphAccel, now).clamp(0.0, 1.0);
+                ((1.0 - p).clamp(0.0, 1.0), motion::lerp(0.0, 0.24, t))
+            }
+        };
+
+        let scrim_color = iced::Color { a: 0.64 * scrim_alpha, ..iced::Color::BLACK };
+        let scrim = mouse_area(
+            container(theme::space(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(scrim_color)),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::DialogScrim);
+
+        let card = container(self.dialog_body(&dialog.kind, tokens))
+            .width(Length::Fixed(430.0))
+            .padding(24)
+            .style(theme::surface::dialog);
+        // Swallow clicks on the dialog body so they don't reach the scrim.
+        let card = mouse_area(card).on_press(Message::DialogNoop);
+        let clipped = Clip::new(card, ClipMode::Center { inset });
+        let centered = container(clipped)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(24);
+
+        Some(stack![scrim, centered].width(Length::Fill).height(Length::Fill).into())
+    }
+
+    fn dialog_body(&self, kind: &DialogKind, tokens: Tokens) -> Element<'_, Message> {
+        match kind {
+            DialogKind::Install(id) => {
+                let Some(game) = self.library.game(*id) else {
+                    return theme::space(Length::Shrink, Length::Shrink).into();
+                };
+                let mut rows: Vec<(&'static str, String)> = vec![
+                    ("Installatiemap", self.install_dir.clone()),
+                    ("Grootte", game.size_label.clone()),
+                ];
+                if !game.depots.is_empty() {
+                    rows.push(("Depots", format!("{} · Win 64-bit", game.depots[0].id)));
+                }
+                let actions = row![
+                    theme::space(Length::Fill, Length::Shrink),
+                    text_button("Annuleren", tokens, Message::DialogClose),
+                    {
+                        let fg = tokens.on_primary();
+                        AnimatedButton::new(
+                            row![icon(icons::DOWNLOADS, 18.0, move |_| fg), text("Installeren").size(14)]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                        )
+                        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+                        .clip_radius(theme::PILL)
+                        .on_press(Message::InstallConfirm(*id))
+                        .style(theme::button_style::filled(tokens))
+                    },
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                dialog_layout(
+                    tokens,
+                    None,
+                    format!("{} installeren?", game.name),
+                    "De game wordt gedownload en in de gekozen map geplaatst.".into(),
+                    rows_block(rows, tokens),
+                    actions.into(),
+                )
+            }
+            DialogKind::CancelDownload(id) => {
+                let name = self.library.game(*id).map(|g| g.name.clone()).unwrap_or_default();
+                let actions = row![
+                    theme::space(Length::Fill, Length::Shrink),
+                    text_button("Nee, doorgaan", tokens, Message::DialogClose),
+                    error_text_button("Annuleren", Message::CancelConfirm(*id)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                dialog_layout(
+                    tokens,
+                    Some((icons::WARNING, true)),
+                    "Download annuleren?".into(),
+                    format!("De download van {name} stopt en de gedownloade bestanden worden verwijderd."),
+                    theme::space(Length::Shrink, Length::Shrink).into(),
+                    actions.into(),
+                )
+            }
+            DialogKind::SignOut => {
+                let persona = self
+                    .account
+                    .as_ref()
+                    .map(|a| a.persona_name.clone())
+                    .unwrap_or_default();
+                let actions = row![
+                    theme::space(Length::Fill, Length::Shrink),
+                    text_button("Annuleren", tokens, Message::DialogClose),
+                    error_text_button("Afmelden", Message::SignOutConfirm),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                dialog_layout(
+                    tokens,
+                    Some((icons::LOGOUT, false)),
+                    "Afmelden?".into(),
+                    format!("De opgeslagen sessie voor {persona} wordt gewist. Je moet dan opnieuw inloggen met je wachtwoord en Steam Guard."),
+                    theme::space(Length::Shrink, Length::Shrink).into(),
+                    actions.into(),
+                )
+            }
+            DialogKind::DirEdit => {
+                let field = column![
+                    text("Pad").size(12).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                    text_input("C:\\Games", &self.dir_input)
+                        .on_input(Message::DirInputChanged)
+                        .on_submit(Message::DirSave)
+                        .padding(theme::padding4(13.0, 14.0, 13.0, 14.0))
+                        .size(14)
+                        .width(Length::Fill)
+                        .style(theme::input_style::normal(tokens)),
+                ]
+                .spacing(6);
+                let actions = row![
+                    theme::space(Length::Fill, Length::Shrink),
+                    text_button("Annuleren", tokens, Message::DialogClose),
+                    text_button("Opslaan", tokens, Message::DirSave).style(theme::button_style::filled(tokens)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                dialog_layout(
+                    tokens,
+                    None,
+                    "Installatiemap wijzigen".into(),
+                    "Kies de map waar games worden geïnstalleerd.".into(),
+                    field.into(),
+                    actions.into(),
+                )
+            }
+            DialogKind::Properties(id) => {
+                let Some(game) = self.library.game(*id) else {
+                    return theme::space(Length::Shrink, Length::Shrink).into();
+                };
+                let paused = matches!(game.status, InstallStatus::Paused { .. });
+                let status_text = game_tile::status_label(&game.status);
+                let path = match &game.status {
+                    InstallStatus::Installed { install_dir, .. } => install_dir.display().to_string(),
+                    InstallStatus::Installing { .. } | InstallStatus::Paused { .. } => self.install_dir.clone(),
+                    _ => "—".to_string(),
+                };
+                let _ = paused;
+                let mut rows: Vec<(&'static str, String)> = vec![
+                    ("Status", status_text),
+                    ("App-ID", game.app_id.0.to_string()),
+                    ("Ontwikkelaar", game.developer.clone()),
+                    ("Genre", game.genre.clone()),
+                    ("Grootte", game.size_label.clone()),
+                    ("Speeltijd", game.playtime.clone()),
+                    ("Installatiemap", path),
+                ];
+                if !game.depots.is_empty() {
+                    let ids: Vec<String> = game.depots.iter().map(|d| d.id.to_string()).collect();
+                    rows.push(("Depots", ids.join(", ")));
+                }
+                let installed = game.status.is_installed_or_better();
+                let mut action_children: Vec<Element<'_, Message>> = Vec::new();
+                if installed {
+                    action_children.push(error_text_button("Verwijderen", Message::UninstallAsk(*id)).into());
+                }
+                action_children.push(theme::space(Length::Fill, Length::Shrink).into());
+                action_children.push(text_button("Sluiten", tokens, Message::DialogClose).into());
+                dialog_layout(
+                    tokens,
+                    None,
+                    game.name.clone(),
+                    "Eigenschappen".into(),
+                    rows_block(rows, tokens),
+                    row(action_children).spacing(6).align_y(Alignment::Center).into(),
+                )
+            }
+            DialogKind::Uninstall(id) => {
+                let name = self.library.game(*id).map(|g| g.name.clone()).unwrap_or_default();
+                let actions = row![
+                    theme::space(Length::Fill, Length::Shrink),
+                    text_button("Annuleren", tokens, Message::DialogClose),
+                    {
+                        let fg = theme::ON_ERROR_CONTAINER;
+                        AnimatedButton::new(text("Verwijderen").size(14))
+                            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+                            .clip_radius(theme::PILL)
+                            .on_press(Message::UninstallConfirm(*id))
+                            .style(move |_t, _s| iced::widget::button::Style {
+                                background: Some(iced::Background::Color(theme::ERROR_CONTAINER)),
+                                text_color: fg,
+                                border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
+                                ..iced::widget::button::Style::default()
+                            })
+                    },
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                dialog_layout(
+                    tokens,
+                    Some((icons::TRASH, true)),
+                    format!("{name} verwijderen?"),
+                    "De game wordt van je schijf gehaald. Je voortgang en instellingen blijven bewaard.".into(),
+                    theme::space(Length::Shrink, Length::Shrink).into(),
+                    actions.into(),
+                )
+            }
+        }
+    }
+
+    // -- snackbar ------------------------------------------------------------
+
+    fn snackbar_element(&self, tokens: Tokens, now: Instant) -> Option<Element<'_, Message>> {
+        let _ = tokens;
+        let snack = self.snack.as_ref()?;
+        let reveal = match snack.closing_at {
+            None => motion::eased(snack.shown_at, SNACK_IN, Curve::EmphDecel, now).clamp(0.0, 1.0),
+            Some(closing_at) => 1.0 - motion::eased(closing_at, SNACK_OUT, Curve::EmphAccel, now).clamp(0.0, 1.0),
+        };
+        let mut content: Vec<Element<'_, Message>> = vec![
+            text(snack.message.clone())
+                .size(13)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::INVERSE_ON_SURFACE) })
+                .into(),
+        ];
+        if let Some((label, _)) = &snack.action {
+            let action = AnimatedButton::new(
+                text(label.clone())
+                    .size(13)
+                    .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+                    .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::INVERSE_PRIMARY) }),
+            )
+            .padding(theme::padding4(4.0, 8.0, 4.0, 8.0))
+            .clip_radius(8.0)
+            .on_press(Message::SnackAction)
+            .style(|_t, _s| iced::widget::button::Style {
+                background: None,
+                text_color: theme::INVERSE_PRIMARY,
+                border: iced::Border { radius: 8.0.into(), ..iced::Border::default() },
+                ..iced::widget::button::Style::default()
+            });
+            content.push(action.into());
+        }
+        let bar = container(row(content).spacing(14).align_y(Alignment::Center))
+            .max_width(580.0)
+            .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
+            .style(theme::surface::snackbar);
+        let clipped = Clip::new(bar, ClipMode::Up { reveal }).shift(0.0, 14.0 * (1.0 - reveal));
+        Some(
+            container(clipped)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End)
+                .padding(theme::padding4(0.0, 0.0, 22.0, 0.0))
+                .into(),
+        )
+    }
+}
+
+fn view_in_progress(started: Instant, now: Instant) -> f32 {
+    let elapsed = now.saturating_duration_since(started);
+    if elapsed <= ANIM_VIEW_DELAY {
+        return 0.0;
+    }
+    motion::eased(started + ANIM_VIEW_DELAY, ANIM_VIEW_IN, Curve::EmphDecel, now).clamp(0.0, 1.0)
+}
+
+fn badge<'a>(count: usize, tokens: Tokens) -> Element<'a, Message> {
+    container(
+        text(count.to_string())
+            .size(11)
+            .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
+            .style(move |_t: &Theme| iced::widget::text::Style { color: Some(tokens.on_primary()) }),
+    )
+    .padding(theme::padding4(3.0, 7.0, 3.0, 7.0))
+    .style(move |_t: &Theme| container::Style {
+        background: Some(iced::Background::Color(tokens.primary())),
+        border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn text_button<'a>(label: &'static str, tokens: Tokens, message: Message) -> AnimatedButton<'a, Message> {
+    AnimatedButton::new(text(label).size(14))
+        .padding(theme::padding4(10.0, 14.0, 10.0, 14.0))
+        .clip_radius(theme::PILL)
+        .on_press(message)
+        .style(theme::button_style::text(tokens))
+}
+
+fn error_text_button<'a>(label: &'static str, message: Message) -> AnimatedButton<'a, Message> {
+    AnimatedButton::new(
+        text(label)
+            .size(14)
+            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+    )
+    .padding(theme::padding4(10.0, 14.0, 10.0, 14.0))
+    .clip_radius(theme::PILL)
+    .on_press(message)
+    .style(theme::button_style::danger)
+}
+
+fn dialog_icon<'a>(bytes: &'static [u8], error: bool, tokens: Tokens) -> Element<'a, Message> {
+    let (bg, fg) = if error {
+        (theme::with_alpha(theme::ERROR, 0.14), theme::ERROR)
+    } else {
+        (tokens.secondary_container(), tokens.on_secondary_container())
+    };
+    container(icon(bytes, 24.0, move |_| fg))
+        .width(Length::Fixed(48.0))
+        .height(Length::Fixed(48.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_t: &Theme| container::Style {
+            background: Some(iced::Background::Color(bg)),
+            border: iced::Border { radius: 24.0.into(), ..iced::Border::default() },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn dialog_layout<'a>(
+    tokens: Tokens,
+    icon_spec: Option<(&'static [u8], bool)>,
+    title: String,
+    paragraph: String,
+    extra: Element<'a, Message>,
+    actions: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
+    if let Some((bytes, error)) = icon_spec {
+        children.push(container(dialog_icon(bytes, error, tokens)).padding(theme::padding4(0.0, 0.0, 14.0, 0.0)).into());
+    }
+    children.push(
+        text(title)
+            .size(22)
+            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+            .width(Length::Fill)
+            .into(),
+    );
+    children.push(
+        text(paragraph)
+            .size(14)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+            .width(Length::Fill)
+            .into(),
+    );
+    children.push(container(extra).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)).into());
+    children.push(container(actions).padding(theme::padding4(16.0, 0.0, 0.0, 0.0)).into());
+    column(children).spacing(8).width(Length::Fill).into()
+}
+
+fn rows_block<'a>(rows: Vec<(&'static str, String)>, tokens: Tokens) -> Element<'a, Message> {
+    let _ = tokens;
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
+    let total = rows.len();
+    for (i, (label, value)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            children.push(
+                container(theme::space(Length::Fill, Length::Fixed(1.0)))
+                    .width(Length::Fill)
+                    .style(theme::surface::divider)
+                    .into(),
+            );
+        }
+        children.push(
+            container(
+                row![
+                    text(label).size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                    theme::space(Length::Shrink, Length::Shrink),
+                    text(value)
+                        .size(13)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                        .width(Length::Fill)
+                        .align_x(Alignment::End),
+                ]
+                .spacing(18)
+                .align_y(Alignment::Start),
+            )
+            .width(Length::Fill)
+            .padding(theme::padding4(9.0, 0.0, 9.0, 0.0))
+            .into(),
+        );
+    }
+    let _ = total;
+    column(children).spacing(0).width(Length::Fill).into()
+}
+
+fn mock_saved_session() -> CachedSession {
+    CachedSession {
+        login: StoredLogin {
+            account_name: mock::default_persona().to_string(),
+            steam_id: 76_561_199_572_191_147,
+            refresh_token: "mock-refresh-token".to_string(),
+            guard_data: None,
+            saved_at: 0,
+        },
+        persona_name: mock::default_persona().to_string(),
+    }
 }
 
 async fn load_saved_session() -> Option<CachedSession> {
-    tokio::task::spawn_blocking(|| token_store::load().ok().flatten())
-        .await
-        .unwrap_or(None)
+    match tokio::task::spawn_blocking(|| token_store::load().ok().flatten()).await {
+        Ok(Some(session)) => Some(session),
+        // Until the real session store is wired up, show the mock-up's
+        // "welcome back" card with the example account so the flow can be
+        // tried straight away.
+        _ => Some(mock_saved_session()),
+    }
 }
