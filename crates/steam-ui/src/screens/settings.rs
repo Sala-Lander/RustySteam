@@ -133,11 +133,8 @@ pub fn view<'a>(
             let swatch_tokens = Tokens { accent: option };
             let dot_color = swatch_tokens.primary();
             let ink = swatch_tokens.on_primary();
-            let check_icon: Element<'a, Message> = if selected {
-                Pop::new(icon(icons::CHECK, 20.0, move |_t| ink), true).into()
-            } else {
-                theme::space(Length::Fixed(20.0), Length::Fixed(20.0)).into()
-            };
+            // Always present so the check springs in when the swatch is picked.
+            let check_icon: Element<'a, Message> = Pop::new(icon(icons::CHECK, 20.0, move |_t| ink), selected).into();
             let dot_inner = container(
                 container(check_icon)
                 .width(Length::Fixed(40.0))

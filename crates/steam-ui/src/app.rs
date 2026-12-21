@@ -16,7 +16,10 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use crate::data::mock;
 use crate::data::model::{AppId, InstallStatus};
 use crate::icons::{self, icon};
-use crate::motion::{self, Curve, ANIM_VIEW_DELAY, ANIM_VIEW_IN, ANIM_VIEW_OUT, DIALOG_IN, DIALOG_OUT, SNACK_IN, SNACK_OUT};
+use crate::motion::{
+    self, Curve, ANIM_VIEW_DELAY, ANIM_VIEW_IN, ANIM_VIEW_OUT, DIALOG_IN, DIALOG_MORPH, DIALOG_OUT, SNACK_IN,
+    SNACK_OUT, VIEW_NAV,
+};
 use crate::screens::settings::SpeedLimit;
 use crate::screens::{downloads, library, login, settings};
 use crate::theme::{self, Accent, Tokens};
@@ -24,7 +27,7 @@ use crate::token_store::CachedSession;
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::game_tile;
 use crate::widgets::m3button::AnimatedButton;
-use crate::widgets::motion::{Clip, ClipMode, Pop, Zoom};
+use crate::widgets::motion::{Morph, Pop, Reveal, Zoom};
 use crate::widgets::title_bar;
 
 pub const VIEW_TOTAL: Duration = Duration::from_millis(390);
@@ -67,7 +70,6 @@ struct Transition {
 }
 
 struct ViewTransition {
-    from: NavDestination,
     started: Instant,
 }
 
@@ -76,7 +78,7 @@ struct ProfileState {
     closing_at: Option<Instant>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DialogKind {
     Install(AppId),
     CancelDownload(AppId),
@@ -90,6 +92,14 @@ struct DialogState {
     kind: DialogKind,
     opened_at: Instant,
     closing_at: Option<Instant>,
+    /// Present while the dialog morphs from another kind (e.g. properties
+    /// → uninstall): the old body cross-fades out while the card resizes.
+    morph: Option<DialogMorph>,
+}
+
+struct DialogMorph {
+    from: DialogKind,
+    started: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -334,6 +344,13 @@ impl App {
                 }
             }
         }
+        if let Some(dialog) = &mut self.dialog {
+            if let Some(morph) = &dialog.morph {
+                if now.saturating_duration_since(morph.started) >= DIALOG_MORPH {
+                    dialog.morph = None;
+                }
+            }
+        }
         if let Some(profile) = &self.profile {
             if let Some(closing) = profile.closing_at {
                 if now.saturating_duration_since(closing) >= SNACK_OUT {
@@ -354,7 +371,7 @@ impl App {
             }
         }
         if let Some(vt) = &self.view_transition {
-            if now.saturating_duration_since(vt.started) >= VIEW_TOTAL {
+            if now.saturating_duration_since(vt.started) >= VIEW_NAV {
                 self.view_transition = None;
             }
         }
@@ -504,11 +521,17 @@ impl App {
 
     fn open_dialog(&mut self, kind: DialogKind) {
         let now = Instant::now();
-        let opened_at = match &self.dialog {
-            Some(existing) if existing.closing_at.is_none() => existing.opened_at,
-            _ => now,
-        };
-        self.dialog = Some(DialogState { kind, opened_at, closing_at: None });
+        let already_open = self.dialog.as_ref().map(|d| d.closing_at.is_none()).unwrap_or(false);
+        if already_open {
+            let dialog = self.dialog.as_mut().unwrap();
+            if dialog.kind != kind {
+                let from = dialog.kind.clone();
+                dialog.kind = kind;
+                dialog.morph = Some(DialogMorph { from, started: now });
+            }
+        } else {
+            self.dialog = Some(DialogState { kind, opened_at: now, closing_at: None, morph: None });
+        }
     }
 
     fn close_dialog(&mut self) {
@@ -621,7 +644,7 @@ impl App {
         if self.nav == dest {
             return;
         }
-        self.view_transition = Some(ViewTransition { from: self.nav, started: Instant::now() });
+        self.view_transition = Some(ViewTransition { started: Instant::now() });
         self.nav = dest;
     }
 
@@ -676,19 +699,25 @@ impl App {
             return target;
         }
         let bg = theme::SURFACE;
-        let in_p = view_in_progress(transition.started, now);
-        let under = Zoom::new(target).scale(0.92 + 0.08 * in_p).fade(in_p, bg);
-        if elapsed < ANIM_VIEW_OUT {
-            let q = motion::progress(transition.started, ANIM_VIEW_OUT, now);
-            let old: Element<'_, Message> = if self.screen == ScreenKind::Main {
-                self.render_login(tokens)
+        if self.screen == ScreenKind::Main {
+            // Signing in: the connecting card fades out while the main view
+            // fades in (both are stable, non-scrolling snapshots).
+            let in_p = view_in_progress(transition.started, now);
+            let under = Zoom::new(target).scale(0.92 + 0.08 * in_p).fade(in_p, bg);
+            if elapsed < ANIM_VIEW_OUT {
+                let q = motion::progress(transition.started, ANIM_VIEW_OUT, now);
+                let old = self.render_login(tokens);
+                let over = Zoom::new(old).fade(1.0 - q, bg);
+                stack![under, over].width(Length::Fill).height(Length::Fill).into()
             } else {
-                self.render_main(tokens, now)
-            };
-            let over = Zoom::new(old).fade(1.0 - q, bg);
-            stack![under, over].width(Length::Fill).height(Length::Fill).into()
+                under.into()
+            }
         } else {
-            under.into()
+            // Signing out: fade the login screen in; don't re-render the old
+            // main view (its freshly built tree would flash wrong scroll
+            // positions for a few frames).
+            let p = motion::eased(transition.started, ANIM_VIEW_IN, Curve::EmphDecel, now).clamp(0.0, 1.0);
+            Zoom::new(target).scale(0.96 + 0.04 * p).fade(p, bg).into()
         }
     }
 
@@ -725,20 +754,17 @@ impl App {
             return container(new_content).width(Length::Fill).height(Length::Fill).into();
         };
         let elapsed = now.saturating_duration_since(vt.started);
-        if elapsed >= VIEW_TOTAL {
+        if elapsed >= VIEW_NAV {
             return container(new_content).width(Length::Fill).height(Length::Fill).into();
         }
-        let bg = theme::SURFACE;
-        let in_p = view_in_progress(vt.started, now);
-        let under = Zoom::new(new_content).scale(0.92 + 0.08 * in_p).fade(in_p, bg);
-        if elapsed < ANIM_VIEW_OUT {
-            let q = motion::progress(vt.started, ANIM_VIEW_OUT, now);
-            let old = self.nav_content(account, vt.from, tokens, now);
-            let over = Zoom::new(old).fade(1.0 - q, bg);
-            stack![under, over].width(Length::Fill).height(Length::Fill).into()
-        } else {
-            container(under).width(Length::Fill).height(Length::Fill).into()
-        }
+        // Only the incoming page is animated (fade + tiny scale from the
+        // background). Re-rendering the outgoing page on top flashed it for
+        // a moment with a reset scroll position, so it is left out.
+        let p = motion::eased(vt.started, VIEW_NAV, Curve::EmphDecel, now).clamp(0.0, 1.0);
+        let incoming = Zoom::new(new_content)
+            .scale(0.97 + 0.03 * p)
+            .fade(p, theme::SURFACE);
+        container(incoming).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn nav_content(&self, account: &Account, nav: NavDestination, tokens: Tokens, now: Instant) -> Element<'_, Message> {
@@ -826,15 +852,23 @@ impl App {
 
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
         if let Some(profile) = &self.profile {
-            let reveal: f32 = match profile.closing_at {
+            let t: f32 = match profile.closing_at {
                 None => motion::eased(profile.opened_at, SNACK_IN, Curve::EmphDecel, now).clamp(0.0, 1.0),
                 Some(closing_at) => {
                     1.0 - motion::eased(closing_at, SNACK_OUT, Curve::EmphAccel, now).clamp(0.0, 1.0)
                 }
             };
-            let popup = self.profile_popup(tokens);
-            let clipped = Clip::new(popup, ClipMode::Up { reveal }).shift(0.0, 10.0 * (1.0 - reveal));
-            let overlay = container(clipped)
+            let popup = self.profile_popup(tokens, t);
+            // Fades/scales in from the sidebar colour with a rounded overlay
+            // and a shadow that grows with the reveal, so no square clip or
+            // cut-off shadow shows up during the animation.
+            let animated = Zoom::new(popup)
+                .scale(0.97 + 0.03 * t)
+                .shift(0.0, 8.0 * (1.0 - t))
+                .fade(t, theme::SURFACE_LOW)
+                .overlay_radius(16.0)
+                .clip_pad(90.0);
+            let overlay = container(animated)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Start)
@@ -850,12 +884,14 @@ impl App {
             .into()
     }
 
-    fn profile_popup(&self, tokens: Tokens) -> Element<'_, Message> {
+    fn profile_popup(&self, tokens: Tokens, reveal: f32) -> Element<'_, Message> {
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         for presence in Presence::SELECTABLE {
             let selected = presence == self.presence;
             let dot_color = presence.color();
-            let mut content: Vec<Element<'_, Message>> = vec![
+            // The check stays in the tree and springs in when this presence
+            // becomes the selected one.
+            let content: Vec<Element<'_, Message>> = vec![
                 game_tile::dot(dot_color, 9.0),
                 text(presence.label())
                     .size(13)
@@ -863,11 +899,9 @@ impl App {
                         color: Some(if selected { theme::ON_SURFACE } else { theme::ON_SURFACE_VARIANT }),
                     })
                     .into(),
+                theme::space(Length::Fill, Length::Shrink).into(),
+                Pop::new(icon(icons::CHECK, 16.0, move |_| tokens.primary()), selected).into(),
             ];
-            if selected {
-                content.push(theme::space(Length::Fill, Length::Shrink).into());
-                content.push(Pop::new(icon(icons::CHECK, 16.0, move |_| tokens.primary()), true).into());
-            }
             rows.push(
                 AnimatedButton::new(row(content).spacing(10).align_y(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
@@ -920,7 +954,17 @@ impl App {
         container(column(rows).spacing(1).width(Length::Fill))
             .width(Length::Fixed(212.0))
             .padding(8)
-            .style(theme::surface::popover)
+            .style(move |_t: &Theme| container::Style {
+                background: Some(iced::Background::Color(theme::SURFACE_CONTAINER)),
+                text_color: Some(theme::ON_SURFACE),
+                border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 16.0.into() },
+                shadow: iced::Shadow {
+                    color: theme::with_alpha(iced::Color::BLACK, 0.55 * reveal),
+                    offset: iced::Vector::new(0.0, 14.0),
+                    blur_radius: 38.0,
+                },
+                ..container::Style::default()
+            })
             .into()
     }
 
@@ -937,7 +981,7 @@ impl App {
             Some(closing_at) => {
                 let p = motion::progress(closing_at, motion::SCRIM_OUT, now);
                 let t = motion::eased(closing_at, DIALOG_OUT, Curve::EmphAccel, now).clamp(0.0, 1.0);
-                ((1.0 - p).clamp(0.0, 1.0), motion::lerp(0.0, 0.24, t))
+                ((1.0 - p).clamp(0.0, 1.0), motion::lerp(0.0, 0.5, t))
             }
         };
 
@@ -953,14 +997,29 @@ impl App {
         )
         .on_press(Message::DialogScrim);
 
-        let card = container(self.dialog_body(&dialog.kind, tokens))
+        let body: Element<'_, Message> = match &dialog.morph {
+            Some(morph) if dialog.closing_at.is_none() => {
+                let p = motion::progress(morph.started, DIALOG_MORPH, now);
+                if p >= 1.0 {
+                    self.dialog_body(&dialog.kind, tokens)
+                } else {
+                    let from = self.dialog_body(&morph.from, tokens);
+                    let to = self.dialog_body(&dialog.kind, tokens);
+                    Morph::new(from, to, p, theme::DIALOG_BG).into()
+                }
+            }
+            _ => self.dialog_body(&dialog.kind, tokens),
+        };
+        // The padded body is revealed by changing its layout height, while
+        // the outer card keeps its rounded surface and shadow around it.
+        let padded = container(body).width(Length::Fill).padding(24);
+        let revealed = Reveal::new(padded).inset(inset);
+        let card = container(revealed)
             .width(Length::Fixed(430.0))
-            .padding(24)
             .style(theme::surface::dialog);
         // Swallow clicks on the dialog body so they don't reach the scrim.
         let card = mouse_area(card).on_press(Message::DialogNoop);
-        let clipped = Clip::new(card, ClipMode::Center { inset });
-        let centered = container(clipped)
+        let centered = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
@@ -1190,9 +1249,11 @@ impl App {
             .max_width(580.0)
             .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
             .style(theme::surface::snackbar);
-        let clipped = Clip::new(bar, ClipMode::Up { reveal }).shift(0.0, 14.0 * (1.0 - reveal));
+        // Slides in from below the window edge (and back out), so the rounded
+        // bar and its shadow are never cut by a rectangular clip.
+        let animated = Zoom::new(bar).shift(0.0, 110.0 * (1.0 - reveal)).clip_pad(160.0);
         Some(
-            container(clipped)
+            container(animated)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)

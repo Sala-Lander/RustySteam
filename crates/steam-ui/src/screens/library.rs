@@ -13,12 +13,13 @@ use iced::{Alignment, ContentFit, Element, Length, Theme};
 use crate::data::mock;
 use crate::data::model::{mb_to_bytes, AppId, Game, InstallStatus, Progress};
 use crate::icons::{self, icon};
+use crate::motion::{self, Curve, DETAIL_FADE};
 use crate::screens::settings::SpeedLimit;
 use crate::theme::{self, Tokens};
 use crate::widgets::flow::FlowRow;
 use crate::widgets::game_tile::{install_progress, library_row, status_chip_hero};
 use crate::widgets::m3button::AnimatedButton;
-use crate::widgets::motion::Pop;
+use crate::widgets::motion::{Pop, Zoom};
 use crate::widgets::spinner::Spinner;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,12 +94,17 @@ pub struct State {
     frozen_secs: f32,
     launching: Option<(AppId, Instant)>,
     last_tick: Instant,
+    /// When the right-hand detail pane last changed game or state; drives
+    /// its fade-in.
+    detail_started: Instant,
+    last_detail_kind: u8,
 }
 
 impl State {
     pub fn new() -> Self {
         let games = mock::initial_games();
         let selected = games[0].app_id;
+        let last_detail_kind = status_kind(&games[0].status);
         Self {
             games,
             selected,
@@ -109,6 +115,8 @@ impl State {
             frozen_secs: 0.0,
             launching: None,
             last_tick: Instant::now(),
+            detail_started: Instant::now(),
+            last_detail_kind,
         }
     }
 
@@ -193,8 +201,12 @@ impl State {
             }
             Message::FilterChanged(filter) => self.filter = filter,
             Message::GameSelected(id) => {
-                if self.game(id).is_some() {
-                    self.selected = id;
+                if id != self.selected {
+                    if let Some(kind) = self.game(id).map(|g| status_kind(&g.status)) {
+                        self.selected = id;
+                        self.detail_started = Instant::now();
+                        self.last_detail_kind = kind;
+                    }
                 }
             }
             _ => {}
@@ -411,6 +423,7 @@ impl State {
         }
         if let Some(id) = finished {
             self.finish_download(id, limit);
+            self.sync_detail_kind(now);
             return Event::Completed(id);
         }
 
@@ -434,10 +447,25 @@ impl State {
                     }
                     let _ = status;
                 }
+                self.sync_detail_kind(now);
                 return Event::Launched(id);
             }
         }
+        self.sync_detail_kind(now);
         Event::None
+    }
+
+    /// Starts the detail fade again when the selected game switches between
+    /// coarse states (not installed / downloading / installed / launching /
+    /// running / failed); pause and resume keep the same state.
+    fn sync_detail_kind(&mut self, now: Instant) {
+        let Some(kind) = self.game(self.selected).map(|g| status_kind(&g.status)) else {
+            return;
+        };
+        if kind != self.last_detail_kind {
+            self.last_detail_kind = kind;
+            self.detail_started = now;
+        }
     }
 
     fn filtered(&self) -> Vec<&Game> {
@@ -521,14 +549,22 @@ impl State {
             .map(|filter| {
                 let selected = self.filter == *filter;
                 let label_color = if selected { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
-                let mut content: Vec<Element<'_, Message>> = Vec::new();
-                if selected {
-                    content.push(Pop::new(icon(icons::CHECK, 15.0, move |_t| label_color), true).into());
-                }
-                content.push(text(filter.label()).size(13).style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) }).into());
-                AnimatedButton::new(
-                    row(content).spacing(6).align_y(Alignment::Center),
-                )
+                // The check always exists in the tree so it really pops in
+                // (via the spatial spring) when the chip becomes selected.
+                let check: Element<'_, Message> =
+                    Pop::new(icon(icons::CHECK, 15.0, move |_t| label_color), selected).into();
+                let slot = container(check)
+                    .width(if selected { Length::Fixed(15.0) } else { Length::Fixed(0.0) })
+                    .clip(true);
+                let content = row![
+                    slot,
+                    text(filter.label())
+                        .size(13)
+                        .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) }),
+                ]
+                .spacing(if selected { 6.0 } else { 0.0 })
+                .align_y(Alignment::Center);
+                AnimatedButton::new(content)
                 .padding(theme::padding4(7.0, 12.0, 7.0, 12.0))
                 .clip_radius(8.0)
                 .on_press(Message::FilterChanged(*filter))
@@ -584,7 +620,7 @@ impl State {
             .into()
     }
 
-    fn detail_pane(&self, tokens: Tokens, now_secs: f32, _now: Instant) -> Element<'_, Message> {
+    fn detail_pane(&self, tokens: Tokens, now_secs: f32, now: Instant) -> Element<'_, Message> {
         let Some(game) = self.selected() else {
             return theme::space(Length::Fill, Length::Fill).into();
         };
@@ -831,6 +867,11 @@ impl State {
             .width(Length::Fill)
             .max_width(860.0);
 
+        // Fade the right-hand details in whenever another game is picked (or
+        // the game moves to a new state), so the pane never snaps.
+        let p = motion::eased(self.detail_started, DETAIL_FADE, Curve::EmphDecel, now).clamp(0.0, 1.0);
+        let content = Zoom::new(content).fade(p, theme::SURFACE).clip_pad(48.0);
+
         scrollable(container(content).width(Length::Fill).padding(theme::padding4(24.0, 28.0, 36.0, 28.0)))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -842,6 +883,18 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn status_kind(status: &InstallStatus) -> u8 {
+    match status {
+        InstallStatus::NotInstalled => 0,
+        InstallStatus::Queued => 1,
+        InstallStatus::Installing { .. } | InstallStatus::Paused { .. } => 2,
+        InstallStatus::Installed { .. } => 3,
+        InstallStatus::Launching => 4,
+        InstallStatus::Running => 5,
+        InstallStatus::Failed { .. } => 6,
     }
 }
 

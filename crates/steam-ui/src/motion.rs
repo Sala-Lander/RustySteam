@@ -114,6 +114,15 @@ pub const SWITCH_MOVE: Duration = Duration::from_millis(350);
 pub const SWITCH_COLOR: Duration = Duration::from_millis(150);
 pub const STAGE: Duration = Duration::from_millis(320);
 
+/// Fade-through of the main views (no outgoing page redraw, only the new
+/// page fades/scales in).
+pub const VIEW_NAV: Duration = Duration::from_millis(260);
+/// Fade of the library detail pane when the selected game (or its state)
+/// changes.
+pub const DETAIL_FADE: Duration = Duration::from_millis(280);
+/// Duration of the height morph + cross-fade between two dialog bodies.
+pub const DIALOG_MORPH: Duration = Duration::from_millis(320);
+
 // -- helpers -----------------------------------------------------------------
 
 /// Linear progress of an animation in `0..=1`.

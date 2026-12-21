@@ -30,7 +30,7 @@ struct State {
     pressed: bool,
     hover: Anim,
     press: Anim,
-    ripple: Option<(Instant, Point, f32)>,
+    ripple: Option<(Instant, Point)>,
 }
 
 impl Default for State {
@@ -227,8 +227,7 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                     state.pressed = true;
                     state.press.set(1.0, now, PRESS, Curve::EffectsFast);
                     let origin = cursor.position().unwrap_or_else(|| bounds.center());
-                    let max_r = (bounds.width.max(bounds.height) * 1.15).max(24.0);
-                    state.ripple = Some((now, origin, max_r));
+                    state.ripple = Some((now, origin));
                     shell.capture_event();
                 }
             }
@@ -337,16 +336,35 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                     }
 
                     // Press ripple with the expressive fast spatial spring.
-                    if let Some((start, origin, max_r)) = state.ripple {
+                    // The ripple grows as a rounded rectangle that uses the
+                    // button's own corner radii and expands from an origin
+                    // clamped inside the shape, so it fills the button without
+                    // ever leaking square corners past a rounded outline.
+                    if let Some((start, origin)) = state.ripple {
                         let t = motion::progress(start, RIPPLE, now);
                         if t < 1.0 {
-                            let reach = Curve::SpatialFast.eval(t).max(0.0);
-                            let r = 4.0 + (max_r - 4.0) * reach;
+                            let reach = Curve::SpatialFast.eval(t).clamp(0.0, 1.0);
+                            let radii = self.clip_radius;
+                            let limit = (bounds.width.min(bounds.height) / 2.0).max(0.0);
+                            let rl = radii.top_left.max(radii.bottom_left).min(limit);
+                            let rr = radii.top_right.max(radii.bottom_right).min(limit);
+                            let rt = radii.top_left.max(radii.top_right).min(limit);
+                            let rb = radii.bottom_left.max(radii.bottom_right).min(limit);
+                            let min_x = bounds.x + rl;
+                            let max_x = (bounds.x + bounds.width - rr).max(min_x);
+                            let min_y = bounds.y + rt;
+                            let max_y = (bounds.y + bounds.height - rb).max(min_y);
+                            let ox = origin.x.clamp(min_x, max_x);
+                            let oy = origin.y.clamp(min_y, max_y);
+                            let x0 = motion::lerp(ox, bounds.x, reach);
+                            let y0 = motion::lerp(oy, bounds.y, reach);
+                            let x1 = motion::lerp(ox, bounds.x + bounds.width, reach);
+                            let y1 = motion::lerp(oy, bounds.y + bounds.height, reach);
                             let a = 0.16 * (1.0 - t) * (1.0 - t);
                             renderer.fill_quad(
                                 renderer::Quad {
-                                    bounds: Rectangle { x: origin.x - r, y: origin.y - r, width: r * 2.0, height: r * 2.0 },
-                                    border: Border { radius: r.into(), ..Border::default() },
+                                    bounds: Rectangle { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) },
+                                    border: Border { radius: radii, ..Border::default() },
                                     ..renderer::Quad::default()
                                 },
                                 Background::Color(Color { a, ..text_color }),

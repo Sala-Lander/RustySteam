@@ -279,7 +279,8 @@ impl State {
         let t = motion::eased(self.stage_started, STAGE, Curve::EmphDecel, Instant::now());
         let body = Zoom::new(body)
             .scale(0.975 + 0.025 * t)
-            .shift(0.0, 10.0 * (1.0 - t));
+            .shift(0.0, 10.0 * (1.0 - t))
+            .clip_pad(24.0);
 
         let brand = row![
             container(
