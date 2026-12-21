@@ -136,3 +136,23 @@ svg_icon!(
     FOLDER,
     r#"<path d="M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4.4l1.7 2H19a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z"/>"#
 );
+
+svg_icon!(
+    PAUSE,
+    r#"<rect x="6" y="4.5" width="4.2" height="15" rx="1.6"/>
+       <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.6"/>"#
+);
+
+svg_icon!(
+    DISK,
+    r#"<rect x="3.5" y="5.5" width="17" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+       <path d="M4.5 12h15" stroke="currentColor" stroke-width="2"/>
+       <circle cx="16" cy="15" r="1.1"/>"#
+);
+
+svg_icon!(
+    INFO,
+    r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
+       <path d="M12 11v5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+       <circle cx="12" cy="7.8" r="1.3"/>"#
+);

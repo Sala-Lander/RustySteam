@@ -33,40 +33,41 @@ pub fn hero<'a, M: 'a>(game: &Game) -> Element<'a, M> {
         .into()
 }
 
-/// The small "Geïnstalleerd" / "Update beschikbaar" / ... pill, with an
-/// icon matching its semantic role.
+/// A small filled circle, tinted per status - the reference's
+/// `.status-chip .dot`/`.game-row .dot`: plain color, never an icon
+/// glyph.
+fn dot<'a, M: 'a>(color: iced::Color) -> Element<'a, M> {
+    container(theme::space(Length::Fixed(7.0), Length::Fixed(7.0)))
+        .style(move |_t: &Theme| container::Style {
+            background: Some(iced::Background::Color(color)),
+            border: iced::Border { radius: 3.5.into(), ..iced::Border::default() },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// The small "Geïnstalleerd" / "Update beschikbaar" / ... pill. The
+/// reference only ever tints the dot and (for an actively "hot" state
+/// like downloading/playing) the chip's own background - a plain
+/// "Geïnstalleerd" chip stays neutral, just with a green dot.
 pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element<'a, M> {
-    let (role, icon_bytes, label): (theme::Role, &'static [u8], String) = match status {
-        InstallStatus::NotInstalled => (theme::Role::Neutral, icons::DOWNLOADS, "Niet geïnstalleerd".into()),
-        InstallStatus::Queued => (theme::Role::Warning, icons::DOWNLOADS, "In wachtrij".into()),
-        InstallStatus::Installing { progress } => (
-            theme::Role::Accent,
-            icons::DOWNLOADS,
-            format!("Downloaden - {:.0}%", progress.fraction() * 100.0),
-        ),
-        InstallStatus::Installed { .. } => (theme::Role::Success, icons::CHECK, "Geïnstalleerd".into()),
-        InstallStatus::UpdateAvailable { .. } => (theme::Role::Warning, icons::DOWNLOADS, "Update beschikbaar".into()),
-        InstallStatus::Launching => (theme::Role::Accent, icons::PLAY, "Starten...".into()),
-        InstallStatus::Running => (theme::Role::Success, icons::PLAY, "Actief".into()),
-        InstallStatus::Failed { .. } => (theme::Role::Danger, icons::WARNING, "Mislukt".into()),
+    let (role, dot_color, label): (theme::Role, iced::Color, String) = match status {
+        InstallStatus::NotInstalled => (theme::Role::Neutral, theme::OUTLINE, "Niet geïnstalleerd".into()),
+        InstallStatus::Queued => (theme::Role::Warning, theme::WARNING, "In wachtrij".into()),
+        InstallStatus::Installing { progress } => {
+            (theme::Role::Accent, tokens.primary(), format!("Downloaden - {:.0}%", progress.fraction() * 100.0))
+        }
+        InstallStatus::Installed { .. } => (theme::Role::Neutral, theme::SUCCESS, "Geïnstalleerd".into()),
+        InstallStatus::UpdateAvailable { .. } => (theme::Role::Warning, theme::WARNING, "Update beschikbaar".into()),
+        InstallStatus::Launching => (theme::Role::Accent, tokens.primary(), "Starten...".into()),
+        InstallStatus::Running => (theme::Role::Success, theme::SUCCESS, "Actief".into()),
+        InstallStatus::Failed { .. } => (theme::Role::Danger, theme::ERROR, "Mislukt".into()),
     };
 
-    let dot_color: iced::Color = match role {
-        theme::Role::Success => theme::SUCCESS,
-        theme::Role::Warning => theme::WARNING,
-        theme::Role::Danger => theme::ERROR,
-        theme::Role::Accent => tokens.primary(),
-        theme::Role::Neutral => theme::ON_SURFACE_VARIANT,
-    };
-
-    container(
-        row![icon(icon_bytes, 12.0, move |_t: &Theme| dot_color), text(label).size(12)]
-            .spacing(6)
-            .align_y(Alignment::Center),
-    )
-    .padding([4.0, 10.0])
-    .style(theme::chip_style(role, tokens))
-    .into()
+    container(row![dot(dot_color), text(label).size(12)].spacing(6).align_y(Alignment::Center))
+        .padding([4.0, 10.0])
+        .style(theme::chip_style(role, tokens))
+        .into()
 }
 
 /// One row in the library sidebar list: cover thumbnail, title + status
@@ -88,9 +89,13 @@ pub fn library_row<'a, M: Clone + 'a>(game: &Game, selected: bool, tokens: Token
         _ => theme::OUTLINE,
     };
 
+    // Only a running game gets a trailing play glyph; the reference
+    // leaves every other row (including a plain "Geïnstalleerd" one)
+    // without a trailing icon at all, except a downloading row, which
+    // gets a fixed-width mini wave instead.
     let trailing: Element<'a, M> = match &game.status {
         InstallStatus::Running => icon(icons::PLAY, 14.0, theme::color::success).into(),
-        InstallStatus::Installed { .. } => icon(icons::CHECK, 14.0, theme::color::success).into(),
+        InstallStatus::Installing { progress } => WaveProgress::new(progress.fraction(), tokens).mini().view(),
         _ => theme::space(Length::Fixed(14.0), Length::Fixed(14.0)).into(),
     };
 

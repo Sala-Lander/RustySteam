@@ -6,7 +6,7 @@
 //! bandwidth throttle yet) download speed-limit picker, and an "about"
 //! card.
 
-use iced::widget::{button, column, container, row, text, text_input, toggler};
+use iced::widget::{button, column, container, row, stack, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 
 use crate::data::model::Account;
@@ -92,10 +92,14 @@ pub fn view<'a>(
             ]
             .spacing(3),
             theme::space(Length::Fill, Length::Shrink),
-            button(row![icon(icons::LOGOUT, 14.0, theme::color::danger), text("Afmelden")].spacing(8).align_y(Alignment::Center))
-                .padding([10, 16])
-                .on_press(Message::SignOutRequested)
-                .style(theme::button_style::danger),
+            button(
+                row![icon(icons::LOGOUT, 14.0, move |_t| tokens.on_secondary_container()), text("Afmelden")]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            )
+            .padding([10, 16])
+            .on_press(Message::SignOutRequested)
+            .style(theme::button_style::tonal(tokens)),
         ]
         .spacing(14)
         .align_y(Alignment::Center)
@@ -140,14 +144,19 @@ pub fn view<'a>(
             .spacing(8),
             column![
                 row_label("Snelheidslimiet", Some("Beperkt de downloadsnelheid.")),
-                row(SpeedLimit::ALL.map(|s| {
+                row(SpeedLimit::ALL.iter().enumerate().map(|(i, &s)| {
+                    let pos = match i {
+                        0 => theme::button_style::SegPos::First,
+                        i if i == SpeedLimit::ALL.len() - 1 => theme::button_style::SegPos::Last,
+                        _ => theme::button_style::SegPos::Middle,
+                    };
                     button(text(s.label()).size(12))
                         .padding([8, 14])
                         .on_press(Message::SpeedLimitChanged(s))
-                        .style(theme::button_style::segmented(s == speed_limit, tokens))
+                        .style(theme::button_style::segmented(pos, s == speed_limit, tokens))
                         .into()
                 }))
-                .spacing(4),
+                .spacing(0),
             ]
             .spacing(8),
         ]
@@ -187,20 +196,50 @@ pub fn view<'a>(
 }
 
 fn accent_swatch<'a>(accent: Accent, selected: bool) -> Element<'a, Message> {
-    let color = Tokens { accent }.primary();
-    let swatch = container(theme::space(Length::Fixed(34.0), Length::Fixed(34.0))).style(move |_t: &iced::Theme| {
-        iced::widget::container::Style {
+    let swatch_tokens = Tokens { accent };
+    let color = swatch_tokens.primary();
+    // The swatch's own "ink" - the reference draws the selected
+    // checkmark in that accent's `--on-primary`, not the app's current
+    // accent, since the swatch always shows its *own* colors.
+    let ink = swatch_tokens.on_primary();
+
+    let dot = container(theme::space(Length::Fixed(34.0), Length::Fixed(34.0)))
+        .style(move |_t: &iced::Theme| iced::widget::container::Style {
             background: Some(iced::Background::Color(color)),
-            border: iced::Border {
-                color: if selected { theme::ON_SURFACE } else { iced::Color::TRANSPARENT },
-                width: 2.0,
-                radius: 17.0.into(),
-            },
+            border: iced::Border { radius: 17.0.into(), ..iced::Border::default() },
             ..iced::widget::container::Style::default()
-        }
+        });
+
+    let swatch: Element<'_, Message> = if selected {
+        stack![
+            dot,
+            container(icon(icons::CHECK, 16.0, move |_t| ink))
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        ]
+        .width(Length::Fixed(34.0))
+        .height(Length::Fixed(34.0))
+        .into()
+    } else {
+        dot.into()
+    };
+
+    // A two-ring halo around the selected swatch: a surface-colored gap
+    // then an on-surface ring, standing off from the color circle itself
+    // (the reference's selected-swatch box-shadow) rather than a border
+    // drawn flush against it.
+    let haloed = container(swatch).padding(4).style(move |_t: &iced::Theme| iced::widget::container::Style {
+        border: iced::Border {
+            color: if selected { theme::ON_SURFACE } else { iced::Color::TRANSPARENT },
+            width: 2.0,
+            radius: 23.0.into(),
+        },
+        ..iced::widget::container::Style::default()
     });
 
-    button(column![swatch, text(accent.label()).size(10)].spacing(6).align_x(Alignment::Center))
+    button(column![haloed, text(accent.label()).size(10)].spacing(6).align_x(Alignment::Center))
         .padding(4)
         .on_press(Message::AccentChanged(accent))
         .style(|_t: &iced::Theme, _s| iced::widget::button::Style::default())

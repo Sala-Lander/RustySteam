@@ -221,24 +221,29 @@ impl State {
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(login_backdrop)
+            .style(login_backdrop(tokens))
             .into()
     }
 }
 
-/// A faint radial-ish glow behind the login card - iced's gradients are
-/// linear-only, so this approximates the mock-up's radial backdrop glow
-/// with a top-to-bottom fade from a barely-tinted surface into true black
-/// rather than a literal radial gradient.
-fn login_backdrop(_theme: &iced::Theme) -> iced::widget::container::Style {
-    use iced::gradient::Linear;
-    use iced::{Background, Gradient, Radians};
-    iced::widget::container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(std::f32::consts::PI)).add_stop(0.0, theme::SURFACE).add_stop(1.0, theme::BACKDROP),
-        ))),
-        text_color: Some(theme::ON_SURFACE),
-        ..iced::widget::container::Style::default()
+/// The reference's login background is a soft `radial-gradient` of the
+/// current accent's primary tone (9% alpha) glowing from top-center,
+/// over near-black - not a neutral grey. iced's gradients are linear
+/// only (no radial), so this approximates it as a top-to-bottom fade
+/// from that same accent tint down to the plain backdrop color, which
+/// keeps the "colored glow behind the card" read without the geometry.
+fn login_backdrop(tokens: Tokens) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
+    move |_theme| {
+        use iced::gradient::Linear;
+        use iced::{Background, Gradient, Radians};
+        let glow = theme::mix(tokens.primary(), theme::BACKDROP, 0.09);
+        iced::widget::container::Style {
+            background: Some(Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(std::f32::consts::PI)).add_stop(0.0, glow).add_stop(0.65, theme::BACKDROP),
+            ))),
+            text_color: Some(theme::ON_SURFACE),
+            ..iced::widget::container::Style::default()
+        }
     }
 }
 

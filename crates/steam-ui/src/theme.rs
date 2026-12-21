@@ -36,6 +36,19 @@ fn with_alpha(color: Color, a: f32) -> Color {
     Color { a, ..color }
 }
 
+/// Flattens `fg` at `alpha` over an opaque `bg` into one solid color -
+/// used where iced needs a plain `Color` (a gradient stop, say) but the
+/// reference expresses the same tint as a translucent layer over a solid
+/// background.
+pub fn mix(fg: Color, bg: Color, alpha: f32) -> Color {
+    Color {
+        r: fg.r * alpha + bg.r * (1.0 - alpha),
+        g: fg.g * alpha + bg.g * (1.0 - alpha),
+        b: fg.b * alpha + bg.b * (1.0 - alpha),
+        a: 1.0,
+    }
+}
+
 // ---------- neutral surface ladder (真black, per the brief: "mooi zwart"
 // first, accents second - deliberately darker/more neutral than M3's usual
 // `#121212` dark-surface default) ----------
@@ -355,8 +368,12 @@ pub fn chip_style(role: Role, tokens: Tokens) -> impl Fn(&Theme) -> container::S
         container::Style {
             background: Some(Background::Color(bg)),
             text_color: Some(fg),
+            // The reference's `.status-chip` is only lightly rounded
+            // (border-radius: 8px) - a pill here would be a visible
+            // mismatch, since these chips sit right next to 8px-radius
+            // filter chips of the same height.
             border: Border {
-                radius: Radius::from(PILL),
+                radius: Radius::from(8.0),
                 ..Border::default()
             },
             ..container::Style::default()
@@ -417,21 +434,36 @@ pub mod button_style {
         }
     }
 
-    /// An outlined pill button: segmented-control members, secondary
-    /// choices.
-    pub fn outlined(_theme: &Theme, status: Status) -> button::Style {
-        let border_color = match status {
-            Status::Hovered | Status::Pressed => ON_SURFACE,
-            Status::Active | Status::Disabled => OUTLINE,
-        };
+    /// An outlined pill button: secondary choices like "Eigenschappen".
+    /// The reference's `.btn.outlined` keeps the outline neutral but
+    /// tints the label with the current accent's primary tone.
+    pub fn outlined(tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
+        move |_theme, status| {
+            let background = match status {
+                Status::Hovered => Some(Background::Color(with_alpha(Color::WHITE, 0.06))),
+                _ => None,
+            };
+            button::Style {
+                background,
+                text_color: tokens.primary(),
+                border: Border { color: OUTLINE, width: 1.0, radius: Radius::from(PILL) },
+                ..button::Style::default()
+            }
+        }
+    }
+
+    /// The same outlined pill, but for a destructive choice ("Annuleren"
+    /// on an active download) - `.btn.outlined.error` in the reference:
+    /// same neutral outline, error-red label.
+    pub fn outlined_danger(_theme: &Theme, status: Status) -> button::Style {
         let background = match status {
-            Status::Hovered => Some(Background::Color(with_alpha(Color::WHITE, 0.06))),
-            _ => None,
+            Status::Hovered | Status::Pressed => Some(Background::Color(with_alpha(ERROR, 0.1))),
+            Status::Active | Status::Disabled => None,
         };
         button::Style {
             background,
-            text_color: ON_SURFACE_VARIANT,
-            border: Border { color: border_color, width: 1.0, radius: Radius::from(PILL) },
+            text_color: ERROR,
+            border: Border { color: OUTLINE, width: 1.0, radius: Radius::from(PILL) },
             ..button::Style::default()
         }
     }
@@ -549,14 +581,39 @@ pub mod button_style {
         }
     }
 
+    /// Where a [`segmented`] member sits in its row - the reference's
+    /// `.segmented` is one continuous pill (`overflow: hidden` on the
+    /// outer row), so only the first/last member actually curves; a
+    /// middle member is square so the fills butt up against each other
+    /// with no visible gap.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SegPos {
+        Only,
+        First,
+        Middle,
+        Last,
+    }
+
     /// One member of a segmented control (the download speed-limit
-    /// picker): square-ish corners, selected state uses the tonal fill.
-    pub fn segmented(selected: bool, tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
+    /// picker): part of one continuous outlined capsule, selected state
+    /// uses the tonal fill.
+    pub fn segmented(pos: SegPos, selected: bool, tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| {
+            let radius = match pos {
+                SegPos::Only => Radius::from(PILL),
+                SegPos::First => Radius { top_left: PILL, bottom_left: PILL, top_right: 0.0, bottom_right: 0.0 },
+                SegPos::Last => Radius { top_right: PILL, bottom_right: PILL, top_left: 0.0, bottom_left: 0.0 },
+                SegPos::Middle => Radius::from(0.0),
+            };
+            // A divider between members, drawn as each member's own
+            // border so the row never needs to clip its children - only
+            // the first/last member's outer corners are ever rounded.
+            let border = Border { color: OUTLINE, width: 1.0, radius };
             if selected {
                 return button::Style {
                     background: Some(Background::Color(tokens.secondary_container())),
                     text_color: tokens.on_secondary_container(),
+                    border,
                     ..button::Style::default()
                 };
             }
@@ -570,6 +627,7 @@ pub mod button_style {
                     Status::Hovered | Status::Pressed => ON_SURFACE,
                     _ => ON_SURFACE_VARIANT,
                 },
+                border,
                 ..button::Style::default()
             }
         }

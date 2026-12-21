@@ -65,7 +65,12 @@ impl WaveProgress {
     }
 
     pub fn view<'a, M: 'a>(self) -> Element<'a, M> {
-        container(Canvas::new(self).width(Length::Fill).height(Length::Fixed(self.height())))
+        // Mini is a fixed-width list-row ornament (the reference's
+        // `.progress.mini { width: 56px }`), not a bar that stretches to
+        // fill whatever space is left next to it.
+        let width = if self.mini { Length::Fixed(56.0) } else { Length::Fill };
+        container(Canvas::new(self).width(width).height(Length::Fixed(self.height())))
+            .width(width)
             .height(Length::Fixed(self.height()))
             .into()
     }

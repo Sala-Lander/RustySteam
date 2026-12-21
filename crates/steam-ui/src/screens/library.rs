@@ -37,6 +37,10 @@ pub enum Message {
     /// invoked again often enough for the wave-progress canvas to read a
     /// freshly-advanced `theme::elapsed()` between actual `InstallTick`s.
     FrameTick,
+    /// The detail panel's "Eigenschappen" button - a properties dialog
+    /// isn't built yet (this phase has no modal/dialog system at all),
+    /// so for now this is a kept-ready no-op rather than a dead button.
+    PropertiesRequested(AppId),
 }
 
 /// The library sidebar's filter chips - matches the design reference's
@@ -155,6 +159,7 @@ impl State {
                 Task::none()
             }
             Message::FrameTick => Task::none(),
+            Message::PropertiesRequested(_) => Task::none(),
         }
     }
 
@@ -228,6 +233,29 @@ impl State {
                 game.status = InstallStatus::Installing { progress };
             }
             _ => {}
+        }
+    }
+
+    /// The downloads screen's header "Alles pauzeren"/"Alles hervatten"
+    /// toggle: pause every `Installing` item if any is active, otherwise
+    /// resume every `Queued` one - mirrors [`toggle_pause`](Self::toggle_pause)
+    /// per item rather than duplicating its logic.
+    pub fn toggle_pause_all(&mut self) {
+        let any_installing = self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }));
+        let ids: Vec<AppId> = self
+            .games
+            .iter()
+            .filter(|g| {
+                if any_installing {
+                    matches!(g.status, InstallStatus::Installing { .. })
+                } else {
+                    matches!(g.status, InstallStatus::Queued)
+                }
+            })
+            .map(|g| g.app_id)
+            .collect();
+        for id in ids {
+            self.toggle_pause(id);
         }
     }
 
@@ -382,6 +410,16 @@ impl State {
                     .style(theme::button_style::filled(tokens)),
             ),
         };
+        // The reference always shows a secondary "Eigenschappen" button
+        // next to whichever primary action is current - there's no
+        // properties dialog built yet, so this is wired to a no-op
+        // message rather than left off entirely.
+        actions = actions.push(
+            button(row![icon(icons::INFO, 16.0, move |_t| tokens.primary()), text("Eigenschappen")].spacing(8).align_y(Alignment::Center))
+                .padding([12, 22])
+                .on_press(Message::PropertiesRequested(id))
+                .style(theme::button_style::outlined(tokens)),
+        );
 
         let mut body = column![hero, actions].spacing(22);
 

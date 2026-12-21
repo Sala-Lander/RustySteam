@@ -292,6 +292,10 @@ impl App {
                 .library
                 .update(library::Message::UpdateRequested(id))
                 .map(Message::Library),
+            downloads::Message::PauseAllToggled => {
+                self.library.toggle_pause_all();
+                Task::none()
+            }
         }
     }
 

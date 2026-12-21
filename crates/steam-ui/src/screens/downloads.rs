@@ -23,6 +23,10 @@ pub enum Message {
     PauseResumeToggled(AppId),
     CancelRequested(AppId),
     UpdateRequested(AppId),
+    /// The header's "Alles pauzeren"/"Alles hervatten" toggle - pauses
+    /// every `Installing` item at once, or resumes every paused one,
+    /// whichever the button is currently showing.
+    PauseAllToggled,
 }
 
 pub fn view<'a>(games: &'a [Game], paused_progress: &'a HashMap<AppId, Progress>, tokens: Tokens) -> Element<'a, Message> {
@@ -36,12 +40,25 @@ pub fn view<'a>(games: &'a [Game], paused_progress: &'a HashMap<AppId, Progress>
         })
         .collect();
 
-    let header = row![
+    let any_installing = active.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }));
+
+    let mut header = row![
         icon(icons::DOWNLOADS, 20.0, move |_t| tokens.primary()),
         text("Downloads").size(22).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
+        theme::space(Length::Fill, Length::Shrink),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+
+    if !active.is_empty() {
+        let (label, glyph) = if any_installing { ("Alles pauzeren", icons::PAUSE) } else { ("Alles hervatten", icons::PLAY) };
+        header = header.push(
+            button(row![icon(glyph, 14.0, move |_t| tokens.on_secondary_container()), text(label).size(13)].spacing(8).align_y(Alignment::Center))
+                .padding([10, 18])
+                .on_press(Message::PauseAllToggled)
+                .style(theme::button_style::tonal(tokens)),
+        );
+    }
 
     let body: Element<'_, Message> = if active.is_empty() {
         container(
@@ -70,7 +87,7 @@ pub fn view<'a>(games: &'a [Game], paused_progress: &'a HashMap<AppId, Progress>
         .into()
     };
 
-    let storage = storage_card();
+    let storage = storage_card(tokens);
 
     container(column![header, body, storage].spacing(20))
         .width(Length::Fill)
@@ -124,17 +141,22 @@ fn download_row<'a>(game: &'a Game, paused_progress: &'a HashMap<AppId, Progress
             .style(theme::button_style::tonal(tokens))
             .into()
     } else {
+        let (resume_label, resume_icon) = if is_paused { ("Hervatten", icons::PLAY) } else { ("Pauzeren", icons::PAUSE) };
         row![
-            button(icon(if is_paused { icons::PLAY } else { icons::MINIMIZE }, 14.0, theme::color::muted))
-                .padding(8)
-                .on_press(Message::PauseResumeToggled(id))
-                .style(theme::button_style::icon(false)),
-            button(icon(icons::CLOSE, 14.0, theme::color::muted))
-                .padding(8)
+            button(
+                row![icon(resume_icon, 14.0, move |_t| tokens.on_secondary_container()), text(resume_label).size(13)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            )
+            .padding([8, 16])
+            .on_press(Message::PauseResumeToggled(id))
+            .style(theme::button_style::tonal(tokens)),
+            button(row![icon(icons::CLOSE, 14.0, |_t| theme::ERROR), text("Annuleren").size(13)].spacing(8).align_y(Alignment::Center))
+                .padding([8, 16])
                 .on_press(Message::CancelRequested(id))
-                .style(theme::button_style::icon(true)),
+                .style(theme::button_style::outlined_danger),
         ]
-        .spacing(4)
+        .spacing(10)
         .into()
     };
 
@@ -158,17 +180,17 @@ fn download_row<'a>(game: &'a Game, paused_progress: &'a HashMap<AppId, Progress
     container(content).width(Length::Fill).style(theme::surface::card).into()
 }
 
-fn storage_card<'a>() -> Element<'a, Message> {
+fn storage_card<'a>(tokens: Tokens) -> Element<'a, Message> {
     let used_fraction = 0.77_f32;
     container(
         row![
-            icon(icons::FOLDER, 16.0, theme::color::muted),
+            icon(icons::DISK, 16.0, theme::color::muted),
             column![
                 text("Schijfruimte").size(13),
-                iced::widget::progress_bar(0.0..=1.0, used_fraction).girth(Length::Fixed(6.0)).style(|_t: &iced::Theme| {
+                iced::widget::progress_bar(0.0..=1.0, used_fraction).girth(Length::Fixed(6.0)).style(move |_t: &iced::Theme| {
                     iced::widget::progress_bar::Style {
-                        background: iced::Background::Color(theme::OUTLINE_VARIANT),
-                        bar: iced::Background::Color(theme::ON_SURFACE_VARIANT),
+                        background: iced::Background::Color(tokens.secondary_container()),
+                        bar: iced::Background::Color(tokens.primary()),
                         border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
                     }
                 }),
