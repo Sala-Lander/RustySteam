@@ -159,7 +159,8 @@ pub fn library_row<'a, M: Clone + 'a>(
         trailing,
     ]
     .spacing(12)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
 
     let button = AnimatedButton::new(body)
         .width(Length::Fill)

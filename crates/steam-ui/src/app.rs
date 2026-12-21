@@ -20,13 +20,12 @@ use crate::motion::{self, Curve, ANIM_VIEW_DELAY, ANIM_VIEW_IN, ANIM_VIEW_OUT, D
 use crate::screens::settings::SpeedLimit;
 use crate::screens::{downloads, library, login, settings};
 use crate::theme::{self, Accent, Tokens};
-use crate::token_store::{self, CachedSession};
+use crate::token_store::CachedSession;
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::game_tile;
 use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::{Clip, ClipMode, Pop, Zoom};
 use crate::widgets::title_bar;
-use steam_auth::StoredLogin;
 
 pub const VIEW_TOTAL: Duration = Duration::from_millis(390);
 
@@ -174,7 +173,7 @@ impl App {
             library: library::State::new(),
             account: None,
             remember_me: false,
-            pending_saved_session: None,
+            pending_saved_session: Some(None),
             accent: Accent::default(),
             speed_limit: SpeedLimit::Unlimited,
             install_dir: mock::default_install_dir(),
@@ -190,9 +189,9 @@ impl App {
         let capture_window_id = iced::window::oldest().map(|id| {
             Message::WindowOpened(id.expect("the application's own main window should already be open"))
         });
-        let load_session = Task::perform(load_saved_session(), Message::SavedSessionLoaded);
-
-        (app, Task::batch([capture_window_id, load_session]))
+        // Saved-session detection is switched off for now: always start on
+        // the sign-in form and never read, write or clear the real token.
+        (app, capture_window_id)
     }
 
     pub fn title(&self) -> String {
@@ -417,21 +416,6 @@ impl App {
 
     fn finish_login(&mut self, account: Account, remember: bool) {
         self.remember_me = remember;
-        if remember {
-            let session = CachedSession {
-                login: StoredLogin {
-                    account_name: account.persona_name.clone(),
-                    steam_id: account.steam_id,
-                    refresh_token: "mock-refresh-token".to_string(),
-                    guard_data: None,
-                    saved_at: 0,
-                },
-                persona_name: account.persona_name.clone(),
-            };
-            let _ = token_store::save(&session);
-        } else {
-            let _ = token_store::clear();
-        }
         let persona = account.persona_name.clone();
         self.account = Some(account);
         self.nav = NavDestination::Library;
@@ -505,9 +489,6 @@ impl App {
         match msg {
             settings::Message::RememberToggled(value) => {
                 self.remember_me = value;
-                if !value {
-                    let _ = token_store::clear();
-                }
             }
             settings::Message::SignOutRequested => self.open_dialog(DialogKind::SignOut),
             settings::Message::AccentChanged(accent) => self.accent = accent,
@@ -585,7 +566,6 @@ impl App {
             .as_ref()
             .map(|a| a.persona_name.clone())
             .unwrap_or_else(|| mock::default_persona().to_string());
-        let _ = token_store::clear();
         self.remember_me = false;
         self.dialog = None;
         self.snack = None;
@@ -790,7 +770,7 @@ impl App {
                 content.push(badge(download_count, tokens));
             }
             nav_items.push(
-                AnimatedButton::new(row(content).spacing(14).align_y(Alignment::Center))
+                AnimatedButton::new(row(content).spacing(14).align_y(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
                     .padding(theme::padding4(14.0, 16.0, 14.0, 16.0))
                     .clip_radius(theme::PILL)
@@ -824,7 +804,8 @@ impl App {
                 .width(Length::Fill),
             ]
             .spacing(10)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         )
         .width(Length::Fill)
         .padding(theme::padding4(8.0, 10.0, 8.0, 10.0))
@@ -888,7 +869,7 @@ impl App {
                 content.push(Pop::new(icon(icons::CHECK, 16.0, move |_| tokens.primary()), true).into());
             }
             rows.push(
-                AnimatedButton::new(row(content).spacing(10).align_y(Alignment::Center))
+                AnimatedButton::new(row(content).spacing(10).align_y(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
                     .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
                     .clip_radius(10.0)
@@ -909,7 +890,8 @@ impl App {
                     text("Profielinstellingen").size(13),
                 ]
                 .spacing(10)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
             )
             .width(Length::Fill)
             .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
@@ -925,7 +907,8 @@ impl App {
                     text("Afmelden").size(13).style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ERROR) }),
                 ]
                 .spacing(10)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
             )
             .width(Length::Fill)
             .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
@@ -1350,25 +1333,3 @@ fn rows_block<'a>(rows: Vec<(&'static str, String)>, tokens: Tokens) -> Element<
     column(children).spacing(0).width(Length::Fill).into()
 }
 
-fn mock_saved_session() -> CachedSession {
-    CachedSession {
-        login: StoredLogin {
-            account_name: mock::default_persona().to_string(),
-            steam_id: 76_561_199_572_191_147,
-            refresh_token: "mock-refresh-token".to_string(),
-            guard_data: None,
-            saved_at: 0,
-        },
-        persona_name: mock::default_persona().to_string(),
-    }
-}
-
-async fn load_saved_session() -> Option<CachedSession> {
-    match tokio::task::spawn_blocking(|| token_store::load().ok().flatten()).await {
-        Ok(Some(session)) => Some(session),
-        // Until the real session store is wired up, show the mock-up's
-        // "welcome back" card with the example account so the flow can be
-        // tried straight away.
-        _ => Some(mock_saved_session()),
-    }
-}

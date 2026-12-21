@@ -152,9 +152,14 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::padded(limits, self.width, self.height, self.padding, |limits| {
-            self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
-        })
+        layout::positioned(
+            limits,
+            self.width,
+            self.height,
+            self.padding,
+            |limits| self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits),
+            |content, size| content.align(iced::Alignment::Center, iced::Alignment::Center, size),
+        )
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn widget::Operation) {
@@ -386,7 +391,13 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
         viewport: &Rectangle,
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, M, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 

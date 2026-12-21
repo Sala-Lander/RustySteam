@@ -113,7 +113,7 @@ fn brand_gradient(tokens: Tokens) -> Background {
 fn window_button<'a>(svg_bytes: &'static [u8], message: Message, destructive: bool) -> Element<'a, Message> {
     let mut button = AnimatedButton::new(icon(svg_bytes, ICON_SIZE, theme::color::muted))
         .width(Length::Fixed(BUTTON_SIZE))
-        .height(Length::Fill)
+        .height(Length::Fixed(BAR_HEIGHT))
         .padding(0)
         .clip_radius(0.0)
         .on_press(message)

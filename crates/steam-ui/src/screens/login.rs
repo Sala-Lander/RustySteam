@@ -263,7 +263,7 @@ impl State {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_t: &Theme| container::Style {
-                background: Some(iced::Background::Color(iced::Color { a: 0.22, ..theme::BACKDROP })),
+                background: Some(iced::Background::Color(iced::Color { a: 0.12, ..theme::BACKDROP })),
                 ..container::Style::default()
             });
 
