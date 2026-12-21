@@ -130,6 +130,14 @@ impl State {
         self.game(self.selected)
     }
 
+    /// True while something on this screen moves on its own: a download is
+    /// running, a launch is pending, or the detail pane is fading in.
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }))
+            || self.launching.is_some()
+            || now.saturating_duration_since(self.detail_started) < DETAIL_FADE
+    }
+
     pub fn set_install_dir(&mut self, dir: &str) {
         self.install_dir = dir.to_string();
         let path = PathBuf::from(dir);

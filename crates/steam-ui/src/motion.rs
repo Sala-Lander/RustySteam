@@ -3,8 +3,9 @@
 //! The mock-up this UI follows expresses M3 motion with CSS transitions and
 //! springs. iced has no CSS engine, so the same curves and timings live here
 //! as small pure functions, and every animated widget computes its values
-//! from a `start: Instant` plus the current time (the app requests a redraw
-//! on every frame).
+//! from a `start: Instant` plus the current time. Widgets request new frames
+//! only while one of their own animations is still running; app-level
+//! animations keep the frame subscription alive instead.
 //!
 //! M3 Expressive is the default scheme: *spatial* springs move things and may
 //! overshoot slightly, *effects* springs animate colour/opacity and never
@@ -183,6 +184,11 @@ impl Anim {
             return self.target;
         }
         self.from + (self.target - self.from) * self.curve.eval(t)
+    }
+
+    /// True while this animation is still moving towards its target.
+    pub fn running(&self, now: Instant) -> bool {
+        self.active && progress(self.start, self.duration, now) < 1.0
     }
 
     pub fn set(&mut self, target: f32, now: Instant, duration: Duration, curve: Curve) {

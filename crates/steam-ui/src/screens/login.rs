@@ -247,6 +247,11 @@ impl State {
         Outcome::None
     }
 
+    /// True while the connecting flow runs or a stage is still sliding in.
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.stage == Stage::Connecting || now.saturating_duration_since(self.stage_started) < STAGE
+    }
+
     pub fn view(&self, tokens: Tokens) -> Element<'_, Message> {
         let backdrop: Element<'_, Message> = image(art::login_collage())
             .width(Length::Fill)

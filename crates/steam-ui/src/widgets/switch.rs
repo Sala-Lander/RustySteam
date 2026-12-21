@@ -36,6 +36,10 @@ struct State {
 }
 
 impl State {
+    fn is_animating(&self, now: Instant) -> bool {
+        self.toggle.running(now) || self.color.running(now) || self.hold.running(now) || self.hover.running(now)
+    }
+
     fn new(value: bool) -> Self {
         let v = if value { 1.0 } else { 0.0 };
         Self {
@@ -152,6 +156,10 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<M> {
                 }
             }
             _ => {}
+        }
+
+        if state.is_animating(now) {
+            shell.request_redraw();
         }
     }
 

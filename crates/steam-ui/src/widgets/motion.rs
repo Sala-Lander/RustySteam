@@ -617,6 +617,12 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Pop<'a, M> {
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        if matches!(event, Event::Window(iced::window::Event::RedrawRequested(_))) {
+            let state = tree.state.downcast_ref::<PopState>();
+            if state.active && motion::progress(state.start, POP, Instant::now()) < 1.0 {
+                shell.request_redraw();
+            }
+        }
     }
 
     fn draw(

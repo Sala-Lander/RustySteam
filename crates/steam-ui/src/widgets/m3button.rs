@@ -11,8 +11,8 @@
 //! * optionally the whole button scales slightly on hover (accent swatches).
 //!
 //! Animation clocks live in the widget's `Tree` state and read `Instant::now()`
-//! while drawing; the app subscribes to `window::frames()` so every frame is
-//! redrawn while anything is moving.
+//! while drawing. The button requests a redraw itself while one of its
+//! animations is still running, so an idle window does not redraw at all.
 
 use std::time::Instant;
 
@@ -42,6 +42,14 @@ impl Default for State {
             press: Anim::new(0.0),
             ripple: None,
         }
+    }
+}
+
+impl State {
+    fn is_animating(&self, now: Instant) -> bool {
+        self.hover.running(now)
+            || self.press.running(now)
+            || self.ripple.is_some_and(|(start, _)| now.saturating_duration_since(start) < RIPPLE)
     }
 }
 
@@ -244,6 +252,13 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                 }
             }
             _ => {}
+        }
+
+        // Keep frames coming while a hover/press/ripple animation runs; a
+        // redraw request from an event starts the loop, the RedrawRequested
+        // event itself keeps it alive until the animation settles.
+        if state.is_animating(now) {
+            shell.request_redraw();
         }
     }
 

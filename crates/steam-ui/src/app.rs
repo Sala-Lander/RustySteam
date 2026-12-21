@@ -4,9 +4,10 @@
 //! switch with M3 fade-through transitions, the nav rail with the clickable
 //! profile chip + popup menu, all dialogs (install, cancel, sign out,
 //! install folder, properties, uninstall) with expand-along-y motion, and
-//! the snackbar. A single `window::frames()` subscription runs while the
-//! window is open and drives *every* animation: login steps, wave bars,
-//! spinners, launch timers, dialog/snackbar lifecycles and download speed.
+//! the snackbar. The app asks for frames only while something is actually
+//! moving (screen transitions, dialogs, login steps, downloads, launch
+//! timers, snackbar); in between, buttons, switches and pop checks request
+//! their own redraws, so an idle window draws nothing at all.
 
 use std::time::{Duration, Instant};
 
@@ -208,10 +209,40 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        // Every animation (login steps, waves, spinners, ripples, dialogs,
-        // snackbar) reads `Instant::now()` while drawing, so the app simply
-        // asks for a redraw every frame while the window exists.
-        iced::window::frames().map(|_| Message::Frame)
+        // Only keep ticking while something really moves; an idle window
+        // draws nothing. Widget-local motion (hover, ripple, switches, pop
+        // checks) requests its own redraws from the redraw event instead.
+        if self.is_animating() {
+            iced::window::frames().map(|_| Message::Frame)
+        } else if self.snack.is_some() {
+            // A visible snackbar waits 4 s before it slides away: check its
+            // deadline a few times per second instead of drawing every frame.
+            iced::time::every(Duration::from_millis(250)).map(|_| Message::Frame)
+        } else {
+            Subscription::none()
+        }
+    }
+
+    /// Whether any app-level animation or timer still needs frames.
+    fn is_animating(&self) -> bool {
+        let now = Instant::now();
+        self.transition.is_some()
+            || self.view_transition.is_some()
+            || self.dialog.as_ref().is_some_and(|dialog| {
+                dialog.closing_at.is_some()
+                    || dialog.morph.is_some()
+                    || now.saturating_duration_since(dialog.opened_at) < DIALOG_IN
+            })
+            || self.profile.as_ref().is_some_and(|profile| match profile.closing_at {
+                None => now.saturating_duration_since(profile.opened_at) < SNACK_IN,
+                Some(closing_at) => now.saturating_duration_since(closing_at) < SNACK_OUT,
+            })
+            || self.snack.as_ref().is_some_and(|snack| match snack.closing_at {
+                None => now.saturating_duration_since(snack.shown_at) < SNACK_IN,
+                Some(closing_at) => now.saturating_duration_since(closing_at) < SNACK_OUT,
+            })
+            || (self.screen == ScreenKind::Login && self.login.as_ref().is_some_and(|state| state.is_animating(now)))
+            || (self.screen == ScreenKind::Main && self.library.is_animating(now))
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
