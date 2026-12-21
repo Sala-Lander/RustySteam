@@ -2,12 +2,12 @@
 //!
 //! * [`Zoom`] – draws its content scaled/translated/faded (used for M3
 //!   fade-through transitions and subtle enter motion).
-//! * [`Clip`] – clips its content vertically or reveals it from an edge.
 //! * [`Reveal`] – expands/collapses along y *and* changes its layout height,
 //!   so a rounded card around it grows/shrinks with corners and shadow
 //!   intact (dialog enter/exit).
-//! * [`Morph`] – morphs the height between two bodies while cross-fading
-//!   them (dialog changes kind, e.g. properties → uninstall).
+//! * [`Morph`] – morphs the height between two bodies while fading the old
+//!   body out and then the new one in (dialog changes kind, e.g.
+//!   properties → uninstall).
 //! * [`Pop`] – scales a child from 0 → 1 with the expressive fast spatial
 //!   spring whenever `active` turns true (chip checks, status dots, ...).
 
@@ -63,11 +63,6 @@ impl<'a, M: 'a> Zoom<'a, M> {
 
     pub fn scale(mut self, scale: f32) -> Self {
         self.scale = scale;
-        self
-    }
-
-    pub fn opacity(mut self, opacity: f32) -> Self {
-        self.opacity = opacity;
         self
     }
 
@@ -184,177 +179,6 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Zoom<'a, M> {
                 }
             });
         });
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &Renderer,
-    ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<iced::advanced::overlay::Element<'b, M, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Clip: reveal / collapse along the y axis
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub enum ClipMode {
-    /// Visible slice grows symmetrically from the vertical centre; `inset`
-    /// is the hidden fraction at the top and bottom (0.24 = M3 dialog start).
-    Center { inset: f32 },
-    /// Reveals from the bottom edge upward: `reveal` 0..1 (snackbar/menu).
-    Up { reveal: f32 },
-}
-
-pub struct Clip<'a, M> {
-    content: Element<'a, M>,
-    mode: ClipMode,
-    shift: Vector,
-}
-
-impl<'a, M: 'a> Clip<'a, M> {
-    pub fn new(content: impl Into<Element<'a, M>>, mode: ClipMode) -> Self {
-        Self { content: content.into(), mode, shift: Vector::ZERO }
-    }
-
-    pub fn shift(mut self, x: f32, y: f32) -> Self {
-        self.shift = Vector::new(x, y);
-        self
-    }
-}
-
-impl<'a, M: 'a> Widget<M, Theme, Renderer> for Clip<'a, M> {
-    fn tag(&self) -> tree::Tag {
-        self.content.as_widget().tag()
-    }
-
-    fn state(&self) -> tree::State {
-        self.content.as_widget().state()
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        self.content.as_widget().children()
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        self.content.as_widget().diff(tree);
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn size_hint(&self) -> Size<Length> {
-        self.content.as_widget().size_hint()
-    }
-
-    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-        self.content.as_widget_mut().layout(tree, renderer, limits)
-    }
-
-    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn widget::Operation) {
-        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, M>,
-        viewport: &Rectangle,
-    ) {
-        self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        let clip = match self.mode {
-            ClipMode::Center { inset } => {
-                if inset <= 0.0005 {
-                    None
-                } else {
-                    let cut = bounds.height * inset.clamp(0.0, 0.5);
-                    Some(Rectangle {
-                        x: bounds.x,
-                        y: bounds.y + cut,
-                        width: bounds.width,
-                        height: (bounds.height - cut * 2.0).max(0.0),
-                    })
-                }
-            }
-            ClipMode::Up { reveal } => {
-                let reveal = reveal.clamp(0.0, 1.0);
-                if reveal >= 0.9995 {
-                    None
-                } else {
-                    let visible = bounds.height * reveal;
-                    Some(Rectangle {
-                        x: bounds.x,
-                        y: bounds.y + bounds.height - visible,
-                        width: bounds.width,
-                        height: visible,
-                    })
-                }
-            }
-        };
-
-        let shifted = Rectangle {
-            x: bounds.x + self.shift.x,
-            y: bounds.y + self.shift.y,
-            width: bounds.width,
-            height: bounds.height,
-        };
-
-        if let Some(mut clip) = clip {
-            clip.x += self.shift.x;
-            clip.y += self.shift.y;
-            if clip.height <= 0.5 {
-                return;
-            }
-            renderer.with_layer(clip, |renderer| {
-                renderer.with_translation(self.shift, |renderer| {
-                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-                });
-            });
-        } else if self.shift != Vector::ZERO {
-            let _ = shifted;
-            renderer.with_layer(Rectangle { x: bounds.x - 64.0, y: bounds.y - 64.0, width: bounds.width + 128.0, height: bounds.height + 128.0 }, |renderer| {
-                renderer.with_translation(self.shift, |renderer| {
-                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-                });
-            });
-        } else {
-            self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-        }
     }
 
     fn mouse_interaction(
@@ -540,8 +364,9 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Reveal<'a, M> {
 // ---------------------------------------------------------------------------
 
 /// Lays out both `from` (index 0) and `to` (index 1) at their natural size,
-/// animates the widget height between them and cross-fades the two bodies
-/// over `bg` (the card surface colour).
+/// animates the widget height between them, fades `from` out over `bg` (the
+/// card surface colour) and then fades `to` in. The two bodies are never
+/// visible at the same time.
 pub struct Morph<'a, M> {
     children: Vec<Element<'a, M>>,
     progress: f32,
@@ -655,26 +480,29 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Morph<'a, M> {
         let (Some(from_layout), Some(to_layout)) = (layouts.next(), layouts.next()) else {
             return;
         };
-        let to_alpha = motion::smoothstep(0.25, 0.85, self.progress);
-        let from_alpha = 1.0 - motion::smoothstep(0.0, 0.45, self.progress);
+        // Old body fades out first, then the new body fades in. They are
+        // never drawn together, so the old text cannot show through the new.
+        let out = motion::smoothstep(0.0, 0.4, self.progress);
+        let inn = motion::smoothstep(0.4, 0.9, self.progress);
         renderer.with_layer(bounds, |renderer| {
-            self.children[1]
-                .as_widget()
-                .draw(&tree.children[1], renderer, theme, style, to_layout, cursor, viewport);
-            if to_alpha < 0.999 {
-                renderer.fill_quad(
-                    renderer::Quad { bounds: to_layout.bounds(), ..renderer::Quad::default() },
-                    Background::Color(Color { a: 1.0 - to_alpha, ..self.bg }),
-                );
-            }
-            self.children[0]
-                .as_widget()
-                .draw(&tree.children[0], renderer, theme, style, from_layout, cursor, viewport);
-            if from_alpha < 0.999 {
+            if out < 0.999 {
+                self.children[0]
+                    .as_widget()
+                    .draw(&tree.children[0], renderer, theme, style, from_layout, cursor, viewport);
                 renderer.fill_quad(
                     renderer::Quad { bounds: from_layout.bounds(), ..renderer::Quad::default() },
-                    Background::Color(Color { a: 1.0 - from_alpha, ..self.bg }),
+                    Background::Color(Color { a: out, ..self.bg }),
                 );
+            } else if inn > 0.001 {
+                self.children[1]
+                    .as_widget()
+                    .draw(&tree.children[1], renderer, theme, style, to_layout, cursor, viewport);
+                if inn < 0.999 {
+                    renderer.fill_quad(
+                        renderer::Quad { bounds: to_layout.bounds(), ..renderer::Quad::default() },
+                        Background::Color(Color { a: 1.0 - inn, ..self.bg }),
+                    );
+                }
             }
         });
     }
@@ -859,12 +687,6 @@ fn current_scale(state: &PopState, now: Instant) -> f32 {
 
 impl<'a, M: 'a> From<Zoom<'a, M>> for Element<'a, M> {
     fn from(widget: Zoom<'a, M>) -> Self {
-        Self::new(widget)
-    }
-}
-
-impl<'a, M: 'a> From<Clip<'a, M>> for Element<'a, M> {
-    fn from(widget: Clip<'a, M>) -> Self {
         Self::new(widget)
     }
 }

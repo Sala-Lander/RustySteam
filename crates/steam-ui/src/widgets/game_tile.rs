@@ -129,11 +129,10 @@ pub fn library_row<'a, M: Clone + 'a>(
     let trailing: Element<'a, M> = match &game.status {
         InstallStatus::Running => icon(icons::PLAY, 15.0, |_| theme::SUCCESS).into(),
         InstallStatus::Installing { progress } | InstallStatus::Paused { progress } => {
-            let time = if paused { now_secs } else { theme::now_secs() };
             WaveProgress::new(progress.fraction())
                 .mini()
                 .paused(paused)
-                .at(time)
+                .at(now_secs)
                 .primary(tokens.primary())
                 .track(tokens.secondary_container())
                 .view(Length::Fixed(56.0), Some(10.0))
@@ -167,7 +166,7 @@ pub fn library_row<'a, M: Clone + 'a>(
         .padding(theme::padding4(7.0, 10.0, 7.0, 7.0))
         .clip_radius(14.0)
         .on_press(on_select)
-        .style(theme::button_style::plain_row(selected, tokens));
+        .style(theme::button_style::plain_row(selected));
 
     let bar_color = tokens.primary();
     let bar: Element<'a, M> = container(theme::space(Length::Fixed(3.0), Length::Fixed(30.0)))
@@ -192,11 +191,10 @@ pub fn install_progress<'a, M: 'a>(
     now_secs: f32,
     tokens: Tokens,
 ) -> Element<'a, M> {
-    let time = if paused { now_secs } else { theme::now_secs() };
     column![
         WaveProgress::new(progress.fraction())
             .paused(paused)
-            .at(time)
+            .at(now_secs)
             .primary(tokens.primary())
             .track(tokens.secondary_container())
             .muted(theme::OUTLINE)

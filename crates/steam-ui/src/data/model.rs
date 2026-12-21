@@ -37,13 +37,6 @@ impl InstallStatus {
         matches!(self, InstallStatus::Installed { .. } | InstallStatus::Launching | InstallStatus::Running)
     }
 
-    pub fn progress(&self) -> Option<&Progress> {
-        match self {
-            InstallStatus::Installing { progress } | InstallStatus::Paused { progress } => Some(progress),
-            _ => None,
-        }
-    }
-
     pub fn is_downloading(&self) -> bool {
         matches!(self, InstallStatus::Installing { .. } | InstallStatus::Paused { .. })
     }

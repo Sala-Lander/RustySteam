@@ -1,8 +1,7 @@
 //! RustySteam's native UI shell (phase 6, UI-only pass): a frameless,
 //! custom-chrome window drawn entirely in Iced, following Material
-//! Design 3's dark color-role system (`Theme::custom` + the `Extended`
-//! palette, see `theme.rs`) - "Steam, but in a near-black Google jasje",
-//! per the brief.
+//! Design 3's dark color-role system (see `theme.rs`) - "Steam, but in a
+//! near-black Google jasje", per the brief.
 //!
 //! This phase wires up every screen (login, library, downloads, settings)
 //! against the mock data in `data::mock` rather than the real

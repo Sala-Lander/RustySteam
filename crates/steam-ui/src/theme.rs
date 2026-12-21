@@ -203,23 +203,8 @@ pub fn theme() -> Theme {
 pub mod color {
     use super::*;
 
-    pub fn text(_theme: &Theme) -> Color {
-        ON_SURFACE
-    }
     pub fn muted(_theme: &Theme) -> Color {
         ON_SURFACE_VARIANT
-    }
-    pub fn outline(_theme: &Theme) -> Color {
-        OUTLINE
-    }
-    pub fn success(_theme: &Theme) -> Color {
-        SUCCESS
-    }
-    pub fn warning(_theme: &Theme) -> Color {
-        WARNING
-    }
-    pub fn danger(_theme: &Theme) -> Color {
-        ERROR
     }
 }
 
@@ -229,14 +214,6 @@ pub const PILL: f32 = 999.0;
 /// Container styles - the surface ladder by M3 elevation intent.
 pub mod surface {
     use super::*;
-
-    pub fn backdrop(_theme: &Theme) -> container::Style {
-        container::Style {
-            background: Some(Background::Color(BACKDROP)),
-            text_color: Some(ON_SURFACE),
-            ..container::Style::default()
-        }
-    }
 
     pub fn base(_theme: &Theme) -> container::Style {
         container::Style {
@@ -272,24 +249,6 @@ pub mod surface {
         }
     }
 
-    pub fn high(_theme: &Theme) -> container::Style {
-        container::Style {
-            background: Some(Background::Color(SURFACE_HIGH)),
-            text_color: Some(ON_SURFACE),
-            border: Border { radius: Radius::from(16.0), ..Border::default() },
-            ..container::Style::default()
-        }
-    }
-
-    pub fn selected(_theme: &Theme) -> container::Style {
-        container::Style {
-            background: Some(Background::Color(SURFACE_HIGH)),
-            text_color: Some(ON_SURFACE),
-            border: Border { radius: Radius::from(14.0), ..Border::default() },
-            ..container::Style::default()
-        }
-    }
-
     pub fn divider(_theme: &Theme) -> container::Style {
         container::Style {
             background: Some(Background::Color(OUTLINE_VARIANT)),
@@ -297,13 +256,14 @@ pub mod surface {
         }
     }
 
-    /// Floating profile menu in the sidebar.
-    pub fn popover(_theme: &Theme) -> container::Style {
+    /// Floating profile menu in the sidebar; `reveal` scales the shadow so
+    /// it fades in together with the menu.
+    pub fn popover(reveal: f32) -> container::Style {
         container::Style {
             background: Some(Background::Color(SURFACE_CONTAINER)),
             text_color: Some(ON_SURFACE),
             border: Border { color: OUTLINE_VARIANT, width: 1.0, radius: Radius::from(16.0) },
-            shadow: Shadow { color: with_alpha(Color::BLACK, 0.55), offset: Vector::new(0.0, 14.0), blur_radius: 38.0 },
+            shadow: Shadow { color: with_alpha(Color::BLACK, 0.55 * reveal), offset: Vector::new(0.0, 14.0), blur_radius: 38.0 },
             ..container::Style::default()
         }
     }
@@ -427,16 +387,6 @@ pub mod button_style {
             background: Some(Background::Color(if rest(status) { tokens.secondary_container() } else { SURFACE_HIGH })),
             text_color: if rest(status) { tokens.on_secondary_container() } else { ON_SURFACE_VARIANT },
             border: Border { radius: Radius::from(PILL), ..Border::default() },
-            ..button::Style::default()
-        }
-    }
-
-    /// Outlined pill button with a primary-tinted label.
-    pub fn outlined(tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
-        move |_theme, status| button::Style {
-            background: None,
-            text_color: if rest(status) { tokens.primary() } else { OUTLINE },
-            border: Border { color: OUTLINE, width: 1.0, radius: Radius::from(PILL) },
             ..button::Style::default()
         }
     }
@@ -566,17 +516,12 @@ pub mod button_style {
         }
     }
 
-    /// Library list row acting as a button.
-    pub fn plain_row(selected: bool, tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
+    /// Library list row (and profile-menu row) acting as a button.
+    pub fn plain_row(selected: bool) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| button::Style {
             background: if selected { Some(Background::Color(SURFACE_HIGH)) } else { None },
             text_color: if rest(status) { ON_SURFACE } else { OUTLINE },
             border: Border { radius: Radius::from(14.0), ..Border::default() },
-            shadow: if selected {
-                Shadow { color: with_alpha(tokens.primary(), 0.0), offset: Vector::new(0.0, 0.0), blur_radius: 0.0 }
-            } else {
-                Shadow::default()
-            },
             ..button::Style::default()
         }
     }
@@ -623,21 +568,6 @@ pub mod input_style {
 
     pub fn invalid(tokens: Tokens) -> impl Fn(&Theme, Status) -> text_input::Style {
         move |_theme, status| base(status, true, tokens)
-    }
-
-    pub fn code(tokens: Tokens) -> impl Fn(&Theme, Status) -> text_input::Style {
-        normal(tokens)
-    }
-
-    pub fn readonly(_theme: &Theme, _status: Status) -> text_input::Style {
-        text_input::Style {
-            background: Background::Color(SURFACE_LOW),
-            border: Border { color: OUTLINE_VARIANT, width: 1.0, radius: Radius::from(12.0) },
-            icon: ON_SURFACE_VARIANT,
-            placeholder: ON_SURFACE_VARIANT,
-            value: ON_SURFACE_VARIANT,
-            selection: with_alpha(ON_SURFACE_VARIANT, 0.25),
-        }
     }
 
     /// Pill-shaped search input: transparent until focused, then outlined in

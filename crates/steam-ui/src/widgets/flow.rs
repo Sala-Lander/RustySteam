@@ -1,9 +1,10 @@
 //! A tiny wrapping row layout (`flex-wrap: wrap` with a gap).
 //!
-//! iced 0.14 has no flow/wrap widget; the library filter chips and the
-//! detail info cells need one so nothing gets clipped when the window is
-//! narrow. Children are laid out left-to-right at their natural size and
-//! wrap to a new line when they would cross the available width.
+//! iced 0.14 has no flow/wrap widget; the library filter chips, the detail
+//! info cells and the accent swatches need one so nothing gets clipped when
+//! the window is narrow. Children are laid out left-to-right at their
+//! natural size and wrap to a new line when they would cross the available
+//! width.
 
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{layout, mouse, renderer, widget, Clipboard, Layout, Shell, Widget};
@@ -14,7 +15,6 @@ pub struct FlowRow<'a, M> {
     spacing: f32,
     line_spacing: f32,
     width: Length,
-    align_x: iced::Alignment,
 }
 
 impl<'a, M: 'a> FlowRow<'a, M> {
@@ -24,7 +24,6 @@ impl<'a, M: 'a> FlowRow<'a, M> {
             spacing,
             line_spacing: spacing,
             width: Length::Fill,
-            align_x: iced::Alignment::Start,
         }
     }
 
@@ -35,11 +34,6 @@ impl<'a, M: 'a> FlowRow<'a, M> {
 
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
-        self
-    }
-
-    pub fn align_x(mut self, align_x: iced::Alignment) -> Self {
-        self.align_x = align_x;
         self
     }
 }
@@ -76,58 +70,18 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for FlowRow<'a, M> {
         let mut line_h = 0.0_f32;
         let mut used_w = 0.0_f32;
 
-        // First pass: lay out every child at its natural size.
-        let mut laid_out = Vec::with_capacity(self.children.len());
-        for (i, child) in self.children.iter_mut().enumerate() {
-            let node = child.as_widget_mut().layout(&mut tree.children[i], renderer, &child_limits);
-            laid_out.push(node);
-        }
-
-        // Second pass: wrap into lines.
-        let mut line_widths: Vec<f32> = Vec::new();
-        let mut line_starts: Vec<usize> = Vec::new();
-        for (i, node) in laid_out.into_iter().enumerate() {
+        for (child, state) in self.children.iter_mut().zip(tree.children.iter_mut()) {
+            let node = child.as_widget_mut().layout(state, renderer, &child_limits);
             let size = node.size();
             if x > 0.0 && x + size.width > max_w + 0.5 {
-                line_widths.push(x - self.spacing);
-                line_starts.push(nodes.len());
                 x = 0.0;
                 y += line_h + self.line_spacing;
                 line_h = 0.0;
             }
-            let placed = node.move_to(Point::new(x, y));
-            nodes.push(placed);
+            nodes.push(node.move_to(Point::new(x, y)));
             x += size.width + self.spacing;
             line_h = line_h.max(size.height);
             used_w = used_w.max(x - self.spacing);
-            let _ = i;
-        }
-        if x > 0.0 {
-            line_widths.push(x - self.spacing);
-        }
-
-        // Re-centre lines when asked (used by empty-state hints).
-        if self.align_x == iced::Alignment::Center {
-            let mut line_idx = 0usize;
-            let mut start = 0usize;
-            let mut current_y: Option<f32> = None;
-            for i in 0..nodes.len() {
-                let node_y = nodes[i].bounds().y;
-                if current_y != Some(node_y) {
-                    if line_idx < line_starts.len() {
-                        start = line_starts[line_idx];
-                    }
-                    current_y = Some(node_y);
-                    line_idx += 1;
-                }
-                if let Some(lw) = line_widths.get(line_idx.saturating_sub(1)) {
-                    let shift = ((max_w - lw) / 2.0).max(0.0);
-                    if shift > 0.01 && i >= start {
-                        let b = nodes[i].bounds();
-                        nodes[i] = nodes[i].clone().move_to(Point::new(b.x + shift, b.y));
-                    }
-                }
-            }
         }
 
         let total_h = y + line_h;

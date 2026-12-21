@@ -57,7 +57,6 @@ impl Filter {
 
 #[derive(Debug, Clone)]
 pub struct CompletedItem {
-    pub app_id: AppId,
     pub title: String,
     pub size_label: String,
 }
@@ -80,7 +79,6 @@ pub enum Message {
     PauseToggled(AppId),
     CancelRequested(AppId),
     PropertiesRequested(AppId),
-    PauseAllToggled,
 }
 
 pub struct State {
@@ -120,10 +118,6 @@ impl State {
         }
     }
 
-    pub fn games(&self) -> &[Game] {
-        &self.games
-    }
-
     pub fn game(&self, id: AppId) -> Option<&Game> {
         self.games.iter().find(|g| g.app_id == id)
     }
@@ -132,16 +126,8 @@ impl State {
         &self.completed
     }
 
-    pub fn selected_id(&self) -> AppId {
-        self.selected
-    }
-
     pub fn selected(&self) -> Option<&Game> {
         self.game(self.selected)
-    }
-
-    pub fn install_dir(&self) -> &str {
-        &self.install_dir
     }
 
     pub fn set_install_dir(&mut self, dir: &str) {
@@ -217,12 +203,8 @@ impl State {
         self.games.iter_mut().find(|g| g.app_id == id)
     }
 
-    fn speed_factor(limit: SpeedLimit) -> f32 {
-        limit.factor()
-    }
-
     fn eff_speed(game: &Game, limit: SpeedLimit) -> u64 {
-        mb_to_bytes(game.speed_base * Self::speed_factor(limit))
+        mb_to_bytes(game.speed_base * limit.factor())
     }
 
     fn fresh_progress(&self, id: AppId, limit: SpeedLimit) -> Progress {
@@ -291,7 +273,7 @@ impl State {
             }
             game.last_played = "vandaag".into();
             game.status = status;
-            let item = CompletedItem { app_id: game.app_id, title: game.name.clone(), size_label: game.size_label.clone() };
+            let item = CompletedItem { title: game.name.clone(), size_label: game.size_label.clone() };
             self.completed.insert(0, item);
         }
         self.promote_next(limit);
@@ -382,24 +364,19 @@ impl State {
     }
 
     pub fn stop(&mut self, id: AppId) -> bool {
-        if self.launching.map(|(launching, _)| launching) == Some(id) {
+        let launch_pending = self.launching.map(|(launching, _)| launching) == Some(id);
+        let is_running = self.game(id).map(|g| g.status == InstallStatus::Running).unwrap_or(false);
+        if !launch_pending && !is_running {
+            return false;
+        }
+        if launch_pending {
             self.launching = None;
-            let status = self.installed_status(id);
-            if let Some(game) = self.game_mut(id) {
-                game.status = status;
-            }
-            return true;
         }
         let status = self.installed_status(id);
-        let Some(game) = self.game_mut(id) else {
-            return false;
-        };
-        if game.status == InstallStatus::Running {
+        if let Some(game) = self.game_mut(id) {
             game.status = status;
-            true
-        } else {
-            false
         }
+        true
     }
 
     /// Called every frame (and on slower ticks) while signed in: advances
@@ -410,7 +387,7 @@ impl State {
 
         let mut finished: Option<AppId> = None;
         for game in &mut self.games {
-            let speed = mb_to_bytes(game.speed_base * Self::speed_factor(limit));
+            let speed = mb_to_bytes(game.speed_base * limit.factor());
             if let InstallStatus::Installing { progress } = &mut game.status {
                 progress.bytes_per_sec = speed;
                 let add = (speed as f64 * dt as f64) as u64;
@@ -438,14 +415,12 @@ impl State {
                         g.status = status;
                     }
                 }
-                let status = self.installed_status(id);
                 if let Some(game) = self.game_mut(id) {
                     game.status = InstallStatus::Running;
                     game.last_played = "vandaag".into();
                     if game.playtime == "—" {
                         game.playtime = "0 min".into();
                     }
-                    let _ = status;
                 }
                 self.sync_detail_kind(now);
                 return Event::Launched(id);
@@ -565,11 +540,11 @@ impl State {
                 .spacing(if selected { 6.0 } else { 0.0 })
                 .align_y(Alignment::Center);
                 AnimatedButton::new(content)
-                .padding(theme::padding4(7.0, 12.0, 7.0, 12.0))
-                .clip_radius(8.0)
-                .on_press(Message::FilterChanged(*filter))
-                .style(theme::button_style::filter_chip(selected, tokens))
-                .into()
+                    .padding(theme::padding4(7.0, 12.0, 7.0, 12.0))
+                    .clip_radius(8.0)
+                    .on_press(Message::FilterChanged(*filter))
+                    .style(theme::button_style::filter_chip(selected, tokens))
+                    .into()
             })
             .collect();
         let chip_row = FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill);
@@ -755,12 +730,11 @@ impl State {
                 .clip_radius(theme::PILL)
                 .on_press(Message::CancelRequested(game.app_id))
                 .style(theme::button_style::outlined_danger);
-                let wave_now = if paused { now_secs } else { theme::now_secs() };
                 Some(
                     container(
                         column![
                             header,
-                            install_progress(progress, &game.size_label, paused, wave_now, tokens),
+                            install_progress(progress, &game.size_label, paused, now_secs, tokens),
                             row![pause_btn, cancel_btn].spacing(8),
                         ]
                         .spacing(12),
@@ -781,10 +755,10 @@ impl State {
         };
 
         let info_cells: Vec<Element<'_, Message>> = vec![
-            info_cell("App-ID", &game.app_id.0.to_string(), tokens),
-            info_cell("Grootte", &game.size_label, tokens),
-            info_cell("Speeltijd", &game.playtime, tokens),
-            info_cell("Laatst gespeeld", &game.last_played, tokens),
+            info_cell("App-ID", &game.app_id.0.to_string()),
+            info_cell("Grootte", &game.size_label),
+            info_cell("Speeltijd", &game.playtime),
+            info_cell("Laatst gespeeld", &game.last_played),
         ];
         let info_row = FlowRow::new(info_cells, 10.0).line_spacing(10.0).width(Length::Fill);
         let path_cell = container(
@@ -898,7 +872,7 @@ fn status_kind(status: &InstallStatus) -> u8 {
     }
 }
 
-fn info_cell<'a>(label: &'static str, value: &str, _tokens: Tokens) -> Element<'a, Message> {
+fn info_cell<'a>(label: &'static str, value: &str) -> Element<'a, Message> {
     container(
         column![
             text(label).size(11).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),

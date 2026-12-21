@@ -14,7 +14,7 @@
 //! while drawing; the app subscribes to `window::frames()` so every frame is
 //! redrawn while anything is moving.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{layout, mouse, renderer, widget, Clipboard, Layout, Shell, Widget};
@@ -424,6 +424,3 @@ impl<'a, M: 'a + Clone> From<AnimatedButton<'a, M>> for Element<'a, M> {
         Self::new(button)
     }
 }
-
-/// Helper so call sites can erase the concrete `Duration` import if needed.
-pub const _RIPPLE: Duration = RIPPLE;

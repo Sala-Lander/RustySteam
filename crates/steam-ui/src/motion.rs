@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use iced::Color;
 
-pub fn clamp01(t: f32) -> f32 {
+fn clamp01(t: f32) -> f32 {
     t.clamp(0.0, 1.0)
 }
 
@@ -54,35 +54,27 @@ pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Curve {
-    Linear,
     /// Legacy "standard" (and the CSS fallback used for "emphasized").
     Standard,
     EmphDecel,
     EmphAccel,
     /// M3 Expressive fast spatial: small components, position/size, bounce.
     SpatialFast,
-    SpatialDefault,
-    SpatialSlow,
     /// Fast effects: colour and opacity, no bounce.
     EffectsFast,
     EffectsDefault,
-    EffectsSlow,
 }
 
 impl Curve {
     pub fn eval(self, t: f32) -> f32 {
         match self {
-            Curve::Linear => clamp01(t),
             Curve::Standard => bezier(0.2, 0.0, 0.0, 1.0, t),
             Curve::EmphDecel => bezier(0.05, 0.7, 0.1, 1.0, t),
             Curve::EmphAccel => bezier(0.3, 0.0, 0.8, 0.15, t),
             // Web conversions of the M3 Expressive spring tokens.
             Curve::SpatialFast => bezier(0.42, 1.67, 0.21, 0.90, t),
-            Curve::SpatialDefault => bezier(0.38, 1.21, 0.22, 1.00, t),
-            Curve::SpatialSlow => bezier(0.39, 1.29, 0.35, 0.98, t),
             Curve::EffectsFast => bezier(0.31, 0.94, 0.34, 1.00, t),
             Curve::EffectsDefault => bezier(0.34, 0.80, 0.34, 1.00, t),
-            Curve::EffectsSlow => bezier(0.34, 0.88, 0.34, 1.00, t),
         }
     }
 }
@@ -97,11 +89,6 @@ pub const POP: Duration = Duration::from_millis(350);
 pub const VIEW_OUT: Duration = Duration::from_millis(90);
 pub const VIEW_DELAY: Duration = Duration::from_millis(90);
 pub const VIEW_IN: Duration = Duration::from_millis(210);
-
-// Short aliases used by the app-level transitions.
-pub const ANIM_VIEW_OUT: Duration = VIEW_OUT;
-pub const ANIM_VIEW_DELAY: Duration = VIEW_DELAY;
-pub const ANIM_VIEW_IN: Duration = VIEW_IN;
 
 pub const DIALOG_IN: Duration = Duration::from_millis(400);
 pub const DIALOG_OUT: Duration = Duration::from_millis(200);
@@ -120,7 +107,7 @@ pub const VIEW_NAV: Duration = Duration::from_millis(260);
 /// Fade of the library detail pane when the selected game (or its state)
 /// changes.
 pub const DETAIL_FADE: Duration = Duration::from_millis(280);
-/// Duration of the height morph + cross-fade between two dialog bodies.
+/// Duration of the height morph + fade between two dialog bodies.
 pub const DIALOG_MORPH: Duration = Duration::from_millis(320);
 
 // -- helpers -----------------------------------------------------------------
@@ -162,20 +149,11 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-pub fn alpha(color: Color, a: f32) -> Color {
-    Color { a: a.clamp(0.0, 1.0), ..color }
-}
-
-pub fn transparent(color: Color) -> Color {
-    Color { a: 0.0, ..color }
-}
-
 /// A tiny time-based value animation: moves from wherever it currently is to
 /// a new target with a chosen M3 curve. Widgets keep one of these in their
 /// state and retarget it whenever the pointer/state changes.
 #[derive(Debug, Clone, Copy)]
 pub struct Anim {
-    pub value: f32,
     pub from: f32,
     pub target: f32,
     pub start: Instant,
@@ -187,7 +165,6 @@ pub struct Anim {
 impl Anim {
     pub fn new(value: f32) -> Self {
         Self {
-            value,
             from: value,
             target: value,
             start: Instant::now(),

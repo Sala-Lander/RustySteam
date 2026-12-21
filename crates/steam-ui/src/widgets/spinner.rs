@@ -38,11 +38,6 @@ impl Spinner {
         self
     }
 
-    pub fn track(mut self, color: Color) -> Self {
-        self.track = color;
-        self
-    }
-
     pub fn track_visible(mut self, visible: bool) -> Self {
         if !visible {
             self.track = Color::TRANSPARENT;

@@ -20,11 +20,6 @@ pub fn icon<'a>(bytes: &'static [u8], size: f32, color: impl Fn(&Theme) -> Color
         .style(move |theme, _status| svg::Style { color: Some(color(theme)) })
 }
 
-/// An icon in one fixed color (not theme-dependent).
-pub fn icon_colored<'a>(bytes: &'static [u8], size: f32, color: Color) -> Svg<'a, Theme> {
-    icon(bytes, size, move |_| color)
-}
-
 macro_rules! svg_icon {
     ($name:ident, $body:expr) => {
         #[allow(dead_code)]

@@ -282,8 +282,7 @@ impl<Message> canvas::Program<Message> for WaveProgress {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let frame = Frame::new(renderer, bounds.size());
-        let mut frame = frame;
+        let mut frame = Frame::new(renderer, bounds.size());
         self.draw_bar(&mut frame, bounds.width, bounds.height);
         vec![frame.into_geometry()]
     }

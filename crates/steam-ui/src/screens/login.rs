@@ -131,11 +131,6 @@ impl State {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_busy(&self) -> bool {
-        self.stage == Stage::Connecting
-    }
-
     fn set_stage(&mut self, stage: Stage) {
         self.stage = stage;
         self.stage_started = Instant::now();
@@ -598,7 +593,7 @@ impl State {
             } else {
                 StepStatus::Pending
             };
-            rows.push(step_row(label, status, tokens, now));
+            rows.push(step_row(label, status, tokens));
         }
 
         column![
@@ -633,7 +628,7 @@ enum StepStatus {
     Done,
 }
 
-fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens, now: Instant) -> Element<'a, Message> {
+fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens) -> Element<'a, Message> {
     let icon_el: Element<'a, Message> = match status {
         StepStatus::Pending => container(theme::space(Length::Fixed(16.0), Length::Fixed(16.0)))
             .style(|_t: &Theme| container::Style {
@@ -662,8 +657,6 @@ fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens, now: In
         StepStatus::Active => (theme::ON_SURFACE, theme::SURFACE_HIGH),
         StepStatus::Done => (theme::ON_SURFACE, Color { a: 0.0, ..theme::SURFACE_LOW }),
     };
-    let _ = now;
-
     container(
         row![icon_slot, text(label).size(13).style(move |_t: &Theme| iced::widget::text::Style { color: Some(fg) })]
             .spacing(12)
