@@ -1,0 +1,369 @@
+//! Real game installs with `steam-content` + `steam-install`:
+//!
+//! * [`prepare`] talks to Steam (PICS app info, depot keys, CDN directory,
+//!   manifests) and returns everything the download needs;
+//! * [`download`] writes the files, reports progress, respects the speed
+//!   limit and writes the manifest files; it needs no Steam connection.
+//!
+//! Pausing or cancelling drops the running download future. Files already
+//! written stay on disk, and `steam-install` verifies and reuses them when
+//! the download starts again.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use steam_content::cdn_directory;
+use steam_content::{get_app_info, get_depot_decryption_key, public_manifest_gid, ContentClient, DepotKeyError, DepotManifest};
+use steam_install::{install_depot, AcfDepot, AppManifestInfo, InstallRequest, InstallState};
+use steam_protos::CContentServerDirectoryServerInfo;
+use steam_session::{LoggedOnSession, SessionError};
+use steam_vdf::Vdf;
+use tokio::sync::mpsc;
+
+use crate::installed::{acf_path, game_dir_name};
+use crate::library::unix_now;
+use crate::model::{size_label, AppId, DepotInfo};
+
+/// One depot that is ready to download.
+pub struct PreparedDepot {
+    depot_id: u32,
+    manifest_id: u64,
+    manifest: DepotManifest,
+    depot_key: [u8; steam_crypto::symmetric::KEY_LEN],
+    server: CContentServerDirectoryServerInfo,
+    cdn_auth_token: Option<String>,
+    size_bytes: u64,
+}
+
+/// Everything a download needs, collected before it starts.
+pub struct PreparedInstall {
+    app_id: u32,
+    app_name: String,
+    build_id: u64,
+    pub install_dir: PathBuf,
+    last_owner: u64,
+    depots: Vec<PreparedDepot>,
+    pub total_bytes: u64,
+    /// Depot rows shown on the library screen.
+    pub depots_info: Vec<DepotInfo>,
+}
+
+/// How [`prepare`] ends.
+pub enum PrepareEnd {
+    Ready { session: LoggedOnSession, plan: PreparedInstall },
+    Failed { session: Option<LoggedOnSession>, message: String },
+}
+
+/// How [`download`] ends.
+pub enum DownloadEnd {
+    Done { install_dir: PathBuf, size_bytes: u64 },
+    Failed { message: String },
+}
+
+/// Progress of the running download.
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadProgress {
+    pub app_id: u32,
+    pub bytes: u64,
+    pub total: u64,
+}
+
+pub type PrepareFuture = Pin<Box<dyn Future<Output = PrepareEnd> + Send>>;
+pub type DownloadFuture = Pin<Box<dyn Future<Output = DownloadEnd> + Send>>;
+
+/// Error type for the chunk source used by the download.
+#[derive(Debug)]
+pub struct SourceError(String);
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+/// Look up the app, its Windows depots and their manifests with the
+/// logged-on Steam session. The session comes back with the result.
+pub fn prepare(session: LoggedOnSession, app_id: AppId, game_name: String, base_dir: PathBuf, steam_id: u64) -> PrepareFuture {
+    Box::pin(async move {
+        let mut session = session;
+        match prepare_inner(&mut session, app_id.0, &game_name, &base_dir, steam_id).await {
+            Ok(plan) => PrepareEnd::Ready { session, plan },
+            Err((message, keep_session)) => PrepareEnd::Failed {
+                session: if keep_session { Some(session) } else { None },
+                message,
+            },
+        }
+    })
+}
+
+/// A session error that Steam answered (so the connection is still fine).
+fn keep_session(error: &SessionError) -> bool {
+    matches!(error, SessionError::ServiceMethodFailed { .. })
+}
+
+async fn prepare_inner(
+    session: &mut LoggedOnSession,
+    app_id: u32,
+    game_name: &str,
+    base_dir: &std::path::Path,
+    steam_id: u64,
+) -> Result<PreparedInstall, (String, bool)> {
+    let http = reqwest::Client::new();
+    let app_info = get_app_info(&http, session, app_id, None, false)
+        .await
+        .map_err(|error| (format!("Could not load the game info from Steam: {error}"), true))?;
+
+    let name = app_info
+        .vdf
+        .path("common.name")
+        .and_then(Vdf::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| game_name.to_string());
+    let build_id = app_info
+        .vdf
+        .path("depots.branches.public.buildid")
+        .and_then(Vdf::as_str)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let mut depot_ids: Vec<u32> = Vec::new();
+    if let Some(depots) = app_info.vdf.path("depots").and_then(Vdf::as_obj) {
+        for (key, _) in depots {
+            let Ok(depot_id) = key.parse::<u32>() else {
+                continue;
+            };
+            if public_manifest_gid(&app_info, depot_id).is_none() {
+                continue;
+            }
+            let oslist = app_info
+                .vdf
+                .path(&format!("depots.{depot_id}.config.oslist"))
+                .and_then(Vdf::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if !oslist.is_empty() && !oslist.contains("windows") && oslist != "shared" {
+                continue;
+            }
+            depot_ids.push(depot_id);
+        }
+    }
+    if depot_ids.is_empty() {
+        return Err(("This game has no downloadable content for Windows.".to_string(), true));
+    }
+
+    let servers = cdn_directory::get_servers_for_steam_pipe(session, 0, None)
+        .await
+        .map_err(|error| (format!("Could not get the download server list from Steam: {error}"), keep_session(&error)))?;
+    let server = cdn_directory::pick_server(&servers)
+        .cloned()
+        .ok_or_else(|| ("No download server is available right now. Try again.".to_string(), true))?;
+
+    let content = ContentClient::new();
+    let mut depots = Vec::new();
+    let mut depots_info = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for depot_id in depot_ids {
+        let Some(manifest_id) = public_manifest_gid(&app_info, depot_id) else {
+            continue;
+        };
+        let depot_key = match get_depot_decryption_key(session, app_id, depot_id).await {
+            Ok(key) => key,
+            Err(DepotKeyError::Rejected(15)) => {
+                return Err((
+                    "Steam refused the depot key. Add the game to your library on Steam first, then try again.".to_string(),
+                    true,
+                ))
+            }
+            Err(error) => return Err((format!("Could not get the depot key from Steam: {error}"), true)),
+        };
+        let request_code = cdn_directory::get_manifest_request_code(session, app_id, depot_id, manifest_id, "public")
+            .await
+            .map_err(|error| (format!("Could not get the manifest code from Steam: {error}"), keep_session(&error)))?;
+        let cdn_auth_token = match cdn_directory::get_cdn_auth_token(session, app_id, depot_id, server.host.as_deref().unwrap_or_default()).await {
+            Ok(response) => response.token,
+            Err(_) => None,
+        };
+        let manifest = content
+            .download_manifest(&server, depot_id, manifest_id, Some(request_code), Some(&depot_key))
+            .await
+            .map_err(|error| (format!("Could not download the depot manifest: {error}"), true))?;
+        let size_bytes = manifest.metadata.cb_disk_original.unwrap_or(0);
+        total_bytes += size_bytes;
+
+        let depot_name = app_info
+            .vdf
+            .path(&format!("depots.{depot_id}.name"))
+            .and_then(Vdf::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Depot {depot_id}"));
+        depots_info.push(DepotInfo {
+            id: depot_id,
+            name: depot_name,
+            note: size_label(size_bytes),
+        });
+        depots.push(PreparedDepot {
+            depot_id,
+            manifest_id,
+            manifest,
+            depot_key,
+            server: server.clone(),
+            cdn_auth_token,
+            size_bytes,
+        });
+    }
+    if depots.is_empty() {
+        return Err(("This game has no downloadable content for Windows.".to_string(), true));
+    }
+
+    Ok(PreparedInstall {
+        app_id,
+        app_name: name.clone(),
+        build_id,
+        install_dir: base_dir.join(game_dir_name(&name, app_id)),
+        last_owner: steam_id,
+        depots,
+        total_bytes,
+        depots_info,
+    })
+}
+
+/// Download and write all depots of a prepared install. Needs no Steam
+/// connection: it only talks to the CDN over HTTP.
+pub fn download(
+    plan: PreparedInstall,
+    progress: mpsc::UnboundedSender<DownloadProgress>,
+    speed_limit: std::sync::Arc<AtomicU64>,
+) -> DownloadFuture {
+    Box::pin(async move {
+        let install_dir = plan.install_dir.clone();
+        match download_inner(plan, progress, speed_limit).await {
+            Ok(size_bytes) => DownloadEnd::Done { install_dir, size_bytes },
+            Err(message) => DownloadEnd::Failed { message },
+        }
+    })
+}
+
+async fn download_inner(
+    plan: PreparedInstall,
+    progress: mpsc::UnboundedSender<DownloadProgress>,
+    speed_limit: std::sync::Arc<AtomicU64>,
+) -> Result<u64, String> {
+    let content = ContentClient::new();
+    std::fs::create_dir_all(&plan.install_dir).map_err(|error| format!("Could not create the game folder: {error}"))?;
+    let state_path = plan.install_dir.join(".rustysteam-state.json");
+    let mut state = InstallState::load(&state_path).unwrap_or_default();
+    let fetched = AtomicU64::new(0);
+
+    for depot in &plan.depots {
+        let source = ThrottledSource {
+            content: &content,
+            server: &depot.server,
+            depot_key: &depot.depot_key,
+            cdn_auth_token: depot.cdn_auth_token.as_deref(),
+            app_id: plan.app_id,
+            total_bytes: plan.total_bytes,
+            speed_limit: &speed_limit,
+            fetched: &fetched,
+            progress: &progress,
+        };
+        install_depot(
+            &source,
+            InstallRequest {
+                depot_id: depot.depot_id,
+                app_id: plan.app_id,
+                manifest: &depot.manifest,
+                old_manifest: None,
+                install_dir: &plan.install_dir,
+            },
+            &mut state,
+            |_filename| {},
+        )
+        .await
+        .map_err(|error| format!("Download failed: {error}"))?;
+    }
+
+    state
+        .save(&state_path)
+        .map_err(|error| format!("Could not save the install state: {error}"))?;
+
+    // Best-effort Valve-compatible manifest next to the game folder, like
+    // the CLI does: the install is complete even when this fails.
+    let acf_depots: Vec<AcfDepot> = plan
+        .depots
+        .iter()
+        .map(|depot| AcfDepot {
+            depot_id: depot.depot_id,
+            manifest_id: depot.manifest_id,
+            size_bytes: depot.size_bytes,
+        })
+        .collect();
+    let info = AppManifestInfo {
+        app_id: plan.app_id,
+        name: Some(&plan.app_name),
+        install_dir: &plan.install_dir,
+        build_id: plan.build_id,
+        last_updated: unix_now(),
+        last_owner: Some(plan.last_owner),
+        depots: &acf_depots,
+    };
+    let _ = steam_install::acf::write_app_manifest(&info);
+    let _ = acf_path;
+    let _ = progress.send(DownloadProgress {
+        app_id: plan.app_id,
+        bytes: plan.total_bytes,
+        total: plan.total_bytes,
+    });
+    Ok(plan.total_bytes)
+}
+
+/// Chunk source that counts the downloaded bytes, reports progress and
+/// slows down to respect the speed limit.
+struct ThrottledSource<'a> {
+    content: &'a ContentClient,
+    server: &'a CContentServerDirectoryServerInfo,
+    depot_key: &'a [u8; steam_crypto::symmetric::KEY_LEN],
+    cdn_auth_token: Option<&'a str>,
+    app_id: u32,
+    total_bytes: u64,
+    speed_limit: &'a AtomicU64,
+    fetched: &'a AtomicU64,
+    progress: &'a mpsc::UnboundedSender<DownloadProgress>,
+}
+
+impl steam_install::ChunkSource for ThrottledSource<'_> {
+    type Error = SourceError;
+
+    async fn fetch_chunk(&self, depot_id: u32, chunk_sha: &[u8], expected_adler32: u32) -> Result<Vec<u8>, Self::Error> {
+        let bytes = self
+            .content
+            .download_chunk(
+                self.server,
+                depot_id,
+                chunk_sha,
+                self.depot_key,
+                expected_adler32,
+                self.cdn_auth_token,
+            )
+            .await
+            .map_err(|error| SourceError(error.to_string()))?;
+        let done = self.fetched.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
+        let _ = self.progress.send(DownloadProgress {
+            app_id: self.app_id,
+            bytes: done.min(self.total_bytes.max(done)),
+            total: self.total_bytes.max(done),
+        });
+        let limit = self.speed_limit.load(Ordering::Relaxed);
+        if limit > 0 {
+            // Spread the chunk's bytes over the time the limit allows.
+            let delay = Duration::from_secs_f64(bytes.len() as f64 / limit as f64);
+            tokio::time::sleep(delay).await;
+        }
+        Ok(bytes)
+    }
+}

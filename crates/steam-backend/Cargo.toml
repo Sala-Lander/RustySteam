@@ -11,4 +11,10 @@ publish = false
 steam-cm = { path = "../steam-cm" }
 steam-auth = { path = "../steam-auth" }
 steam-session = { path = "../steam-session" }
+steam-content = { path = "../steam-content" }
+steam-install = { path = "../steam-install" }
+steam-vdf = { path = "../steam-vdf" }
+steam-protos = { path = "../steam-protos" }
+steam-crypto = { path = "../steam-crypto" }
+reqwest = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }

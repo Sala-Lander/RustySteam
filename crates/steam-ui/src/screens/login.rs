@@ -9,7 +9,7 @@
 //!
 //! Every stage slides/scales in gently, the background is a collage of game
 //! covers in slanted parallelograms (no technical session details in the
-//! copy - just clear, friendly Dutch).
+//! copy - just clear, friendly English).
 
 use std::time::Instant;
 
@@ -43,7 +43,7 @@ enum Field {
 }
 
 /// Short, non-technical step labels shown while connecting.
-pub const LOGIN_STEPS: [&str; 3] = ["Account controleren", "Beveiligingscode controleren", "Bibliotheek laden"];
+pub const LOGIN_STEPS: [&str; 3] = ["Checking account", "Checking Steam Guard", "Loading library"];
 
 /// The connecting checklist; every item before `active` is done.
 struct ConnectState {
@@ -163,10 +163,10 @@ impl State {
                 self.error = None;
                 self.error_field = None;
                 if user.is_empty() {
-                    self.error = Some("Vul je accountnaam in.".into());
+                    self.error = Some("Enter your account name.".into());
                     self.error_field = Some(Field::User);
                 } else if self.password.is_empty() {
-                    self.error = Some("Vul je wachtwoord in.".into());
+                    self.error = Some("Enter your password.".into());
                     self.error_field = Some(Field::Pass);
                 } else {
                     self.user = user;
@@ -185,7 +185,7 @@ impl State {
                 self.error = None;
                 self.error_field = None;
                 if code.chars().count() < 5 {
-                    self.error = Some("Vul de 5 tekens van je Steam Guard-code in.".into());
+                    self.error = Some("Enter the 5 characters of your Steam Guard code.".into());
                     self.error_field = Some(Field::Code);
                 } else {
                     self.code = code;
@@ -347,13 +347,13 @@ impl State {
     fn creds_view(&self, tokens: Tokens) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         items.push(
-            text("Inloggen")
+            text("Sign in")
                 .size(26)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
                 .into(),
         );
         items.push(
-            text("Meld je aan met je Steam-account.")
+            text("Sign in with your Steam account.")
                 .size(14)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .into(),
@@ -362,8 +362,8 @@ impl State {
             items.push(error_banner(err, tokens));
         }
         items.push(field(
-            "Accountnaam",
-            "Bijvoorbeeld lander_calcoen",
+            "Account name",
+            "For example steam_user",
             &self.user,
             Message::AccountChanged,
             false,
@@ -372,8 +372,8 @@ impl State {
             None,
         ));
         items.push(field(
-            "Wachtwoord",
-            "Je wachtwoord",
+            "Password",
+            "Your password",
             &self.password,
             Message::PasswordChanged,
             true,
@@ -384,10 +384,10 @@ impl State {
 
         let remember_row: Element<'_, Message> = row![
             column![
-                text("Sessie onthouden")
+                text("Remember session")
                     .size(13)
                     .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                text("Snel opnieuw inloggen op dit apparaat")
+                text("Sign in again quickly on this device")
                     .size(11)
                     .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
             ]
@@ -401,7 +401,7 @@ impl State {
         items.push(remember_row);
 
         let submit = AnimatedButton::new(
-            text("Inloggen")
+            text("Sign in")
                 .size(15)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
@@ -422,7 +422,7 @@ impl State {
         let back = AnimatedButton::new(
             row![
                 icon(icons::BACK, 17.0, move |_t| tokens.primary()),
-                text("Terug").size(13),
+                text("Back").size(13),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -459,9 +459,9 @@ impl State {
                 .into(),
         );
         let prompt = if persona.is_empty() {
-            "Voer de 5 tekens in uit je Steam-app of e-mail.".to_string()
+            "Enter the 5 characters from your Steam app or e-mail.".to_string()
         } else {
-            format!("Voer de 5 tekens in uit je Steam-app of e-mail voor {persona}.")
+            format!("Enter the 5 characters from your Steam app or e-mail for {persona}.")
         };
         items.push(
             text(prompt)
@@ -491,7 +491,7 @@ impl State {
             .into(),
         );
         let verify = AnimatedButton::new(
-            text("Verifiëren")
+            text("Verify")
                 .size(15)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
@@ -535,12 +535,12 @@ impl State {
 
         column![
             spinner,
-            text("Verbinden met Steam…")
+            text("Connecting to Steam…")
                 .size(20)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
-            text("Even geduld.")
+            text("One moment.")
                 .size(14)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .width(Length::Fill)

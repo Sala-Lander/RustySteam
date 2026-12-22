@@ -79,11 +79,11 @@ impl Accent {
 
     pub fn label(self) -> &'static str {
         match self {
-            Accent::Blue => "Blauw",
-            Accent::Green => "Groen",
+            Accent::Blue => "Blue",
+            Accent::Green => "Green",
             Accent::Amber => "Amber",
             Accent::Violet => "Violet",
-            Accent::Pink => "Roze",
+            Accent::Pink => "Pink",
         }
     }
 

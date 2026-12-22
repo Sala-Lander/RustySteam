@@ -36,10 +36,10 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let head = container(
         column![
-            text("Instellingen")
+            text("Settings")
                 .size(24)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("Account, weergave en downloads")
+            text("Account, appearance and downloads")
                 .size(13)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
         ]
@@ -49,7 +49,7 @@ pub fn view<'a>(
     .padding(theme::padding4(24.0, 28.0, 12.0, 28.0));
 
     // -- Account -----------------------------------------------------------
-    let sign_out = AnimatedButton::new(text("Afmelden").size(14))
+    let sign_out = AnimatedButton::new(text("Sign out").size(14))
         .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
         .clip_radius(theme::PILL)
         .on_press(Message::SignOutRequested)
@@ -73,10 +73,10 @@ pub fn view<'a>(
     .into();
     let remember_row: Element<'a, Message> = row![
         column![
-            text("Sessie onthouden")
+            text("Remember session")
                 .size(14)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("Snel opnieuw inloggen op dit apparaat. Je hoeft dan niet opnieuw je wachtwoord en code in te vullen.")
+            text("Sign in again quickly on this device. You do not need to enter your password and code again.")
                 .size(12)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .width(Length::Fill),
@@ -147,9 +147,9 @@ pub fn view<'a>(
     let accent_row = FlowRow::new(swatches, 18.0).line_spacing(14.0).width(Length::Fill);
     let appearance_card = card(
         column![
-            card_title("Weergave"),
-            row_title("Accentkleur"),
-            row_sub("Kleurt knoppen, selecties en de voortgangsbalk."),
+            card_title("Appearance"),
+            row_title("Accent color"),
+            row_sub("Colors buttons, selections and the progress bar."),
             container(accent_row).padding(theme::padding4(14.0, 2.0, 2.0, 2.0)),
         ]
         .spacing(0),
@@ -175,7 +175,7 @@ pub fn view<'a>(
         border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 12.0.into() },
         ..container::Style::default()
     });
-    let edit_dir = AnimatedButton::new(text("Wijzigen").size(14))
+    let edit_dir = AnimatedButton::new(text("Change").size(14))
         .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
         .clip_radius(theme::PILL)
         .on_press(Message::DirEditRequested)
@@ -223,12 +223,12 @@ pub fn view<'a>(
     let downloads_card = card(
         column![
             card_title("Downloads"),
-            row_title("Installatiemap"),
+            row_title("Install folder"),
             container(dir_row).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)),
             divider_padded(),
             column![
-                row_title("Snelheidslimiet"),
-                row_sub("Beperk de downloadsnelheid. De keuze werkt meteen."),
+                row_title("Speed limit"),
+                row_sub("Limit the download speed. The choice applies at once."),
             ]
             .spacing(0),
             segmented,
@@ -238,13 +238,13 @@ pub fn view<'a>(
 
     // -- About -------------------------------------------------------------
     let about_rows: Vec<Element<'a, Message>> = vec![
-        over_row("Versie", "0.1.0 · fase 6 (UI)"),
-        over_row("UI-toolkit", "iced 0.14 · Material 3 Dark"),
-        over_row("Steam-logica", "CLI werkt; koppelen aan de UI is de volgende stap"),
-        over_row("Deze app", "Native app met voorbeelddata"),
+        over_row("Version", "0.1.0 · phase 6 (UI)"),
+        over_row("UI toolkit", "iced 0.14 · Material 3 Dark"),
+        over_row("Steam backend", "Real connection, sign-in, library and installs"),
+        over_row("This app", "Native app with real Steam data"),
     ];
     let about_card = card(
-        column![card_title("Over"), column(about_rows).spacing(0)].spacing(0),
+        column![card_title("About"), column(about_rows).spacing(0)].spacing(0),
     );
 
     let content = container(

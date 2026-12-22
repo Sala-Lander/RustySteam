@@ -33,10 +33,10 @@ impl Filter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Filter::All => "Alles",
-            Filter::Installed => "Geïnstalleerd",
-            Filter::Downloading => "Downloaden",
-            Filter::NotInstalled => "Niet geïnstalleerd",
+            Filter::All => "All",
+            Filter::Installed => "Installed",
+            Filter::Downloading => "Downloading",
+            Filter::NotInstalled => "Not installed",
         }
     }
 
@@ -83,6 +83,8 @@ pub struct State {
     /// its fade-in.
     detail_started: Instant,
     last_detail_kind: u8,
+    /// Cached image handles for the cover/hero files the backend downloaded.
+    art: art::ArtCache,
 }
 
 impl State {
@@ -97,7 +99,12 @@ impl State {
             frozen_secs: 0.0,
             detail_started: Instant::now(),
             last_detail_kind: NO_KIND,
+            art: art::ArtCache::new(),
         }
+    }
+
+    pub fn art(&self) -> &art::ArtCache {
+        &self.art
     }
 
     pub fn game(&self, id: AppId) -> Option<&Game> {
@@ -246,11 +253,11 @@ impl State {
         let count_label = if filtered.len() == self.games.len() {
             format!("{} games", self.games.len())
         } else {
-            format!("{} van {} games", filtered.len(), self.games.len())
+            format!("{} of {} games", filtered.len(), self.games.len())
         };
 
         let head = column![
-            text("Bibliotheek")
+            text("Library")
                 .size(24)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
             text(count_label).size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
@@ -258,7 +265,7 @@ impl State {
         .spacing(3);
 
         // Search pill: text input with overlaid search icon and clear button.
-        let input = text_input("Zoeken in bibliotheek", &self.search)
+        let input = text_input("Search library", &self.search)
             .on_input(Message::SearchChanged)
             .padding(theme::padding4(14.0, 40.0, 14.0, 42.0))
             .size(14)
@@ -322,14 +329,14 @@ impl State {
         let chip_row = FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill);
 
         let list_body: Element<'_, Message> = if filtered.is_empty() {
-            let reset = AnimatedButton::new(text("Filters wissen").size(13))
+            let reset = AnimatedButton::new(text("Clear filters").size(13))
                 .padding(theme::padding4(8.0, 12.0, 8.0, 12.0))
                 .clip_radius(theme::PILL)
                 .on_press(Message::ResetFilters)
                 .style(theme::button_style::text(tokens));
             column![
                 container(icon(icons::SEARCH, 28.0, theme::color::muted)),
-                text("Geen games gevonden.").size(13).style(|t: &Theme| iced::widget::text::Style {
+                text("No games found.").size(13).style(|t: &Theme| iced::widget::text::Style {
                     color: Some(theme::color::muted(t))
                 }),
                 reset,
@@ -343,6 +350,7 @@ impl State {
                 .iter()
                 .map(|game| {
                     library_row(
+                        &self.art,
                         game,
                         self.selected == game.app_id,
                         self.paused_any(),
@@ -392,9 +400,15 @@ impl State {
                     .size(30)
                     .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
                     .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::hex(0xffffff)) }),
-                text(format!("{} · {}", game.genre, game.developer))
-                    .size(13)
-                    .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::hex(0xd2d2dc)) }),
+                text({
+                    let parts: Vec<&str> = [game.genre.as_str(), game.developer.as_str()]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    parts.join(" · ")
+                })
+                .size(13)
+                .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::hex(0xd2d2dc)) }),
             ]
             .spacing(4),
         )
@@ -403,8 +417,8 @@ impl State {
         .align_x(Alignment::Start)
         .align_y(Alignment::End)
         .padding(theme::padding4(0.0, 22.0, 18.0, 22.0));
-        let hero_image: Element<'_, Message> = match art::for_app(game.app_id) {
-            Some(game_art) => image(game_art.hero.clone())
+        let hero_image: Element<'_, Message> = match self.art.hero(game) {
+            Some(handle) => image(handle)
                 .width(Length::Fill)
                 .height(Length::Fixed(252.0))
                 .content_fit(ContentFit::Cover)
@@ -431,7 +445,7 @@ impl State {
         let launching = self.is_launching(game.app_id);
         let primary: Element<'_, Message> = if launching {
             let spinner = Spinner::new(18.0, theme::ON_SURFACE_VARIANT).track_visible(false).thickness(2.2).view();
-            AnimatedButton::new(row![spinner, text("Starten…").size(15)].spacing(8).align_y(Alignment::Center))
+            AnimatedButton::new(row![spinner, text("Starting…").size(15)].spacing(8).align_y(Alignment::Center))
                 .disabled(true)
                 .padding(theme::padding4(15.0, 26.0, 15.0, 26.0))
                 .clip_radius(theme::PILL)
@@ -439,11 +453,11 @@ impl State {
                 .into()
         } else {
             let (label, icon_bytes): (&str, &'static [u8]) = match &game.status {
-                InstallStatus::Running => ("Stoppen", icons::STOP),
-                InstallStatus::Installed { .. } => ("Spelen", icons::PLAY),
-                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } => ("Download bekijken", icons::DOWNLOADS),
-                InstallStatus::Queued => ("In wachtrij", icons::CLOCK),
-                _ => ("Installeren", icons::DOWNLOADS),
+                InstallStatus::Running => ("Stop", icons::STOP),
+                InstallStatus::Installed { .. } => ("Play", icons::PLAY),
+                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } => ("View download", icons::DOWNLOADS),
+                InstallStatus::Queued => ("Queued", icons::CLOCK),
+                _ => ("Install", icons::DOWNLOADS),
             };
             let queued = matches!(game.status, InstallStatus::Queued);
             let (fg, style_is_tonal) = if queued { (tokens.on_secondary_container(), true) } else { (tokens.on_primary(), false) };
@@ -458,7 +472,7 @@ impl State {
         let properties = AnimatedButton::new(
             row![
                 icon(icons::INFO, 18.0, move |_t| tokens.on_secondary_container()),
-                text("Eigenschappen").size(15),
+                text("Properties").size(15),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -475,7 +489,7 @@ impl State {
                 let paused = matches!(game.status, InstallStatus::Paused { .. });
                 let pct_color = if paused { theme::WARNING } else { tokens.primary() };
                 let header = row![
-                    text("Downloaden").size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text("Downloading").size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
                     theme::space(Length::Fill, Length::Shrink),
                     text(format!("{}%", progress.percent_floor()))
                         .size(15)
@@ -484,9 +498,9 @@ impl State {
                 ]
                 .align_y(Alignment::Center);
                 let (pause_label, pause_icon, fg) = if paused {
-                    ("Hervatten", icons::PLAY, tokens.on_secondary_container())
+                    ("Resume", icons::PLAY, tokens.on_secondary_container())
                 } else {
-                    ("Pauzeren", icons::PAUSE, tokens.on_secondary_container())
+                    ("Pause", icons::PAUSE, tokens.on_secondary_container())
                 };
                 let pause_btn = AnimatedButton::new(
                     row![icon(pause_icon, 18.0, move |_t| fg), text(pause_label).size(14)].spacing(8).align_y(Alignment::Center),
@@ -496,7 +510,7 @@ impl State {
                 .on_press(Message::PauseToggled(game.app_id))
                 .style(theme::button_style::tonal(tokens));
                 let cancel_btn = AnimatedButton::new(
-                    row![icon(icons::CLOSE, 18.0, |_t| theme::ERROR), text("Annuleren").size(14)].spacing(8).align_y(Alignment::Center),
+                    row![icon(icons::CLOSE, 18.0, |_t| theme::ERROR), text("Cancel").size(14)].spacing(8).align_y(Alignment::Center),
                 )
                 .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
                 .clip_radius(theme::PILL)
@@ -527,15 +541,15 @@ impl State {
         };
 
         let info_cells: Vec<Element<'_, Message>> = vec![
-            info_cell("App-ID", &game.app_id.0.to_string()),
-            info_cell("Grootte", &game.size_label),
-            info_cell("Speeltijd", &game.playtime),
-            info_cell("Laatst gespeeld", &game.last_played),
+            info_cell("App ID", &game.app_id.0.to_string()),
+            info_cell("Size", &game.size_label),
+            info_cell("Playtime", &game.playtime),
+            info_cell("Last played", &game.last_played),
         ];
         let info_row = FlowRow::new(info_cells, 10.0).line_spacing(10.0).width(Length::Fill);
         let path_cell = container(
             column![
-                text("Installatiemap").size(11).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                text("Install folder").size(11).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
                 text(show_path)
                     .size(13)
                     .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
@@ -596,13 +610,15 @@ impl State {
         if let Some(block) = dl_block {
             detail.push(container(block).padding(theme::padding4(2.0, 0.0, 0.0, 0.0)).into());
         }
-        detail.push(
-            text(game.description.clone())
-                .size(14)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .width(Length::Fill)
-                .into(),
-        );
+        if !game.description.is_empty() {
+            detail.push(
+                text(game.description.clone())
+                    .size(14)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         detail.push(info_row.into());
         detail.push(path_cell.into());
         if let Some(depots) = depots_block {

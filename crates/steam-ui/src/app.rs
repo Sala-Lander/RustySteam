@@ -44,9 +44,9 @@ impl NavDestination {
 
     pub fn label(self) -> &'static str {
         match self {
-            NavDestination::Library => "Bibliotheek",
+            NavDestination::Library => "Library",
             NavDestination::Downloads => "Downloads",
-            NavDestination::Settings => "Instellingen",
+            NavDestination::Settings => "Settings",
         }
     }
 
@@ -440,7 +440,7 @@ impl App {
         self.dialog = None;
         self.screen = ScreenKind::Main;
         self.transition = Some(Transition { started: Instant::now() });
-        self.show_snack(format!("Welkom terug, {persona}"), None);
+        self.show_snack(format!("Welcome back, {persona}"), None);
     }
 
     // -- backend events ----------------------------------------------------
@@ -491,36 +491,39 @@ impl App {
                 self.library.apply_snapshot(snapshot);
             }
             backend::Event::DownloadStarted { app_id } => {
-                self.show_snack(format!("Download gestart: {}", self.game_title(app_id)), None);
+                self.show_snack(format!("Download started: {}", self.game_title(app_id)), None);
             }
             backend::Event::Queued { app_id } => {
-                self.show_snack(format!("In wachtrij gezet: {}", self.game_title(app_id)), None);
+                self.show_snack(format!("Added to the queue: {}", self.game_title(app_id)), None);
+            }
+            backend::Event::DownloadFailed { message, .. } => {
+                self.show_snack(message, None);
             }
             backend::Event::DownloadCompleted { app_id } => {
                 self.show_snack(
-                    format!("{} is geïnstalleerd", self.game_title(app_id)),
-                    Some(("Spelen".into(), SnackAction::PlayCompleted(app_id))),
+                    format!("{} is installed", self.game_title(app_id)),
+                    Some(("Play".into(), SnackAction::PlayCompleted(app_id))),
                 );
             }
             backend::Event::DownloadCancelled { app_id, was_active } => {
                 let title = self.game_title(app_id);
                 if was_active {
-                    self.show_snack(format!("Download geannuleerd: {title}"), None);
+                    self.show_snack(format!("Download cancelled: {title}"), None);
                 } else {
-                    self.show_snack(format!("Uit wachtrij verwijderd: {title}"), None);
+                    self.show_snack(format!("Removed from the queue: {title}"), None);
                 }
             }
             backend::Event::Uninstalled { app_id } => {
-                self.show_snack(format!("{} verwijderd", self.game_title(app_id)), None);
+                self.show_snack(format!("{} removed", self.game_title(app_id)), None);
             }
             backend::Event::Launched { app_id } => {
-                self.show_snack(format!("{} gestart · veel plezier!", self.game_title(app_id)), None);
+                self.show_snack(format!("{} started · have fun!", self.game_title(app_id)), None);
             }
             backend::Event::Stopped { app_id } => {
-                self.show_snack(format!("{} gestopt", self.game_title(app_id)), None);
+                self.show_snack(format!("{} stopped", self.game_title(app_id)), None);
             }
             backend::Event::InstallDirChanged => {
-                self.show_snack("Installatiemap bijgewerkt", None);
+                self.show_snack("Install folder updated", None);
             }
             backend::Event::SignedOut => self.apply_signed_out(),
         }
@@ -866,13 +869,13 @@ impl App {
             );
         }
 
-        // User chip: avatar + name + live status ("Speelt ..." while running).
+        // User chip: avatar + name + live status ("Playing ..." while running).
         let (initial, name) = match &self.account {
             Some(account) => (account.initial(), account.persona_name.clone()),
             None => ("?".to_string(), String::new()),
         };
         let (status_text, status_color, dot_presence) = match self.library.playing() {
-            Some(game) => (format!("Speelt {}", game.name), theme::SUCCESS, self.presence),
+            Some(game) => (format!("Playing {}", game.name), theme::SUCCESS, self.presence),
             None => (self.presence.label().to_string(), theme::ON_SURFACE_VARIANT, self.presence),
         };
         let chip = AnimatedButton::new(
@@ -981,7 +984,7 @@ impl App {
             AnimatedButton::new(
                 row![
                     icon(icons::SETTINGS, 17.0, theme::color::muted),
-                    text("Profielinstellingen").size(13),
+                    text("Profile settings").size(13),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
@@ -998,7 +1001,7 @@ impl App {
             AnimatedButton::new(
                 row![
                     icon(icons::LOGOUT, 17.0, |_t| theme::ERROR),
-                    text("Afmelden").size(13).style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ERROR) }),
+                    text("Sign out").size(13).style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ERROR) }),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
@@ -1086,19 +1089,19 @@ impl App {
                     return theme::space(Length::Shrink, Length::Shrink).into();
                 };
                 let mut rows: Vec<(&'static str, String)> = vec![
-                    ("Installatiemap", self.install_dir.clone()),
-                    ("Grootte", game.size_label.clone()),
+                    ("Install folder", self.install_dir.clone()),
+                    ("Size", game.size_label.clone()),
                 ];
                 if !game.depots.is_empty() {
                     rows.push(("Depots", format!("{} · Win 64-bit", game.depots[0].id)));
                 }
                 let actions = row![
                     theme::space(Length::Fill, Length::Shrink),
-                    text_button("Annuleren", tokens, Message::DialogClose),
+                    text_button("Cancel", tokens, Message::DialogClose),
                     {
                         let fg = tokens.on_primary();
                         AnimatedButton::new(
-                            row![icon(icons::DOWNLOADS, 18.0, move |_| fg), text("Installeren").size(14)]
+                            row![icon(icons::DOWNLOADS, 18.0, move |_| fg), text("Install").size(14)]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                         )
@@ -1113,8 +1116,8 @@ impl App {
                 dialog_layout(
                     tokens,
                     None,
-                    format!("{} installeren?", game.name),
-                    "De game wordt gedownload en in de gekozen map geplaatst.".into(),
+                    format!("Install {}?", game.name),
+                    "The game is downloaded and placed in the chosen folder.".into(),
                     rows_block(rows),
                     actions.into(),
                 )
@@ -1123,16 +1126,16 @@ impl App {
                 let name = self.library.game(*id).map(|g| g.name.clone()).unwrap_or_default();
                 let actions = row![
                     theme::space(Length::Fill, Length::Shrink),
-                    text_button("Nee, doorgaan", tokens, Message::DialogClose),
-                    error_text_button("Annuleren", Message::CancelConfirm(*id)),
+                    text_button("No, continue", tokens, Message::DialogClose),
+                    error_text_button("Cancel", Message::CancelConfirm(*id)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
                 dialog_layout(
                     tokens,
                     Some((icons::WARNING, true)),
-                    "Download annuleren?".into(),
-                    format!("De download van {name} stopt en de gedownloade bestanden worden verwijderd."),
+                    "Cancel download?".into(),
+                    format!("The download of {name} stops and the downloaded files are removed."),
                     theme::space(Length::Shrink, Length::Shrink).into(),
                     actions.into(),
                 )
@@ -1145,23 +1148,23 @@ impl App {
                     .unwrap_or_default();
                 let actions = row![
                     theme::space(Length::Fill, Length::Shrink),
-                    text_button("Annuleren", tokens, Message::DialogClose),
-                    error_text_button("Afmelden", Message::SignOutConfirm),
+                    text_button("Cancel", tokens, Message::DialogClose),
+                    error_text_button("Sign out", Message::SignOutConfirm),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
                 dialog_layout(
                     tokens,
                     Some((icons::LOGOUT, false)),
-                    "Afmelden?".into(),
-                    format!("Je wordt afgemeld als {persona}. Daarna moet je opnieuw inloggen met je wachtwoord en Steam Guard."),
+                    "Sign out?".into(),
+                    format!("You are signed out as {persona}. After that you must sign in again with your password and Steam Guard."),
                     theme::space(Length::Shrink, Length::Shrink).into(),
                     actions.into(),
                 )
             }
             DialogKind::DirEdit => {
                 let field = column![
-                    text("Pad").size(12).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                    text("Path").size(12).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
                     text_input("C:\\Games", &self.dir_input)
                         .on_input(Message::DirInputChanged)
                         .on_submit(Message::DirSave)
@@ -1173,16 +1176,16 @@ impl App {
                 .spacing(6);
                 let actions = row![
                     theme::space(Length::Fill, Length::Shrink),
-                    text_button("Annuleren", tokens, Message::DialogClose),
-                    text_button("Opslaan", tokens, Message::DirSave).style(theme::button_style::filled(tokens)),
+                    text_button("Cancel", tokens, Message::DialogClose),
+                    text_button("Save", tokens, Message::DirSave).style(theme::button_style::filled(tokens)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center);
                 dialog_layout(
                     tokens,
                     None,
-                    "Installatiemap wijzigen".into(),
-                    "Kies de map waar games worden geïnstalleerd.".into(),
+                    "Change install folder".into(),
+                    "Choose the folder where games are installed.".into(),
                     field.into(),
                     actions.into(),
                 )
@@ -1199,12 +1202,12 @@ impl App {
                 };
                 let mut rows: Vec<(&'static str, String)> = vec![
                     ("Status", status_text),
-                    ("App-ID", game.app_id.0.to_string()),
-                    ("Ontwikkelaar", game.developer.clone()),
+                    ("App ID", game.app_id.0.to_string()),
+                    ("Developer", game.developer.clone()),
                     ("Genre", game.genre.clone()),
-                    ("Grootte", game.size_label.clone()),
-                    ("Speeltijd", game.playtime.clone()),
-                    ("Installatiemap", path),
+                    ("Size", game.size_label.clone()),
+                    ("Playtime", game.playtime.clone()),
+                    ("Install folder", path),
                 ];
                 if !game.depots.is_empty() {
                     let ids: Vec<String> = game.depots.iter().map(|d| d.id.to_string()).collect();
@@ -1213,15 +1216,15 @@ impl App {
                 let installed = game.status.is_installed_or_better();
                 let mut action_children: Vec<Element<'_, Message>> = Vec::new();
                 if installed {
-                    action_children.push(error_text_button("Verwijderen", Message::UninstallAsk(*id)).into());
+                    action_children.push(error_text_button("Uninstall", Message::UninstallAsk(*id)).into());
                 }
                 action_children.push(theme::space(Length::Fill, Length::Shrink).into());
-                action_children.push(text_button("Sluiten", tokens, Message::DialogClose).into());
+                action_children.push(text_button("Close", tokens, Message::DialogClose).into());
                 dialog_layout(
                     tokens,
                     None,
                     game.name.clone(),
-                    "Eigenschappen".into(),
+                    "Properties".into(),
                     rows_block(rows),
                     row(action_children).spacing(6).align_y(Alignment::Center).into(),
                 )
@@ -1230,10 +1233,10 @@ impl App {
                 let name = self.library.game(*id).map(|g| g.name.clone()).unwrap_or_default();
                 let actions = row![
                     theme::space(Length::Fill, Length::Shrink),
-                    text_button("Annuleren", tokens, Message::DialogClose),
+                    text_button("Cancel", tokens, Message::DialogClose),
                     {
                         let fg = theme::ON_ERROR_CONTAINER;
-                        AnimatedButton::new(text("Verwijderen").size(14))
+                        AnimatedButton::new(text("Uninstall").size(14))
                             .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
                             .clip_radius(theme::PILL)
                             .on_press(Message::UninstallConfirm(*id))
@@ -1250,8 +1253,8 @@ impl App {
                 dialog_layout(
                     tokens,
                     Some((icons::TRASH, true)),
-                    format!("{name} verwijderen?"),
-                    "De game wordt van je schijf gehaald. Je voortgang en instellingen blijven bewaard.".into(),
+                    format!("Uninstall {name}?"),
+                    "The game is removed from your disk. Your progress and settings are kept.".into(),
                     theme::space(Length::Shrink, Length::Shrink).into(),
                     actions.into(),
                 )

@@ -14,6 +14,16 @@ pub fn bytes_as_mb(bytes: u64) -> f32 {
     (bytes as f64 / MB) as f32
 }
 
+/// "9420" MB -> "9.2 GB"; smaller sizes stay in MB.
+pub fn size_label(bytes: u64) -> String {
+    let mb = bytes_as_mb(bytes);
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{} MB", mb.max(0.0).round() as u64)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AppId(pub u32);
 
@@ -81,15 +91,17 @@ pub struct Game {
     pub description: String,
     pub size_mb: f32,
     pub size_label: String,
-    /// "0 min", "22 uur", or "—" when never played.
+    /// "0 min", "22 hr", or "—" when never played.
     pub playtime: String,
-    /// "vandaag", "gisteren", ... or "—".
+    /// "Today", "Yesterday", "3 days ago", or "—".
     pub last_played: String,
     pub depots: Vec<DepotInfo>,
-    /// Extra explanation above the depot table (only Helltaker in the demo data).
+    /// Extra explanation above the depot table.
     pub depots_intro: Option<String>,
-    /// Base download speed in MB/s for this game.
-    pub speed_base: f32,
+    /// Local cover image, when the backend downloaded it.
+    pub cover_path: Option<String>,
+    /// Local wide hero image, when the backend downloaded it.
+    pub hero_path: Option<String>,
     pub status: InstallStatus,
 }
 
@@ -141,18 +153,18 @@ impl SpeedLimit {
 
     pub fn label(self) -> &'static str {
         match self {
-            SpeedLimit::Unlimited => "Onbeperkt",
+            SpeedLimit::Unlimited => "Unlimited",
             SpeedLimit::Ten => "10 MB/s",
             SpeedLimit::Five => "5 MB/s",
         }
     }
 
-    /// How the current download speed scales with the limit choice.
-    pub fn factor(self) -> f32 {
+    /// The cap in bytes per second; `None` means no cap.
+    pub fn bytes_per_sec(self) -> Option<u64> {
         match self {
-            SpeedLimit::Unlimited => 1.0,
-            SpeedLimit::Ten => 0.55,
-            SpeedLimit::Five => 0.3,
+            SpeedLimit::Unlimited => None,
+            SpeedLimit::Ten => Some(mb_to_bytes(10.0)),
+            SpeedLimit::Five => Some(mb_to_bytes(5.0)),
         }
     }
 }

@@ -30,9 +30,9 @@ impl Presence {
     pub fn label(self) -> &'static str {
         match self {
             Presence::Online => "Online",
-            Presence::Away => "Afwezig",
-            Presence::DoNotDisturb => "Niet storen",
-            Presence::Invisible => "Onzichtbaar",
+            Presence::Away => "Away",
+            Presence::DoNotDisturb => "Do not disturb",
+            Presence::Invisible => "Invisible",
             Presence::Offline => "Offline",
             Presence::None => "",
         }

@@ -1,7 +1,7 @@
 //! A small indeterminate arc spinner (rotating, with round caps).
 //!
 //! Used on buttons while launching/starting, in the connecting step list and
-//! on "Verbinden met Steam…". Rotation is driven by `time` in seconds, so it
+//! on "Connecting to Steam…". Rotation is driven by `time` in seconds, so it
 //! freezes automatically when the UI is not redrawing.
 
 use std::f32::consts::TAU;

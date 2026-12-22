@@ -1,17 +1,21 @@
-//! Game artwork embedded straight into the binary via `include_bytes!` so
-//! the UI never depends on files existing next to the executable at run
-//! time.
+//! Game artwork.
 //!
-//! These six JPEGs (public Steam store/library art for six real, publicly
-//! listed AppIDs) are the same assets used by the design reference (a
-//! Material 3 HTML/CSS mock-up the user supplied to pin down this phase's
-//! look). They belong to the demo games the backend serves until the real
-//! library lands; a later phase fetching real header art live from Steam's
-//! CDN replaces this lookup, the same seam `steam-backend` documents for
-//! every other piece of demo data.
+//! Real games get their cover and hero art from `steam-backend`: the
+//! backend downloads them from Steam's CDN into a local cache and puts the
+//! file paths in [`Game::cover_path`] / [`Game::hero_path`]. When the
+//! download is still running (or failed) the UI falls back to the bundled
+//! art below (`for_app`) and then to the plain placeholder.
+//!
+//! The six bundled artworks (public Steam store/library art for six real,
+//! publicly listed AppIDs) are the same assets used by the design
+//! reference. They are embedded with `include_bytes!` so the binary never
+//! depends on files next to the executable.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use iced::widget::image;
-use steam_backend::AppId;
+use steam_backend::{AppId, Game};
 
 /// One game's two pieces of art: a portrait "cover" for list
 /// rows/thumbnails, and a wide "hero" for the library detail panel's
@@ -65,8 +69,8 @@ pub fn helltaker() -> GameArt {
     art!("../../assets/art/helltaker-cover.jpg", "../../assets/art/helltaker-hero.jpg")
 }
 
-/// The art for a game, if this build bundles any: the six demo games have
-/// their own cover and hero, anything else gets the UI's plain placeholder.
+/// The bundled art for a game, if this build has any: six games have their
+/// own cover and hero, anything else has none.
 pub fn for_app(app_id: AppId) -> Option<GameArt> {
     match app_id.0 {
         1289310 => Some(helltaker()),
@@ -76,6 +80,56 @@ pub fn for_app(app_id: AppId) -> Option<GameArt> {
         413150 => Some(stardew_valley()),
         391540 => Some(undertale()),
         _ => None,
+    }
+}
+
+/// Cached handles for real art files, keyed by "path|cover/hero". iced keeps
+/// its own image cache keyed by the handle id, so the same handle must be
+/// reused on every frame; making a fresh handle each frame would never hit
+/// the decoded texture.
+#[derive(Debug, Default)]
+pub struct ArtCache {
+    files: RefCell<HashMap<String, image::Handle>>,
+    bundled: RefCell<HashMap<u32, Option<GameArt>>>,
+}
+
+impl ArtCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn file(&self, path: &str) -> image::Handle {
+        if let Some(handle) = self.files.borrow().get(path) {
+            return handle.clone();
+        }
+        let handle = image::Handle::from_path(path);
+        self.files.borrow_mut().insert(path.to_string(), handle.clone());
+        handle
+    }
+
+    fn bundled(&self, app_id: AppId) -> Option<GameArt> {
+        if let Some(found) = self.bundled.borrow().get(&app_id.0) {
+            return found.clone();
+        }
+        let found = for_app(app_id);
+        self.bundled.borrow_mut().insert(app_id.0, found.clone());
+        found
+    }
+
+    /// Cover art for a game: the downloaded cover, else the bundled cover.
+    pub fn cover(&self, game: &Game) -> Option<image::Handle> {
+        if let Some(path) = game.cover_path.as_deref() {
+            return Some(self.file(path));
+        }
+        self.bundled(game.app_id).map(|art| art.cover)
+    }
+
+    /// Hero art for a game: the downloaded hero, else the bundled hero.
+    pub fn hero(&self, game: &Game) -> Option<image::Handle> {
+        if let Some(path) = game.hero_path.as_deref() {
+            return Some(self.file(path));
+        }
+        self.bundled(game.app_id).map(|art| art.hero)
     }
 }
 

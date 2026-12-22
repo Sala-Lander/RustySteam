@@ -16,6 +16,7 @@ use steam_cm::{CmConnection, ServiceMethodError};
 use steam_session::{LogOnError, LogOnParams, LoggedOnSession};
 use tokio::sync::mpsc;
 
+use crate::library::{self, OwnedGame};
 use crate::messages::{Event, GuardKind, GuardPrompt, LoginErrorKind, LoginStep};
 use crate::model::Account;
 use crate::OFFLINE_MESSAGE;
@@ -31,17 +32,17 @@ const POLL_ATTEMPTS: u32 = 30;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const WRONG_CREDENTIALS: &str =
-    "Accountnaam of wachtwoord is onjuist. Controleer je accountnaam en wachtwoord.";
+    "Account name or password is wrong. Check your account name and password.";
 const WRONG_CREDENTIALS_EMAIL: &str =
-    "Accountnaam of wachtwoord is onjuist. Vul je accountnaam in, niet je e-mailadres.";
-const WRONG_CODE: &str = "De Steam Guard-code is onjuist. Controleer de code en probeer het opnieuw.";
-const EXPIRED_CODE: &str = "De Steam Guard-code is verlopen. Probeer het opnieuw.";
-const TOO_MANY_ATTEMPTS: &str = "Te veel pogingen. Wacht even en probeer het opnieuw.";
-const TIMED_OUT: &str = "Steam reageert niet op tijd. Probeer het opnieuw.";
-const NOT_CONFIRMED: &str = "De aanmelding is niet op tijd bevestigd. Probeer het opnieuw.";
-const EXPIRED: &str = "De aanmelding is verlopen. Probeer het opnieuw.";
-const REJECTED: &str = "Steam heeft de aanmelding geweigerd. Probeer het opnieuw.";
-const FAILED: &str = "Aanmelden is mislukt. Probeer het opnieuw.";
+    "Account name or password is wrong. Enter your account name, not your e-mail address.";
+const WRONG_CODE: &str = "The Steam Guard code is wrong. Check the code and try again.";
+const EXPIRED_CODE: &str = "The Steam Guard code has expired. Try again.";
+const TOO_MANY_ATTEMPTS: &str = "Too many attempts. Wait a moment and try again.";
+const TIMED_OUT: &str = "Steam is not responding in time. Try again.";
+const NOT_CONFIRMED: &str = "The sign-in was not confirmed in time. Try again.";
+const EXPIRED: &str = "The sign-in has expired. Try again.";
+const REJECTED: &str = "Steam refused the sign-in. Try again.";
+const FAILED: &str = "Sign-in failed. Try again.";
 
 pub type LoginFuture = Pin<Box<dyn Future<Output = LoginEnd> + Send>>;
 
@@ -74,11 +75,13 @@ pub enum LoginEnd {
         account: String,
         message: String,
     },
-    /// Signed in: the session and the in-memory relogin pieces.
+    /// Signed in: the session, the in-memory relogin pieces and the owned
+    /// games of the account.
     LoggedIn {
         session: LoggedOnSession,
         relogin: Relogin,
         account: Account,
+        owned: Vec<OwnedGame>,
     },
     /// Signing in failed. `connection` is `None` when the flow lost it.
     Failed {
@@ -203,12 +206,15 @@ async fn log_on(
         machine_name: DEVICE_NAME,
     };
     match tokio::time::timeout(CALL_TIMEOUT, LoggedOnSession::log_on(connection, params)).await {
-        Ok(Ok((session, _licenses))) => {
+        Ok(Ok((mut session, _licenses))) => {
             let steam_id = if session.steam_id != 0 {
                 session.steam_id
             } else {
                 auth_steam_id
             };
+            // The real library: the games this account owns. A failure here
+            // still leaves a signed-in session, just with an empty library.
+            let owned = library::fetch_owned(&mut session, steam_id).await.unwrap_or_default();
             LoginEnd::LoggedIn {
                 session,
                 account: Account {
@@ -220,6 +226,7 @@ async fn log_on(
                     refresh_token: tokens.refresh_token,
                     steam_id,
                 },
+                owned,
             }
         }
         Ok(Err(error)) => log_on_failed(error),

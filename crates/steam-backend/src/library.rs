@@ -1,0 +1,169 @@
+//! The real game library: the games the signed-in account owns, straight
+//! from Steam (`Player.GetOwnedGames`), combined with what is installed on
+//! disk and the cover art that is already cached.
+
+use std::collections::HashMap;
+
+use steam_protos::{CPlayerGetOwnedGamesRequest, CPlayerGetOwnedGamesResponse};
+use steam_session::{LoggedOnSession, SessionError};
+
+use crate::installed::InstalledOnDisk;
+use crate::model::{size_label, AppId, Game, InstallStatus};
+
+/// One owned game as Steam reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedGame {
+    pub app_id: u32,
+    pub name: String,
+    pub playtime_minutes: i32,
+    pub last_played_unix: u32,
+}
+
+/// Ask Steam which games this account owns. The list is sorted by name.
+pub async fn fetch_owned(session: &mut LoggedOnSession, steam_id: u64) -> Result<Vec<OwnedGame>, SessionError> {
+    let request = CPlayerGetOwnedGamesRequest {
+        steamid: Some(steam_id),
+        include_appinfo: Some(true),
+        include_played_free_games: Some(true),
+        include_free_sub: Some(false),
+        skip_unvetted_apps: Some(false),
+        language: Some("english".to_string()),
+        include_extended_appinfo: Some(true),
+        ..Default::default()
+    };
+    let response: CPlayerGetOwnedGamesResponse = session.call_service_method("Player.GetOwnedGames#1", &request).await?;
+
+    let mut owned: Vec<OwnedGame> = response
+        .games
+        .into_iter()
+        .filter_map(|game| {
+            let app_id = game.appid?;
+            if app_id <= 0 {
+                return None;
+            }
+            let name = game
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("App {app_id}"));
+            Some(OwnedGame {
+                app_id: app_id as u32,
+                name: name.trim().to_string(),
+                playtime_minutes: game.playtime_forever.unwrap_or(0),
+                last_played_unix: game.rtime_last_played.unwrap_or(0),
+            })
+        })
+        .collect();
+    owned.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.app_id.cmp(&b.app_id)));
+    owned.dedup_by_key(|game| game.app_id);
+    Ok(owned)
+}
+
+/// "0 min", "45 min", "3 hr", "3 hr 20 min", or "—" when never played.
+pub fn format_playtime(minutes: i32) -> String {
+    if minutes <= 0 {
+        return "—".to_string();
+    }
+    if minutes < 60 {
+        return format!("{minutes} min");
+    }
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if rest == 0 {
+        format!("{hours} hr")
+    } else {
+        format!("{hours} hr {rest} min")
+    }
+}
+
+/// "Today", "Yesterday", "12 days ago", or "—" when never played.
+pub fn format_last_played(unix: u32, now_unix: u64) -> String {
+    if unix == 0 {
+        return "—".to_string();
+    }
+    let then = unix as u64;
+    if then >= now_unix {
+        return "Today".to_string();
+    }
+    let days = (now_unix - then) / 86_400;
+    match days {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        days => format!("{days} days ago"),
+    }
+}
+
+/// Turn the owned list into the games the UI shows: installed games come
+/// from the files on disk, cached art paths attach the cover and hero.
+pub fn build_games(
+    owned: &[OwnedGame],
+    installed: &HashMap<u32, InstalledOnDisk>,
+    art: &HashMap<u32, (String, String)>,
+    now_unix: u64,
+) -> Vec<Game> {
+    owned
+        .iter()
+        .map(|game| {
+            let (status, label) = match installed.get(&game.app_id) {
+                Some(on_disk) => (
+                    InstallStatus::Installed {
+                        install_dir: on_disk.install_dir.clone(),
+                        size_on_disk_bytes: on_disk.size_bytes,
+                    },
+                    size_label(on_disk.size_bytes),
+                ),
+                None => (InstallStatus::NotInstalled, "—".to_string()),
+            };
+            let (cover_path, hero_path) = match art.get(&game.app_id) {
+                Some((cover, hero)) => (Some(cover.clone()), Some(hero.clone())),
+                None => (None, None),
+            };
+            Game {
+                app_id: AppId(game.app_id),
+                name: game.name.clone(),
+                kind: "Game".to_string(),
+                developer: String::new(),
+                genre: String::new(),
+                description: String::new(),
+                size_mb: 0.0,
+                size_label: label,
+                playtime: format_playtime(game.playtime_minutes),
+                last_played: format_last_played(game.last_played_unix, now_unix),
+                depots: Vec::new(),
+                depots_intro: None,
+                cover_path,
+                hero_path,
+                status,
+            }
+        })
+        .collect()
+}
+
+/// Current Unix time in seconds.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_playtime() {
+        assert_eq!(format_playtime(0), "—");
+        assert_eq!(format_playtime(45), "45 min");
+        assert_eq!(format_playtime(120), "2 hr");
+        assert_eq!(format_playtime(200), "3 hr 20 min");
+    }
+
+    #[test]
+    fn formats_last_played() {
+        let now = 1_700_000_000;
+        assert_eq!(format_last_played(0, now), "—");
+        assert_eq!(format_last_played((now - 100) as u32, now), "Today");
+        assert_eq!(format_last_played((now - 86_400 - 10) as u32, now), "Yesterday");
+        assert_eq!(format_last_played((now - 3 * 86_400) as u32, now), "3 days ago");
+    }
+}

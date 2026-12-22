@@ -15,9 +15,9 @@ use crate::widgets::wave_progress::WaveProgress;
 
 /// A rounded portrait cover image at a fixed size (a plain rounded panel
 /// when this build has no art for the game).
-pub fn cover<'a, M: 'a>(game: &Game, width: f32, height: f32) -> Element<'a, M> {
-    match art::for_app(game.app_id) {
-        Some(game_art) => image(game_art.cover.clone())
+pub fn cover<'a, M: 'a>(art_cache: &art::ArtCache, game: &Game, width: f32, height: f32) -> Element<'a, M> {
+    match art_cache.cover(game) {
+        Some(handle) => image(handle)
             .width(Length::Fixed(width))
             .height(Length::Fixed(height))
             .content_fit(ContentFit::Cover)
@@ -46,14 +46,14 @@ pub fn dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {
 /// Short status label used in chips, rows and properties.
 pub fn status_label(status: &InstallStatus) -> String {
     match status {
-        InstallStatus::NotInstalled => "Niet geïnstalleerd".into(),
-        InstallStatus::Queued => "In wachtrij".into(),
-        InstallStatus::Installing { progress } => format!("Downloaden · {}%", progress.percent_floor()),
-        InstallStatus::Paused { progress } => format!("Gepauzeerd · {}%", progress.percent_floor()),
-        InstallStatus::Installed { .. } => "Geïnstalleerd".into(),
-        InstallStatus::Launching => "Starten…".into(),
-        InstallStatus::Running => "Actief".into(),
-        InstallStatus::Failed { .. } => "Mislukt".into(),
+        InstallStatus::NotInstalled => "Not installed".into(),
+        InstallStatus::Queued => "Queued".into(),
+        InstallStatus::Installing { progress } => format!("Downloading · {}%", progress.percent_floor()),
+        InstallStatus::Paused { progress } => format!("Paused · {}%", progress.percent_floor()),
+        InstallStatus::Installed { .. } => "Installed".into(),
+        InstallStatus::Launching => "Starting…".into(),
+        InstallStatus::Running => "Running".into(),
+        InstallStatus::Failed { .. } => "Failed".into(),
     }
 }
 
@@ -112,6 +112,7 @@ pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> El
 /// status line, and a trailing mini wave (downloading) or play glyph
 /// (running). Selection moves the accent bar in with a spring pop.
 pub fn library_row<'a, M: Clone + 'a>(
+    art_cache: &art::ArtCache,
     game: &Game,
     selected: bool,
     paused: bool,
@@ -121,19 +122,19 @@ pub fn library_row<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let (subtitle, dot_color, accent_sub): (String, Color, bool) = match &game.status {
         InstallStatus::Installing { progress } => {
-            (format!("Downloaden · {}%", progress.percent_floor()), theme::OUTLINE, true)
+            (format!("Downloading · {}%", progress.percent_floor()), theme::OUTLINE, true)
         }
         InstallStatus::Paused { progress } => {
-            (format!("Gepauzeerd · {}%", progress.percent_floor()), theme::WARNING, false)
+            (format!("Paused · {}%", progress.percent_floor()), theme::WARNING, false)
         }
-        InstallStatus::Queued => ("In wachtrij".to_string(), theme::WARNING, false),
-        InstallStatus::Launching => ("Starten…".to_string(), theme::OUTLINE, true),
-        InstallStatus::Running => ("Actief".to_string(), theme::SUCCESS, true),
+        InstallStatus::Queued => ("Queued".to_string(), theme::WARNING, false),
+        InstallStatus::Launching => ("Starting…".to_string(), theme::OUTLINE, true),
+        InstallStatus::Running => ("Running".to_string(), theme::SUCCESS, true),
         InstallStatus::Installed { .. } => {
-            (format!("Geïnstalleerd · {}", game.size_label), theme::SUCCESS, false)
+            (format!("Installed · {}", game.size_label), theme::SUCCESS, false)
         }
-        InstallStatus::Failed { .. } => ("Mislukt".to_string(), theme::ERROR, false),
-        InstallStatus::NotInstalled => ("Niet geïnstalleerd".to_string(), theme::OUTLINE, false),
+        InstallStatus::Failed { .. } => ("Failed".to_string(), theme::ERROR, false),
+        InstallStatus::NotInstalled => ("Not installed".to_string(), theme::OUTLINE, false),
     };
     let sub_color = if accent_sub { tokens.primary() } else { theme::ON_SURFACE_VARIANT };
 
@@ -152,7 +153,7 @@ pub fn library_row<'a, M: Clone + 'a>(
     };
 
     let body = row![
-        cover(game, 44.0, 58.0),
+        cover(art_cache, game, 44.0, 58.0),
         column![
             text(game.name.clone()).size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
             row![

@@ -12,26 +12,36 @@
 //!   Guard code (or waits for approval in the Steam app / by e-mail), polls
 //!   for the tokens and `steam-session` sends the real logon. The refresh
 //!   token stays in memory only, for as long as the app runs;
-//! * installing, downloading, launching and stopping are still simulated on
-//!   the demo library from [`demo`] until the next blocks use real licenses,
-//!   `steam-install` and `steam-launch`.
+//! * after signing in the library comes from Steam (`Player.GetOwnedGames`),
+//!   installed games come from the manifests on disk, and cover/hero art is
+//!   downloaded into a local cache;
+//! * installing, pausing, resuming, cancelling and uninstalling are real:
+//!   `steam-content` + `steam-install` download the depots and write the
+//!   files. Launching a game is still simulated until the next block.
 //!
-//! The commands, the events and the UI stay the same while the placeholder
+//! The commands, the events and the UI stay the same while placeholder
 //! parts get their real code.
 
+mod art;
 mod connect;
-mod demo;
+mod install;
+mod installed;
+mod library;
 mod login;
 mod messages;
 mod model;
+mod paths;
 
-pub use demo::default_install_dir;
 pub use messages::*;
 pub use model::*;
+pub use paths::default_install_dir;
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use steam_auth::{AuthSession, GuardKind as AuthGuardKind};
@@ -40,26 +50,35 @@ use steam_session::LoggedOnSession;
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 
+use crate::install::{DownloadProgress, PrepareEnd};
+use crate::library::OwnedGame;
 use crate::login::{LoginEnd, LoginFuture, Relogin};
 
-/// How often an active download updates its progress.
-const TICK: Duration = Duration::from_millis(50);
-
-/// How long a launch shows "Starten…" before the game counts as running.
+/// How long a launch shows "Starting…" before the game counts as running.
 const LAUNCH_DELAY: Duration = Duration::from_millis(900);
 
 /// Friendly text shown when Steam cannot be reached.
-pub const OFFLINE_MESSAGE: &str = "Geen verbinding met Steam. Controleer je internet en probeer het opnieuw.";
+pub const OFFLINE_MESSAGE: &str = "No connection to Steam. Check your internet and try again.";
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Option<CmConnection>> + Send>>;
+type InstallFuture = Pin<Box<dyn Future<Output = InstallEnd> + Send>>;
+type ArtFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// One wake-up of the actor loop: a command, a timer, the connection attempt
-/// finishing, or the sign-in flow finishing.
+/// One artwork update from the background art download.
+type ArtMsg = (AppId, String, String);
+
+/// One wake-up of the actor loop: a command, a timer, a connection attempt,
+/// the sign-in flow, the install flow, the art job, a download progress
+/// report, or the UI going away.
 enum Step {
     Command(Option<Command>),
     Timer(Instant),
     Connected(Option<CmConnection>),
     Login(LoginEnd),
+    Install(InstallEnd),
+    Progress(Option<DownloadProgress>),
+    Art(Option<ArtMsg>),
+    ArtJob,
 }
 
 /// A sign-in that is waiting for the user to type a Steam Guard code. The
@@ -71,6 +90,41 @@ struct AwaitCode {
     account: String,
 }
 
+/// The end of one install step (preparing or downloading).
+enum InstallEnd {
+    Prepared { app_id: AppId, result: PrepareEnd },
+    Downloaded { app_id: AppId, result: install::DownloadEnd },
+}
+
+/// The install that is being prepared or downloaded right now.
+enum InstallRun {
+    Preparing { app_id: AppId, future: InstallFuture },
+    Downloading { app_id: AppId, future: InstallFuture },
+}
+
+impl InstallRun {
+    fn app_id(&self) -> AppId {
+        match self {
+            InstallRun::Preparing { app_id, .. } | InstallRun::Downloading { app_id, .. } => *app_id,
+        }
+    }
+
+    fn future_mut(&mut self) -> &mut InstallFuture {
+        match self {
+            InstallRun::Preparing { future, .. } | InstallRun::Downloading { future, .. } => future,
+        }
+    }
+}
+
+/// The install folder of a game that is starting or running (the status
+/// value alone has no room for it once the game leaves `Installed`).
+#[derive(Debug, Clone)]
+struct GameSession {
+    app_id: AppId,
+    install_dir: PathBuf,
+    size_bytes: u64,
+}
+
 /// Starts the backend actor. It runs until the UI drops the command channel.
 pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Event>) {
     let mut actor = Actor::new(events);
@@ -80,12 +134,17 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
 
     loop {
         let next = actor.next_deadline();
-        // Poll the connection attempt, the sign-in flow, the timer and the
-        // command channel together. The borrows of the actor end when the
-        // step is produced, so the handlers can use the actor again.
+        // Poll everything the actor waits on together: connection attempt,
+        // sign-in flow, install flow, art job, progress channel, timer and
+        // commands. The borrows of the actor end when the step is produced,
+        // so the handlers can use the actor again.
         let step = {
             let connect = &mut actor.connecting;
             let sign_in = &mut actor.login;
+            let install_run = &mut actor.install_run;
+            let art_rx = &mut actor.art_rx;
+            let art_task = &mut actor.art_task;
+            let progress_rx = &mut actor.progress_rx;
             let commands = &mut commands;
             async move {
                 let connection = async {
@@ -100,6 +159,25 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<LoginEnd>().await,
                     }
                 };
+                let install = async {
+                    match install_run.as_mut() {
+                        Some(run) => run.future_mut().await,
+                        None => std::future::pending::<InstallEnd>().await,
+                    }
+                };
+                let art_message = async {
+                    match art_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<ArtMsg>>().await,
+                    }
+                };
+                let art_job = async {
+                    match art_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let progress = progress_rx.recv();
                 let timer = async {
                     match next {
                         Some(deadline) => tokio::time::sleep_until(TokioInstant::from_std(deadline)).await,
@@ -109,6 +187,10 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                 tokio::select! {
                     result = connection => Step::Connected(result),
                     result = login => Step::Login(result),
+                    result = install => Step::Install(result),
+                    message = art_message => Step::Art(message),
+                    _ = art_job => Step::ArtJob,
+                    message = progress => Step::Progress(message),
                     _ = timer => Step::Timer(Instant::now()),
                     command = commands.recv() => Step::Command(command),
                 }
@@ -118,6 +200,13 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
         match step {
             Step::Connected(connection) => actor.on_connected(connection).await,
             Step::Login(end) => actor.on_login_end(end).await,
+            Step::Install(end) => actor.on_install_end(end).await,
+            Step::Art(message) => actor.on_art(message).await,
+            Step::ArtJob => {
+                actor.art_task = None;
+            }
+            Step::Progress(Some(progress)) => actor.on_progress(progress).await,
+            Step::Progress(None) => {}
             Step::Timer(now) => actor.on_timer(now).await,
             Step::Command(Some(command)) => actor.on_command(command).await,
             // The UI is gone: there is nobody left to send updates to.
@@ -149,13 +238,32 @@ struct Actor {
     completed: Vec<CompletedItem>,
     install_dir: String,
     speed_limit: SpeedLimit,
-    launching: Option<(AppId, Instant)>,
-    last_tick: Instant,
+    /// The speed cap shared with the running download (0 = no cap).
+    speed_limit_bytes: Arc<AtomicU64>,
+    /// Progress reports from the running download.
+    progress_tx: mpsc::UnboundedSender<DownloadProgress>,
+    progress_rx: mpsc::UnboundedReceiver<DownloadProgress>,
+    /// Smoothed download speed: last byte count, time and bytes per second.
+    rate: Option<(u64, Instant, f32)>,
+    last_progress_emit: Instant,
+    /// The install that is being prepared or downloaded right now.
+    install_run: Option<InstallRun>,
+    /// A pause asked for while the install is still preparing.
+    pause_after_prepare: Option<AppId>,
+    /// A cancel asked for while the install is still preparing.
+    cancel_after_prepare: Option<AppId>,
+    /// Background cover/hero downloads.
+    art_task: Option<ArtFuture>,
+    art_rx: Option<mpsc::UnboundedReceiver<ArtMsg>>,
+    /// A launch that is still starting.
+    launching: Option<(GameSession, Instant)>,
+    /// The game that is running right now (simulated until the next block).
+    running: Option<GameSession>,
 }
 
 impl Actor {
     fn new(events: mpsc::Sender<Event>) -> Self {
-        let now = Instant::now();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         Self {
             events,
             connection_state: ConnectionState::Connecting,
@@ -167,12 +275,22 @@ impl Actor {
             login: None,
             await_code: None,
             account: None,
-            games: demo::initial_games(),
+            games: Vec::new(),
             completed: Vec::new(),
             install_dir: default_install_dir(),
             speed_limit: SpeedLimit::Unlimited,
+            speed_limit_bytes: Arc::new(AtomicU64::new(0)),
+            progress_tx,
+            progress_rx,
+            rate: None,
+            last_progress_emit: Instant::now(),
+            install_run: None,
+            pause_after_prepare: None,
+            cancel_after_prepare: None,
+            art_task: None,
+            art_rx: None,
             launching: None,
-            last_tick: now,
+            running: None,
         }
     }
 
@@ -236,23 +354,16 @@ impl Actor {
             Command::CancelLogin => self.on_cancel_login().await,
             Command::SignOut => self.on_sign_out().await,
             Command::Install { app_id } => self.on_install(app_id).await,
-            Command::PauseToggle { app_id } => {
-                if self.toggle_pause(app_id) {
-                    self.last_tick = Instant::now();
-                    self.emit_library().await;
-                }
-            }
-            Command::PauseAllToggle => {
-                if self.toggle_pause_all() {
-                    self.last_tick = Instant::now();
-                    self.emit_library().await;
-                }
-            }
+            Command::PauseToggle { app_id } => self.on_pause_toggle(app_id).await,
+            Command::PauseAllToggle => self.on_pause_all().await,
             Command::CancelDownload { app_id } => self.on_cancel_download(app_id).await,
             Command::Uninstall { app_id } => self.on_uninstall(app_id).await,
             Command::Launch { app_id } => self.on_launch(app_id).await,
             Command::Stop { app_id } => self.on_stop(app_id).await,
-            Command::SetSpeedLimit(limit) => self.speed_limit = limit,
+            Command::SetSpeedLimit(limit) => {
+                self.speed_limit = limit;
+                self.speed_limit_bytes.store(limit.bytes_per_sec().unwrap_or(0), Ordering::Relaxed);
+            }
             Command::SetInstallDir(dir) => self.on_set_install_dir(dir).await,
         }
     }
@@ -368,11 +479,18 @@ impl Actor {
                 session,
                 relogin,
                 account,
+                owned,
             } => {
                 self.session = Some(session);
                 self.relogin = Some(relogin);
                 self.account = Some(account.clone());
+                self.build_library(&owned);
+                self.launching = None;
+                self.running = None;
+                self.completed.clear();
+                self.emit_library().await;
                 self.emit(Event::LoggedIn { account }).await;
+                self.start_art_job();
             }
             LoginEnd::Failed {
                 connection,
@@ -393,6 +511,64 @@ impl Actor {
         }
     }
 
+    /// Build the library from the owned games, the manifests on disk and
+    /// the cached cover art.
+    fn build_library(&mut self, owned: &[OwnedGame]) {
+        let base = PathBuf::from(&self.install_dir);
+        let on_disk = installed::scan(&base);
+        let cache = paths::art_cache_dir();
+        let mut art_hits = HashMap::new();
+        for game in owned {
+            let app_id = AppId(game.app_id);
+            if let Some(found) = art::cached(&cache, app_id) {
+                art_hits.insert(game.app_id, found);
+            }
+        }
+        self.games = library::build_games(owned, &on_disk, &art_hits, library::unix_now());
+    }
+
+    /// Download cover and hero for every game that has none yet.
+    fn start_art_job(&mut self) {
+        let missing: Vec<AppId> = self
+            .games
+            .iter()
+            .filter(|game| game.cover_path.is_none())
+            .map(|game| game.app_id)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cache = paths::art_cache_dir();
+        self.art_task = Some(Box::pin(async move {
+            let http = art::client();
+            for app_id in missing {
+                if let Some((cover, hero)) = art::fetch_art(&http, &cache, app_id).await {
+                    if tx.send((app_id, cover, hero)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+        self.art_rx = Some(rx);
+    }
+
+    async fn on_art(&mut self, message: Option<ArtMsg>) {
+        match message {
+            Some((app_id, cover, hero)) => {
+                if let Some(game) = self.game_mut(app_id) {
+                    game.cover_path = Some(cover);
+                    game.hero_path = Some(hero);
+                }
+                self.emit_library().await;
+            }
+            None => {
+                self.art_task = None;
+                self.art_rx = None;
+            }
+        }
+    }
+
     async fn on_sign_out(&mut self) {
         self.pending_login = None;
         // Dropping a running sign-in closes the connection it used. The
@@ -400,31 +576,21 @@ impl Actor {
         // ever written to disk.
         self.login = None;
         self.await_code = None;
+        // A running install stops; partial files stay on disk for next time.
+        self.install_run = None;
+        self.pause_after_prepare = None;
+        self.cancel_after_prepare = None;
+        self.art_task = None;
+        self.art_rx = None;
         self.session = None;
         self.relogin = None;
         self.account = None;
-        // A launch that was still starting is cancelled again. Running games
-        // and downloads keep their state and continue after the next sign-in,
-        // the same way the UI-only library kept them before.
-        let mut changed = false;
-        if self.launching.take().is_some() {
-            let launching_ids: Vec<AppId> = self
-                .games
-                .iter()
-                .filter(|g| g.status == InstallStatus::Launching)
-                .map(|g| g.app_id)
-                .collect();
-            for id in launching_ids {
-                let status = self.installed_status(id);
-                if let Some(game) = self.game_mut(id) {
-                    game.status = status;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.emit_library().await;
-        }
+        self.launching = None;
+        self.running = None;
+        self.rate = None;
+        self.games.clear();
+        self.completed.clear();
+        self.emit_library().await;
         self.emit(Event::SignedOut).await;
         if self.connection.is_none() {
             // The signed-on connection went away with the session. Open a
@@ -433,7 +599,7 @@ impl Actor {
         }
     }
 
-    // -- library / downloads / launch (placeholder until blocks 3 and 4) ---
+    // -- library / installs / launch ----------------------------------------
 
     async fn on_install(&mut self, id: AppId) {
         let Some(game) = self.game(id) else {
@@ -442,21 +608,268 @@ impl Actor {
         if game.status.is_installed_or_better() || game.status.is_downloading() || game.status == InstallStatus::Queued {
             return;
         }
-        let has_active = self.games.iter().any(|g| g.status.is_downloading());
+        let has_active = self.games.iter().any(|game| game.status.is_downloading());
         if has_active {
             if let Some(game) = self.game_mut(id) {
                 game.status = InstallStatus::Queued;
             }
             self.emit_library().await;
             self.emit(Event::Queued { app_id: id }).await;
-        } else {
-            let progress = self.fresh_progress(id);
-            if let Some(game) = self.game_mut(id) {
-                game.status = InstallStatus::Installing { progress };
-            }
-            self.last_tick = Instant::now();
-            self.emit_library().await;
+        } else if self.start_install(id).await {
             self.emit(Event::DownloadStarted { app_id: id }).await;
+        }
+    }
+
+    /// Start (or resume) the install of a game: ask Steam for the plan in
+    /// the background. Returns false when it could not start at all.
+    async fn start_install(&mut self, id: AppId) -> bool {
+        let Some(name) = self.game(id).map(|game| game.name.clone()) else {
+            return false;
+        };
+        let Some(session) = self.session.take() else {
+            // Not signed in / session lost.
+            self.fail_install(id, "No connection to Steam. Sign in again and try again.".to_string()).await;
+            return false;
+        };
+        let fresh = !matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installing { .. }));
+        if let Some(game) = self.game_mut(id) {
+            if fresh {
+                game.status = InstallStatus::Installing {
+                    progress: Progress {
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        bytes_per_sec: 0,
+                    },
+                };
+            }
+        }
+        self.rate = None;
+        self.last_progress_emit = Instant::now();
+        self.emit_library().await;
+
+        let base_dir = PathBuf::from(&self.install_dir);
+        let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        let prepare = install::prepare(session, id, name, base_dir, steam_id);
+        let future: InstallFuture = Box::pin(async move {
+            InstallEnd::Prepared {
+                app_id: id,
+                result: prepare.await,
+            }
+        });
+        self.install_run = Some(InstallRun::Preparing { app_id: id, future });
+        true
+    }
+
+    async fn on_install_end(&mut self, end: InstallEnd) {
+        match end {
+            InstallEnd::Prepared { app_id, result } => {
+                self.install_run = None;
+                match result {
+                    PrepareEnd::Ready { session, plan } => {
+                        self.session = Some(session);
+                        let game_dir = plan.install_dir.clone();
+                        let total_bytes = plan.total_bytes;
+                        if let Some(game) = self.game_mut(app_id) {
+                            game.depots = plan.depots_info.clone();
+                            if let InstallStatus::Installing { progress } = &mut game.status {
+                                progress.bytes_done = 0;
+                                progress.bytes_total = total_bytes;
+                                progress.bytes_per_sec = 0;
+                            }
+                        }
+                        if self.cancel_after_prepare == Some(app_id) {
+                            self.cancel_after_prepare = None;
+                            self.pause_after_prepare = None;
+                            self.remove_partial(app_id, Some(&game_dir)).await;
+                            return;
+                        }
+                        self.emit_library().await;
+                        if self.pause_after_prepare == Some(app_id) {
+                            self.pause_after_prepare = None;
+                            if let Some(game) = self.game_mut(app_id) {
+                                if let InstallStatus::Installing { progress } = &game.status {
+                                    game.status = InstallStatus::Paused {
+                                        progress: progress.clone(),
+                                    };
+                                }
+                            }
+                            self.emit_library().await;
+                            return;
+                        }
+                        let download = install::download(plan, self.progress_tx.clone(), self.speed_limit_bytes.clone());
+                        let future: InstallFuture = Box::pin(async move {
+                            InstallEnd::Downloaded {
+                                app_id,
+                                result: download.await,
+                            }
+                        });
+                        self.install_run = Some(InstallRun::Downloading { app_id, future });
+                    }
+                    PrepareEnd::Failed { session, message } => {
+                        self.session = session;
+                        self.cancel_after_prepare = None;
+                        self.pause_after_prepare = None;
+                        self.fail_install(app_id, message).await;
+                    }
+                }
+            }
+            InstallEnd::Downloaded { app_id, result } => {
+                self.install_run = None;
+                match result {
+                    install::DownloadEnd::Done { install_dir, size_bytes } => {
+                        self.finish_install(app_id, install_dir, size_bytes).await;
+                    }
+                    install::DownloadEnd::Failed { message } => {
+                        self.fail_install(app_id, message).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn on_progress(&mut self, progress: DownloadProgress) {
+        let active = matches!(
+            &self.install_run,
+            Some(InstallRun::Downloading { app_id, .. }) if app_id.0 == progress.app_id
+        );
+        if !active {
+            return;
+        }
+        let now = Instant::now();
+        let bytes = progress.bytes;
+        let rate = match self.rate {
+            Some((last_bytes, last_time, smoothed)) if bytes >= last_bytes => {
+                let dt = now.saturating_duration_since(last_time).as_secs_f32().max(0.001);
+                let instant = (bytes - last_bytes) as f32 / dt;
+                smoothed * 0.65 + instant * 0.35
+            }
+            _ => 0.0,
+        };
+        self.rate = Some((bytes, now, rate));
+        if let Some(game) = self.game_mut(AppId(progress.app_id)) {
+            if let InstallStatus::Installing { progress: shown } = &mut game.status {
+                shown.bytes_total = progress.total.max(bytes);
+                shown.bytes_done = bytes;
+                shown.bytes_per_sec = rate.max(0.0) as u64;
+            }
+        }
+        if now.saturating_duration_since(self.last_progress_emit) >= Duration::from_millis(120) {
+            self.last_progress_emit = now;
+            self.emit_library().await;
+        }
+    }
+
+    async fn finish_install(&mut self, app_id: AppId, install_dir: PathBuf, size_bytes: u64) {
+        self.rate = None;
+        let label = size_label(size_bytes);
+        let mut completed = None;
+        if let Some(game) = self.game_mut(app_id) {
+            game.status = InstallStatus::Installed {
+                install_dir,
+                size_on_disk_bytes: size_bytes,
+            };
+            game.size_mb = bytes_as_mb(size_bytes);
+            game.size_label = label.clone();
+            game.last_played = "Today".to_string();
+            completed = Some(CompletedItem {
+                title: game.name.clone(),
+                size_label: label,
+            });
+        }
+        if let Some(item) = completed {
+            self.completed.insert(0, item);
+        }
+        self.emit_library().await;
+        self.emit(Event::DownloadCompleted { app_id }).await;
+        self.promote_next().await;
+    }
+
+    async fn fail_install(&mut self, app_id: AppId, message: String) {
+        self.rate = None;
+        if let Some(game) = self.game_mut(app_id) {
+            game.status = InstallStatus::Failed { message: message.clone() };
+        }
+        self.emit_library().await;
+        self.emit(Event::DownloadFailed { app_id, message }).await;
+        self.promote_next().await;
+    }
+
+    /// Start the first queued game when nothing is downloading.
+    async fn promote_next(&mut self) {
+        if self.install_run.is_some() || self.games.iter().any(|game| game.status.is_downloading()) {
+            return;
+        }
+        let Some(id) = self.games.iter().find(|game| game.status == InstallStatus::Queued).map(|game| game.app_id) else {
+            return;
+        };
+        if Box::pin(self.start_install(id)).await {
+            self.emit(Event::DownloadStarted { app_id: id }).await;
+        }
+    }
+
+    async fn on_pause_toggle(&mut self, id: AppId) {
+        let Some(game) = self.game(id) else {
+            return;
+        };
+        match &game.status {
+            InstallStatus::Installing { .. } => {
+                let preparing = matches!(&self.install_run, Some(run) if run.app_id() == id && matches!(run, InstallRun::Preparing { .. }));
+                if preparing {
+                    // The plan is still being fetched: pause as soon as it is ready.
+                    self.pause_after_prepare = Some(id);
+                    return;
+                }
+                if matches!(&self.install_run, Some(run) if run.app_id() == id) {
+                    // Dropping the future stops the download. Files already
+                    // written stay on disk and are reused on resume.
+                    self.install_run = None;
+                }
+                if let Some(game) = self.game_mut(id) {
+                    if let InstallStatus::Installing { progress } = &game.status {
+                        game.status = InstallStatus::Paused {
+                            progress: progress.clone(),
+                        };
+                    }
+                }
+                self.rate = None;
+                self.emit_library().await;
+            }
+            InstallStatus::Paused { progress } => {
+                // Resume: only when nothing else is running.
+                if self.install_run.is_some() || self.games.iter().any(|other| other.status.is_downloading() && other.app_id != id) {
+                    return;
+                }
+                let progress = progress.clone();
+                if let Some(game) = self.game_mut(id) {
+                    game.status = InstallStatus::Installing { progress };
+                }
+                self.start_install(id).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_pause_all(&mut self) {
+        let installing: Vec<AppId> = self
+            .games
+            .iter()
+            .filter(|game| matches!(game.status, InstallStatus::Installing { .. }))
+            .map(|game| game.app_id)
+            .collect();
+        if !installing.is_empty() {
+            for id in installing {
+                // Boxed: `on_pause_all` and `on_pause_toggle` call each other.
+                Box::pin(self.on_pause_toggle(id)).await;
+            }
+            return;
+        }
+        if let Some(id) = self
+            .games
+            .iter()
+            .find(|game| matches!(game.status, InstallStatus::Paused { .. }))
+            .map(|game| game.app_id)
+        {
+            Box::pin(self.on_pause_toggle(id)).await;
         }
     }
 
@@ -464,19 +877,48 @@ impl Actor {
         let Some(game) = self.game(id) else {
             return;
         };
-        let was_active = game.status.is_downloading();
-        if !(was_active || game.status == InstallStatus::Queued) {
-            return;
+        match &game.status {
+            InstallStatus::Queued => {
+                if let Some(game) = self.game_mut(id) {
+                    game.status = InstallStatus::NotInstalled;
+                }
+                self.emit_library().await;
+                self.emit(Event::DownloadCancelled { app_id: id, was_active: false }).await;
+            }
+            InstallStatus::Paused { .. } => {
+                self.remove_partial(id, None).await;
+            }
+            InstallStatus::Installing { .. } => {
+                let preparing = matches!(&self.install_run, Some(run) if run.app_id() == id && matches!(run, InstallRun::Preparing { .. }));
+                if preparing {
+                    // Wait for the plan to come back, then remove everything.
+                    self.cancel_after_prepare = Some(id);
+                    return;
+                }
+                let game_dir = self.game(id).map(|game| PathBuf::from(&self.install_dir).join(installed::game_dir_name(&game.name, id.0)));
+                if matches!(&self.install_run, Some(run) if run.app_id() == id) {
+                    self.install_run = None;
+                }
+                self.remove_partial(id, game_dir.as_deref()).await;
+            }
+            _ => {}
         }
+    }
+
+    /// Remove a cancelled or paused-download folder and its manifest.
+    async fn remove_partial(&mut self, id: AppId, game_dir: Option<&Path>) {
+        self.rate = None;
+        let base = PathBuf::from(&self.install_dir);
+        let fallback = self.game(id).map(|game| base.join(installed::game_dir_name(&game.name, id.0)));
+        let dir = game_dir.map(Path::to_path_buf).or(fallback);
+        let _ = installed::remove_install(&base, id.0, dir.as_deref());
         if let Some(game) = self.game_mut(id) {
             game.status = InstallStatus::NotInstalled;
-        }
-        if was_active {
-            self.promote_next();
-            self.last_tick = Instant::now();
+            game.size_label = "—".to_string();
         }
         self.emit_library().await;
-        self.emit(Event::DownloadCancelled { app_id: id, was_active }).await;
+        self.emit(Event::DownloadCancelled { app_id: id, was_active: true }).await;
+        self.promote_next().await;
     }
 
     async fn on_uninstall(&mut self, id: AppId) {
@@ -486,11 +928,22 @@ impl Actor {
         if !game.status.is_installed_or_better() {
             return;
         }
-        if self.launching.map(|(launching, _)| launching) == Some(id) {
+        let base = PathBuf::from(&self.install_dir);
+        let dir = match &game.status {
+            InstallStatus::Installed { install_dir, .. } => Some(install_dir.clone()),
+            _ => self.launching.as_ref().map(|(session, _)| session.install_dir.clone()),
+        };
+        if self.launching.as_ref().map(|(session, _)| session.app_id) == Some(id) {
             self.launching = None;
         }
+        if self.running.as_ref().map(|session| session.app_id) == Some(id) {
+            self.running = None;
+        }
+        let _ = installed::remove_install(&base, id.0, dir.as_deref());
         if let Some(game) = self.game_mut(id) {
             game.status = InstallStatus::NotInstalled;
+            game.size_label = "—".to_string();
+            game.size_mb = 0.0;
         }
         self.emit_library().await;
         self.emit(Event::Uninstalled { app_id: id }).await;
@@ -503,31 +956,58 @@ impl Actor {
         let Some(game) = self.game(id) else {
             return;
         };
-        if !matches!(game.status, InstallStatus::Installed { .. }) {
+        let InstallStatus::Installed {
+            install_dir,
+            size_on_disk_bytes,
+        } = &game.status
+        else {
             return;
-        }
+        };
+        let session = GameSession {
+            app_id: id,
+            install_dir: install_dir.clone(),
+            size_bytes: *size_on_disk_bytes,
+        };
         if let Some(game) = self.game_mut(id) {
             game.status = InstallStatus::Launching;
         }
-        self.launching = Some((id, Instant::now() + LAUNCH_DELAY));
+        self.launching = Some((session, Instant::now() + LAUNCH_DELAY));
         self.emit_library().await;
     }
 
     async fn on_stop(&mut self, id: AppId) {
-        let launch_pending = self.launching.map(|(launching, _)| launching) == Some(id);
-        let is_running = self.game(id).map(|g| g.status == InstallStatus::Running).unwrap_or(false);
-        if !launch_pending && !is_running {
-            return;
+        if let Some((session, _)) = &self.launching {
+            if session.app_id == id {
+                let session = session.clone();
+                self.launching = None;
+                self.restore_installed(session);
+                self.emit_library().await;
+                self.emit(Event::Stopped { app_id: id }).await;
+                return;
+            }
         }
-        if launch_pending {
-            self.launching = None;
+        if let Some(session) = &self.running {
+            if session.app_id == id {
+                let session = session.clone();
+                self.running = None;
+                self.restore_installed(session);
+                self.emit_library().await;
+                self.emit(Event::Stopped { app_id: id }).await;
+            }
         }
-        let status = self.installed_status(id);
-        if let Some(game) = self.game_mut(id) {
-            game.status = status;
+    }
+
+    fn restore_installed(&mut self, session: GameSession) {
+        if let Some(game) = self.game_mut(session.app_id) {
+            game.status = InstallStatus::Installed {
+                install_dir: session.install_dir,
+                size_on_disk_bytes: session.size_bytes,
+            };
+            game.last_played = "Today".to_string();
+            if game.playtime == "—" {
+                game.playtime = "0 min".to_string();
+            }
         }
-        self.emit_library().await;
-        self.emit(Event::Stopped { app_id: id }).await;
     }
 
     async fn on_set_install_dir(&mut self, dir: String) {
@@ -536,10 +1016,25 @@ impl Actor {
             return;
         }
         self.install_dir = dir.clone();
-        let path = PathBuf::from(&dir);
+        // The manifests in the new folder are the truth for installed games.
+        let found = installed::scan(Path::new(&dir));
         for game in &mut self.games {
-            if let InstallStatus::Installed { install_dir, .. } = &mut game.status {
-                *install_dir = path.clone();
+            if matches!(game.status, InstallStatus::Installed { .. } | InstallStatus::NotInstalled) {
+                match found.get(&game.app_id.0) {
+                    Some(on_disk) => {
+                        game.status = InstallStatus::Installed {
+                            install_dir: on_disk.install_dir.clone(),
+                            size_on_disk_bytes: on_disk.size_bytes,
+                        };
+                        game.size_label = size_label(on_disk.size_bytes);
+                        game.size_mb = bytes_as_mb(on_disk.size_bytes);
+                    }
+                    None => {
+                        game.status = InstallStatus::NotInstalled;
+                        game.size_label = "—".to_string();
+                        game.size_mb = 0.0;
+                    }
+                }
             }
         }
         self.emit_library().await;
@@ -548,192 +1043,59 @@ impl Actor {
 
     // -- timers -------------------------------------------------------------
 
-    /// The next moment the actor has to wake up for, if any: a download
-    /// tick or a launch finishing. When there is nothing to do the actor
-    /// sleeps until the next command arrives.
+    /// The next moment the actor has to wake up for, if any: a launch
+    /// finishing. When there is nothing to do the actor sleeps until the
+    /// next command, event or progress report arrives.
     fn next_deadline(&self) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
-        let mut consider = |at: Instant| {
-            next = Some(match next {
-                Some(current) => current.min(at),
-                None => at,
-            });
-        };
-        // Downloads and launches only move while signed in, exactly like
-        // the UI-only library did (an idle sign-in screen starts no work).
         if self.account.is_some() {
-            if self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. })) {
-                consider(self.last_tick + TICK);
-            }
-            if let Some((_, at)) = self.launching {
-                consider(at);
+            if let Some((_, at)) = &self.launching {
+                return Some(*at);
             }
         }
-        next
+        None
     }
 
     async fn on_timer(&mut self, now: Instant) {
-        self.tick_games(now).await;
         self.tick_launch(now).await;
-    }
-
-    async fn tick_games(&mut self, now: Instant) {
-        if self.account.is_none() {
-            return;
-        }
-        let installing = self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }));
-        if !installing {
-            return;
-        }
-        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.15);
-        self.last_tick = now;
-
-        let factor = self.speed_limit.factor();
-        let mut finished: Option<AppId> = None;
-        for game in &mut self.games {
-            let speed = mb_to_bytes(game.speed_base * factor);
-            if let InstallStatus::Installing { progress } = &mut game.status {
-                progress.bytes_per_sec = speed;
-                let add = (speed as f64 * dt as f64) as u64;
-                progress.bytes_done = progress.bytes_done.saturating_add(add).min(progress.bytes_total);
-                if progress.bytes_done >= progress.bytes_total {
-                    progress.bytes_done = progress.bytes_total;
-                    finished = Some(game.app_id);
-                }
-            }
-        }
-        if let Some(id) = finished {
-            self.finish_download(id);
-            self.emit_library().await;
-            self.emit(Event::DownloadCompleted { app_id: id }).await;
-        } else {
-            self.emit_library().await;
-        }
     }
 
     async fn tick_launch(&mut self, now: Instant) {
         if self.account.is_none() {
             return;
         }
-        let Some((id, at)) = self.launching else {
+        let Some((_, at)) = &self.launching else {
             return;
         };
-        if now < at {
+        if now < *at {
             return;
         }
-        self.launching = None;
+        let Some((session, _)) = self.launching.take() else {
+            return;
+        };
         // Only one game runs at a time.
-        let running: Vec<AppId> = self.games.iter().filter(|g| g.is_playing()).map(|g| g.app_id).collect();
-        for running_id in running {
-            let status = self.installed_status(running_id);
-            if let Some(game) = self.game_mut(running_id) {
-                game.status = status;
-            }
+        if let Some(previous) = self.running.take() {
+            self.restore_installed(previous);
         }
-        if let Some(game) = self.game_mut(id) {
+        if let Some(game) = self.game_mut(session.app_id) {
             game.status = InstallStatus::Running;
-            game.last_played = "vandaag".into();
+            game.last_played = "Today".to_string();
             if game.playtime == "—" {
-                game.playtime = "0 min".into();
+                game.playtime = "0 min".to_string();
             }
         }
+        let id = session.app_id;
+        self.running = Some(session);
         self.emit_library().await;
         self.emit(Event::Launched { app_id: id }).await;
     }
 
-    // -- library helpers ----------------------------------------------------
+    // -- helpers ------------------------------------------------------------
 
     fn game(&self, id: AppId) -> Option<&Game> {
-        self.games.iter().find(|g| g.app_id == id)
+        self.games.iter().find(|game| game.app_id == id)
     }
 
     fn game_mut(&mut self, id: AppId) -> Option<&mut Game> {
-        self.games.iter_mut().find(|g| g.app_id == id)
-    }
-
-    fn fresh_progress(&self, id: AppId) -> Progress {
-        match self.game(id) {
-            Some(game) => Progress {
-                bytes_done: 0,
-                bytes_total: mb_to_bytes(game.size_mb),
-                bytes_per_sec: mb_to_bytes(game.speed_base * self.speed_limit.factor()),
-            },
-            None => Progress { bytes_done: 1, bytes_total: 1, bytes_per_sec: 0 },
-        }
-    }
-
-    fn installed_status(&self, id: AppId) -> InstallStatus {
-        match self.game(id) {
-            Some(game) => InstallStatus::Installed {
-                install_dir: PathBuf::from(&self.install_dir),
-                size_on_disk_bytes: mb_to_bytes(game.size_mb),
-            },
-            None => InstallStatus::NotInstalled,
-        }
-    }
-
-    fn promote_next(&mut self) {
-        if self.games.iter().any(|g| g.status.is_downloading()) {
-            return;
-        }
-        let Some(id) = self.games.iter().find(|g| g.status == InstallStatus::Queued).map(|g| g.app_id) else {
-            return;
-        };
-        let progress = self.fresh_progress(id);
-        if let Some(game) = self.game_mut(id) {
-            game.status = InstallStatus::Installing { progress };
-        }
-    }
-
-    fn finish_download(&mut self, id: AppId) {
-        let status = self.installed_status(id);
-        if let Some(game) = self.game_mut(id) {
-            if game.playtime == "—" {
-                game.playtime = "0 min".into();
-            }
-            game.last_played = "vandaag".into();
-            game.status = status;
-            let item = CompletedItem { title: game.name.clone(), size_label: game.size_label.clone() };
-            self.completed.insert(0, item);
-        }
-        self.promote_next();
-    }
-
-    fn toggle_pause(&mut self, id: AppId) -> bool {
-        let Some(game) = self.game_mut(id) else {
-            return false;
-        };
-        match &game.status {
-            InstallStatus::Installing { progress } => {
-                game.status = InstallStatus::Paused { progress: progress.clone() };
-                true
-            }
-            InstallStatus::Paused { progress } => {
-                game.status = InstallStatus::Installing { progress: progress.clone() };
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn toggle_pause_all(&mut self) -> bool {
-        let any_installing = self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }));
-        let mut changed = false;
-        if any_installing {
-            for game in &mut self.games {
-                if let InstallStatus::Installing { progress } = &game.status {
-                    game.status = InstallStatus::Paused { progress: progress.clone() };
-                    changed = true;
-                }
-            }
-        } else {
-            for game in &mut self.games {
-                if let InstallStatus::Paused { progress } = &game.status {
-                    game.status = InstallStatus::Installing { progress: progress.clone() };
-                    changed = true;
-                }
-            }
-        }
-        changed
+        self.games.iter_mut().find(|game| game.app_id == id)
     }
 }

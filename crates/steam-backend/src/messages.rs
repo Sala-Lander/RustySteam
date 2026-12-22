@@ -59,7 +59,7 @@ pub enum GuardPrompt {
 }
 
 /// Which kind of problem stopped a sign-in attempt. The `message` on the
-/// event is always a friendly Dutch text ready for the UI.
+/// event is always a friendly English text ready for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginErrorKind {
     Credentials,
@@ -89,6 +89,8 @@ pub enum Event {
     DownloadStarted { app_id: AppId },
     /// The download was put in the queue behind another one.
     Queued { app_id: AppId },
+    /// The install or download failed; `message` is ready to show to the user.
+    DownloadFailed { app_id: AppId, message: String },
     DownloadCompleted { app_id: AppId },
     /// An active download was cancelled (`was_active`) or a queued game was
     /// removed from the queue.

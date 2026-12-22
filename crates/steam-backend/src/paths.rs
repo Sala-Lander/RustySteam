@@ -1,0 +1,39 @@
+//! Where the backend keeps things on disk: the default game folder and the
+//! folder for downloaded cover art.
+
+use std::path::PathBuf;
+
+/// Default install folder: the user's Downloads folder, or C:\Games when no
+/// home folder can be found.
+pub fn default_install_dir() -> String {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = profile.trim().trim_end_matches(['\\', '/']);
+        if !profile.is_empty() {
+            return format!("{profile}\\Downloads\\Games");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim().trim_end_matches('/');
+        if !home.is_empty() {
+            return format!("{home}/Downloads/Games");
+        }
+    }
+    "C:\\Games".to_string()
+}
+
+/// Cache folder for cover and hero images: `%LOCALAPPDATA%\RustySteam\art`
+/// on Windows, `~/.cache/RustySteam/art` elsewhere.
+pub fn art_cache_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("RustySteam").join("art")
+}
