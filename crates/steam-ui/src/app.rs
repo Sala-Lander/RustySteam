@@ -135,6 +135,8 @@ pub struct App {
     profile: Option<ProfileState>,
     dialog: Option<DialogState>,
     snack: Option<Snack>,
+    /// The game whose store details were last requested.
+    details_for: Option<AppId>,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +193,7 @@ impl App {
             profile: None,
             dialog: None,
             snack: None,
+            details_for: None,
         };
 
         let capture_window_id = iced::window::oldest().map(|id| {
@@ -432,6 +435,7 @@ impl App {
 
     fn finish_login(&mut self, account: Account, remember: bool) {
         self.remember_me = remember;
+        self.details_for = None;
         let persona = account.persona_name.clone();
         self.account = Some(account);
         self.nav = NavDestination::Library;
@@ -451,6 +455,17 @@ impl App {
                 self.show_snack(steam_backend::OFFLINE_MESSAGE, None);
             }
             backend::Event::Connection(_) => {}
+            backend::Event::ResumingSession => {
+                if self.screen == ScreenKind::Login {
+                    if let Some(state) = self.login.as_mut() {
+                        state.on_resuming();
+                    }
+                }
+            }
+            backend::Event::SessionSaveFailed => {
+                self.remember_me = false;
+                self.show_snack("Could not save the session. Check access to your AppData folder.", None);
+            }
             backend::Event::LoginStep(step) => {
                 if self.screen == ScreenKind::Login {
                     if let Some(state) = self.login.as_mut() {
@@ -465,12 +480,14 @@ impl App {
                     }
                 }
             }
-            backend::Event::LoggedIn { account } => {
+            backend::Event::LoggedIn { account, remember } => {
                 if self.screen == ScreenKind::Login {
-                    let outcome = self.login.as_mut().map(|state| state.on_logged_in(account));
-                    if let Some(login::Outcome::LoggedIn { account, remember }) = outcome {
-                        self.finish_login(account, remember);
+                    // The backend knows whether the session is saved (it also
+                    // signs in with a saved token before the form exists).
+                    if let Some(state) = self.login.as_mut() {
+                        let _ = state.on_logged_in(account.clone());
                     }
+                    self.finish_login(account, remember);
                 }
             }
             backend::Event::LoginFailed { kind, message } => {
@@ -489,6 +506,7 @@ impl App {
             backend::Event::Library(snapshot) => {
                 self.install_dir = snapshot.install_dir.clone();
                 self.library.apply_snapshot(snapshot);
+                self.request_details_for_selected();
             }
             backend::Event::DownloadStarted { app_id } => {
                 self.show_snack(format!("Download started: {}", self.game_title(app_id)), None);
@@ -532,6 +550,20 @@ impl App {
         }
     }
 
+    /// Ask the backend for the developer, genre and description of the game
+    /// that is selected now (once per game).
+    fn request_details_for_selected(&mut self) {
+        let Some(game) = self.library.selected() else {
+            return;
+        };
+        if game.developer.is_empty() && game.genre.is_empty() && game.description.is_empty() {
+            if self.details_for != Some(game.app_id) {
+                self.details_for = Some(game.app_id);
+                self.backend.send(Command::RequestDetails { app_id: game.app_id });
+            }
+        }
+    }
+
     fn game_title(&self, id: AppId) -> String {
         self.library.game(id).map(|g| g.name.clone()).unwrap_or_default()
     }
@@ -541,6 +573,7 @@ impl App {
     fn apply_signed_out(&mut self) {
         let persona = self.account.as_ref().map(|a| a.persona_name.clone()).unwrap_or_default();
         self.remember_me = false;
+        self.details_for = None;
         self.account = None;
         self.presence = Presence::Online;
         self.dialog = None;
@@ -560,6 +593,10 @@ impl App {
             library::Message::PauseToggled(id) => self.backend.send(Command::PauseToggle { app_id: id }),
             library::Message::CancelRequested(id) => self.open_dialog(DialogKind::CancelDownload(id)),
             library::Message::PropertiesRequested(id) => self.open_dialog(DialogKind::Properties(id)),
+            library::Message::GameSelected(id) => {
+                self.library.update(library::Message::GameSelected(id));
+                self.request_details_for_selected();
+            }
             other => self.library.update(other),
         }
     }
@@ -595,6 +632,7 @@ impl App {
         match msg {
             settings::Message::RememberToggled(value) => {
                 self.remember_me = value;
+                self.backend.send(Command::SetRememberSession(value));
             }
             settings::Message::SignOutRequested => {
                 self.close_profile();
@@ -1206,12 +1244,16 @@ impl App {
                 let mut rows: Vec<(&'static str, String)> = vec![
                     ("Status", status_text),
                     ("App ID", game.app_id.0.to_string()),
-                    ("Developer", game.developer.clone()),
-                    ("Genre", game.genre.clone()),
-                    ("Size", game.size_label.clone()),
-                    ("Playtime", game.playtime.clone()),
-                    ("Install folder", path),
                 ];
+                if !game.developer.is_empty() {
+                    rows.push(("Developer", game.developer.clone()));
+                }
+                if !game.genre.is_empty() {
+                    rows.push(("Genre", game.genre.clone()));
+                }
+                rows.push(("Size", game.size_label.clone()));
+                rows.push(("Playtime", game.playtime.clone()));
+                rows.push(("Install folder", path));
                 if !game.depots.is_empty() {
                     let ids: Vec<String> = game.depots.iter().map(|d| d.id.to_string()).collect();
                     rows.push(("Depots", ids.join(", ")));

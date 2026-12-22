@@ -177,6 +177,7 @@ impl State {
                     return Outcome::Command(Command::Login {
                         account: self.user.clone(),
                         password: self.password.clone(),
+                        remember: self.remember,
                     });
                 }
             }
@@ -223,6 +224,13 @@ impl State {
         if index >= connect.active {
             connect.active = index;
         }
+    }
+
+    /// The backend found a saved session and signs in with its token:
+    /// show the connecting checklist straight away.
+    pub fn on_resuming(&mut self) {
+        self.remember = true;
+        self.begin_connect(0);
     }
 
     /// Steam wants a Steam Guard code: show the code form.

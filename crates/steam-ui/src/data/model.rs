@@ -27,6 +27,18 @@ pub fn fmt_bytes_mb(bytes: u64) -> String {
     fmt_mb(bytes_as_mb(bytes))
 }
 
+/// Human disk size: "512 MB", "214 GB", "1.0 TB".
+pub fn fmt_disk_bytes(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 * 1024.0 {
+        format!("{:.1} TB", mb / (1024.0 * 1024.0))
+    } else if mb >= 1024.0 {
+        format!("{:.0} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb.max(0.0))
+    }
+}
+
 /// The metrics line under a download bar, e.g.
 /// "8.4 GB of 9.2 GB · 126.7 MB/s · 6 s left".
 pub fn metrics_text(progress: &Progress, size_label: &str, paused: bool) -> String {

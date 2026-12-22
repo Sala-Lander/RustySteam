@@ -248,7 +248,30 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
     }
 
     // -- disk-space meter (plain bar, no wave) -----------------------------
-    let used = 0.767_f32;
+    let total = state.disk_total_bytes();
+    let used = if total > 0 {
+        (state.disk_used_bytes() as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let free_text = if total > 0 {
+        format!(
+            "{} free of {}",
+            crate::data::model::fmt_disk_bytes(state.disk_free_bytes()),
+            crate::data::model::fmt_disk_bytes(total)
+        )
+    } else {
+        "—".to_string()
+    };
+    let used_text = if total > 0 {
+        format!(
+            "{} · {} used",
+            state.disk_label(),
+            crate::data::model::fmt_disk_bytes(state.disk_used_bytes())
+        )
+    } else {
+        "Disk space is not available.".to_string()
+    };
     let meter = progress_bar(0.0..=1.0, used)
         .girth(Length::Fixed(6.0))
         .length(Length::Fill)
@@ -260,13 +283,13 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
                     .spacing(9)
                     .align_y(Alignment::Center),
                 theme::space(Length::Fill, Length::Shrink),
-                text("214 GB free of 1 TB")
+                text(free_text)
                     .size(12)
                     .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
             ]
             .align_y(Alignment::Center),
             meter,
-            text("C: · 786 GB used")
+            text(used_text)
                 .size(12)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
         ]

@@ -19,19 +19,6 @@ serde_json = { workspace = true }
 # The bridge to the real Steam code: the UI sends commands and receives
 # events; the screens never call a Steam crate directly.
 steam-backend = { path = "../steam-backend" }
-# For `steam_auth::store::StoredLogin` and its default session-file
-# location - the UI's own cached-login shape wraps this type (see
-# token_store.rs) rather than inventing a second one, since a real-wiring
-# phase will fill it from exactly the same `steam-auth` login flow that
-# already writes it today via steam-cli.
-steam-auth = { path = "../steam-auth" }
-
-# Windows-only: DPAPI-backed encryption for the cached refresh token (see
-# token_store.rs). Kept as a target-specific dependency rather than a cfg
-# inside the code so it simply isn't pulled in - and can't accidentally be
-# linked against - on any non-Windows build.
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 tempfile = "3"

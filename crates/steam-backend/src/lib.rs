@@ -21,11 +21,17 @@
 //! * launching, stopping and signing out are real too: `steam-launch`
 //!   builds and starts the game process from the app's PICS launch entries,
 //!   the backend watches the process until it exits, and signing out sends
-//!   the real `CMsgClientLogOff` to Steam.
-//!
+//!   the real `CMsgClientLogOff` to Steam;
+//! * "Remember session" saves the session token (DPAPI-encrypted on
+//!   Windows, see `session_store`) and the next launch signs in with it
+//!   without a password. The library playtime refreshes from Steam when a
+//!   game stops, the store details load on demand, and the disk meter reads
+//!   the real drive.
 
 mod art;
 mod connect;
+mod details;
+mod disk;
 mod install;
 mod installed;
 mod library;
@@ -33,6 +39,7 @@ mod login;
 mod messages;
 mod model;
 mod paths;
+mod session_store;
 
 pub use messages::*;
 pub use model::*;
@@ -55,9 +62,11 @@ use steam_session::LoggedOnSession;
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 
+use crate::details::GameDetails;
 use crate::install::{DownloadProgress, PrepareEnd};
 use crate::library::OwnedGame;
 use crate::login::{LoginEnd, LoginFuture, Relogin};
+use crate::session_store::CachedSession;
 
 /// How often the backend checks whether the running game is still alive.
 const RUNNING_POLL: Duration = Duration::from_millis(500);
@@ -69,9 +78,20 @@ type ConnectFuture = Pin<Box<dyn Future<Output = Option<CmConnection>> + Send>>;
 type InstallFuture = Pin<Box<dyn Future<Output = InstallEnd> + Send>>;
 type ArtFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type LaunchFuture = Pin<Box<dyn Future<Output = LaunchEnd> + Send>>;
+type DetailsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type RefreshFuture = Pin<Box<dyn Future<Output = RefreshEnd> + Send>>;
 
 /// One artwork update from the background art download.
 type ArtMsg = (AppId, String, String);
+
+/// One store-details update from the background details download.
+type DetailsMsg = (AppId, Option<GameDetails>);
+
+/// The end of a library refresh from Steam.
+struct RefreshEnd {
+    session: LoggedOnSession,
+    owned: Option<Vec<OwnedGame>>,
+}
 
 /// One wake-up of the actor loop: a command, a timer, a connection attempt,
 /// the sign-in flow, the install flow, the art job, a download progress
@@ -86,6 +106,9 @@ enum Step {
     Progress(Option<DownloadProgress>),
     Art(Option<ArtMsg>),
     ArtJob,
+    Details(Option<DetailsMsg>),
+    DetailsJob,
+    Refresh(RefreshEnd),
 }
 
 /// A sign-in that is waiting for the user to type a Steam Guard code. The
@@ -156,6 +179,7 @@ struct GameSession {
 /// Starts the backend actor. It runs until the UI drops the command channel.
 pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Event>) {
     let mut actor = Actor::new(events);
+    actor.saved = session_store::load().ok().flatten();
     actor.emit(Event::Connection(ConnectionState::Connecting)).await;
     actor.emit_library().await;
     actor.start_connect();
@@ -173,6 +197,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let launch_task = &mut actor.launching;
             let art_rx = &mut actor.art_rx;
             let art_task = &mut actor.art_task;
+            let details_rx = &mut actor.details_rx;
+            let details_task = &mut actor.details_task;
+            let refresh_task = &mut actor.refresh_task;
             let progress_rx = &mut actor.progress_rx;
             let commands = &mut commands;
             async move {
@@ -212,6 +239,24 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<()>().await,
                     }
                 };
+                let details_message = async {
+                    match details_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<DetailsMsg>>().await,
+                    }
+                };
+                let details_job = async {
+                    match details_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let refresh = async {
+                    match refresh_task.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<RefreshEnd>().await,
+                    }
+                };
                 let progress = progress_rx.recv();
                 let timer = async {
                     match next {
@@ -226,6 +271,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     result = launch => Step::Launch(result),
                     message = art_message => Step::Art(message),
                     _ = art_job => Step::ArtJob,
+                    message = details_message => Step::Details(message),
+                    _ = details_job => Step::DetailsJob,
+                    end = refresh => Step::Refresh(end),
                     message = progress => Step::Progress(message),
                     _ = timer => Step::Timer(Instant::now()),
                     command = commands.recv() => Step::Command(command),
@@ -242,6 +290,11 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             Step::ArtJob => {
                 actor.art_task = None;
             }
+            Step::Details(message) => actor.on_details(message).await,
+            Step::DetailsJob => {
+                actor.details_task = None;
+            }
+            Step::Refresh(end) => actor.on_refresh(end).await,
             Step::Progress(Some(progress)) => actor.on_progress(progress).await,
             Step::Progress(None) => {}
             Step::Timer(now) => actor.on_timer(now).await,
@@ -261,11 +314,17 @@ struct Actor {
     connection: Option<CmConnection>,
     /// The signed-on session; owns its connection.
     session: Option<LoggedOnSession>,
-    /// The refresh token of the signed-on account, kept in memory only for
-    /// as long as the app runs (used to reconnect from the next block on).
+    /// The refresh token and account pieces of the signed-on account.
     relogin: Option<Relogin>,
+    /// A saved login loaded from disk at startup, waiting for the first
+    /// connection so it can sign in without a password.
+    saved: Option<CachedSession>,
+    /// Whether the current manual sign-in should save the session.
+    login_remember: bool,
+    /// Whether the running sign-in uses a saved session token.
+    login_is_auto: bool,
     /// A sign-in that arrived while the connection attempt was still running.
-    pending_login: Option<(String, String)>,
+    pending_login: Option<(String, String, bool)>,
     /// The running sign-in flow, if any.
     login: Option<LoginFuture>,
     /// Steam asked for a typed code for this sign-in.
@@ -292,6 +351,13 @@ struct Actor {
     /// Background cover/hero downloads.
     art_task: Option<ArtFuture>,
     art_rx: Option<mpsc::UnboundedReceiver<ArtMsg>>,
+    /// Background store-details downloads (developer, genre, description).
+    details_task: Option<DetailsFuture>,
+    details_rx: Option<mpsc::UnboundedReceiver<DetailsMsg>>,
+    /// Games whose details were already requested this session.
+    details_requested: Vec<AppId>,
+    /// Background refresh of playtime and last played from Steam.
+    refresh_task: Option<RefreshFuture>,
     /// A launch that is still starting (asking Steam for the game info and
     /// spawning the process).
     launching: Option<(AppId, GameSession, LaunchFuture)>,
@@ -309,6 +375,9 @@ impl Actor {
             connection: None,
             session: None,
             relogin: None,
+            saved: None,
+            login_remember: false,
+            login_is_auto: false,
             pending_login: None,
             login: None,
             await_code: None,
@@ -327,6 +396,10 @@ impl Actor {
             cancel_after_prepare: None,
             art_task: None,
             art_rx: None,
+            details_task: None,
+            details_rx: None,
+            details_requested: Vec::new(),
+            refresh_task: None,
             launching: None,
             running: None,
         }
@@ -339,10 +412,15 @@ impl Actor {
     }
 
     async fn emit_library(&mut self) {
+        let space = disk::space_for(&self.install_dir);
         self.emit(Event::Library(LibrarySnapshot {
             games: self.games.clone(),
             completed: self.completed.clone(),
             install_dir: self.install_dir.clone(),
+            disk_free_bytes: space.as_ref().map(|s| s.free_bytes).unwrap_or(0),
+            disk_total_bytes: space.as_ref().map(|s| s.total_bytes).unwrap_or(0),
+            disk_used_bytes: space.as_ref().map(|s| s.used_bytes).unwrap_or(0),
+            disk_label: space.map(|s| s.label).unwrap_or_default(),
         }))
         .await;
     }
@@ -365,8 +443,10 @@ impl Actor {
                 self.connection = Some(connection);
                 self.connection_state = ConnectionState::Online;
                 self.emit(Event::Connection(ConnectionState::Online)).await;
-                if let Some((account, password)) = self.pending_login.take() {
-                    self.begin_login(account, password);
+                if let Some((account, password, remember)) = self.pending_login.take() {
+                    self.begin_login(account, password, remember);
+                } else {
+                    self.start_resume().await;
                 }
             }
             None => {
@@ -387,10 +467,12 @@ impl Actor {
 
     async fn on_command(&mut self, command: Command) {
         match command {
-            Command::Login { account, password } => self.on_login(account, password).await,
+            Command::Login { account, password, remember } => self.on_login(account, password, remember).await,
             Command::SubmitGuard { code } => self.on_submit_guard(code).await,
             Command::CancelLogin => self.on_cancel_login().await,
             Command::SignOut => self.on_sign_out().await,
+            Command::SetRememberSession(value) => self.on_set_remember(value).await,
+            Command::RequestDetails { app_id } => self.on_request_details(app_id).await,
             Command::Install { app_id } => self.on_install(app_id).await,
             Command::PauseToggle { app_id } => self.on_pause_toggle(app_id).await,
             Command::PauseAllToggle => self.on_pause_all().await,
@@ -408,17 +490,19 @@ impl Actor {
 
     // -- sign-in (steam-auth + steam-session) -------------------------------
 
-    async fn on_login(&mut self, account: String, password: String) {
+    async fn on_login(&mut self, account: String, password: String, remember: bool) {
         // Already signed in, or a sign-in is still running: nothing to do.
         if self.session.is_some() || self.login.is_some() || self.await_code.is_some() {
             return;
         }
+        // A manual sign-in replaces any saved login that is still waiting.
+        self.saved = None;
         match self.connection_state {
-            ConnectionState::Online => self.begin_login(account, password),
+            ConnectionState::Online => self.begin_login(account, password, remember),
             ConnectionState::Connecting => {
                 // The connection attempt is still running; continue with this
                 // sign-in as soon as it finishes.
-                self.pending_login = Some((account, password));
+                self.pending_login = Some((account, password, remember));
             }
             ConnectionState::Offline => {
                 self.emit(Event::LoginFailed {
@@ -433,15 +517,63 @@ impl Actor {
         }
     }
 
-    fn begin_login(&mut self, account: String, password: String) {
+    fn begin_login(&mut self, account: String, password: String, remember: bool) {
         let Some(connection) = self.connection.take() else {
             // No free connection: connect again and keep this sign-in for
             // when the connection is up.
-            self.pending_login = Some((account, password));
+            self.pending_login = Some((account, password, remember));
             self.start_connect();
             return;
         };
+        self.login_remember = remember;
+        self.login_is_auto = false;
         self.login = Some(login::begin_login(connection, account, password, self.events.clone()));
+    }
+
+    /// Sign in with the saved session token after the first connection is
+    /// up. Does nothing when there is no saved login.
+    async fn start_resume(&mut self) {
+        if self.account.is_some() || self.login.is_some() || self.await_code.is_some() {
+            return;
+        }
+        let Some(saved) = self.saved.take() else {
+            return;
+        };
+        let Some(connection) = self.connection.take() else {
+            self.saved = Some(saved);
+            return;
+        };
+        self.login_remember = true;
+        self.login_is_auto = true;
+        self.emit(Event::ResumingSession).await;
+        self.login = Some(login::resume_login(
+            connection,
+            saved.login,
+            saved.persona_name,
+            self.events.clone(),
+        ));
+    }
+
+    /// Save the signed-in account's token, or forget it.
+    fn save_session(&mut self, remember: bool) -> bool {
+        if remember {
+            let (Some(relogin), Some(account)) = (self.relogin.as_ref(), self.account.as_ref()) else {
+                return false;
+            };
+            let session = CachedSession {
+                login: steam_auth::StoredLogin {
+                    account_name: relogin.account_name.clone(),
+                    steam_id: relogin.steam_id,
+                    refresh_token: relogin.refresh_token.clone(),
+                    guard_data: relogin.guard_data.clone(),
+                    saved_at: library::unix_now(),
+                },
+                persona_name: account.persona_name.clone(),
+            };
+            session_store::save(&session).is_ok()
+        } else {
+            session_store::clear().is_ok()
+        }
     }
 
     async fn on_submit_guard(&mut self, code: String) {
@@ -519,6 +651,10 @@ impl Actor {
                 account,
                 owned,
             } => {
+                let remember = self.login_remember;
+                self.login_is_auto = false;
+                self.saved = None;
+                self.details_requested.clear();
                 self.session = Some(session);
                 self.relogin = Some(relogin);
                 self.account = Some(account.clone());
@@ -526,8 +662,16 @@ impl Actor {
                 self.launching = None;
                 self.kill_running();
                 self.completed.clear();
+                // Save or forget the session token after a real sign-in.
+                if remember {
+                    if !self.save_session(true) {
+                        self.emit(Event::SessionSaveFailed).await;
+                    }
+                } else {
+                    let _ = self.save_session(false);
+                }
                 self.emit_library().await;
-                self.emit(Event::LoggedIn { account }).await;
+                self.emit(Event::LoggedIn { account, remember }).await;
                 self.start_art_job();
             }
             LoginEnd::Failed {
@@ -535,6 +679,12 @@ impl Actor {
                 kind,
                 message,
             } => {
+                let was_auto = self.login_is_auto;
+                self.login_is_auto = false;
+                // The saved token was rejected: remove the saved login.
+                if was_auto && kind == LoginErrorKind::Expired {
+                    let _ = session_store::clear();
+                }
                 match connection {
                     Some(connection) => {
                         self.connection = Some(connection);
@@ -607,11 +757,110 @@ impl Actor {
         }
     }
 
+    /// Remember session turned on (save the token now) or off (forget it).
+    async fn on_set_remember(&mut self, value: bool) {
+        if self.account.is_none() {
+            return;
+        }
+        if !self.save_session(value) {
+            self.emit(Event::SessionSaveFailed).await;
+        }
+    }
+
+    /// Ask for the store details of one game (developer, genre, description).
+    async fn on_request_details(&mut self, id: AppId) {
+        let Some(game) = self.game(id) else {
+            return;
+        };
+        if !game.developer.is_empty() || !game.genre.is_empty() || !game.description.is_empty() {
+            return;
+        }
+        if self.details_requested.contains(&id) || self.details_task.is_some() {
+            return;
+        }
+        self.details_requested.push(id);
+        let cache = paths::details_cache_dir();
+        if let Some(hit) = details::cached(&cache, id) {
+            if let Some(game) = self.game_mut(id) {
+                game.developer = hit.developer;
+                game.genre = hit.genre;
+                game.description = hit.description;
+            }
+            self.details_requested.retain(|pending| *pending != id);
+            self.emit_library().await;
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.details_task = Some(Box::pin(async move {
+            let http = art::client();
+            let found = details::fetch(&http, &cache, id).await;
+            let _ = tx.send((id, found));
+        }));
+        self.details_rx = Some(rx);
+    }
+
+    async fn on_details(&mut self, message: Option<DetailsMsg>) {
+        match message {
+            Some((id, found)) => {
+                self.details_requested.retain(|pending| *pending != id);
+                if let Some(found) = found {
+                    if let Some(game) = self.game_mut(id) {
+                        game.developer = found.developer;
+                        game.genre = found.genre;
+                        game.description = found.description;
+                    }
+                    self.emit_library().await;
+                }
+            }
+            None => {
+                self.details_task = None;
+                self.details_rx = None;
+            }
+        }
+    }
+
+    /// Refresh playtime and last played from Steam (after a game stops).
+    fn start_refresh(&mut self) {
+        if self.refresh_task.is_some() || self.install_run.is_some() || self.launching.is_some() || self.running.is_some() {
+            return;
+        }
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let steam_id = session.steam_id;
+        self.refresh_task = Some(Box::pin(async move {
+            let owned = library::fetch_owned(&mut session, steam_id).await.ok();
+            RefreshEnd { session, owned }
+        }));
+    }
+
+    async fn on_refresh(&mut self, end: RefreshEnd) {
+        self.refresh_task = None;
+        self.session = Some(end.session);
+        let Some(owned) = end.owned else {
+            return;
+        };
+        let now = library::unix_now();
+        let mut changed = false;
+        for item in &owned {
+            if let Some(game) = self.game_mut(AppId(item.app_id)) {
+                let playtime = library::format_playtime(item.playtime_minutes);
+                let last_played = library::format_last_played(item.last_played_unix, now);
+                if game.playtime != playtime || game.last_played != last_played {
+                    game.playtime = playtime;
+                    game.last_played = last_played;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.emit_library().await;
+        }
+    }
+
     async fn on_sign_out(&mut self) {
         self.pending_login = None;
-        // Dropping a running sign-in closes the connection it used. The
-        // session and the refresh token leave memory here; nothing was
-        // ever written to disk.
+        // Dropping a running sign-in closes the connection it used.
         self.login = None;
         self.await_code = None;
         // A running install stops; partial files stay on disk for next time.
@@ -620,14 +869,21 @@ impl Actor {
         self.cancel_after_prepare = None;
         self.art_task = None;
         self.art_rx = None;
+        self.details_task = None;
+        self.details_rx = None;
+        self.details_requested.clear();
+        self.refresh_task = None;
         // Stop the real game process that is still running, if any.
         self.kill_running();
         self.launching = None;
         // Real sign-out: send CMsgClientLogOff to Steam, then drop the
-        // session. The token leaves memory here; nothing was written to disk.
+        // session.
         if let Some(mut session) = self.session.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), session.log_off()).await;
         }
+        // Signing out forgets the saved session too.
+        let _ = session_store::clear();
+        self.saved = None;
         self.relogin = None;
         self.account = None;
         self.rate = None;
@@ -1125,6 +1381,7 @@ impl Actor {
         self.stop_running_process();
         self.emit_library().await;
         self.emit(Event::Stopped { app_id: id }).await;
+        self.start_refresh();
     }
 
     /// End the real game process (kill and wait) and put the game back to
@@ -1224,6 +1481,7 @@ impl Actor {
         self.restore_installed(running.session);
         self.emit_library().await;
         self.emit(Event::Stopped { app_id: id }).await;
+        self.start_refresh();
     }
 
     // -- helpers ------------------------------------------------------------

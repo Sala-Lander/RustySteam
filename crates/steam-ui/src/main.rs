@@ -17,7 +17,6 @@ mod icons;
 mod motion;
 mod screens;
 mod theme;
-mod token_store;
 mod widgets;
 
 use iced::window;

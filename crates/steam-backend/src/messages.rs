@@ -6,14 +6,20 @@ use crate::model::{Account, AppId, LibrarySnapshot, SpeedLimit};
 /// A request from the UI. The backend answers with zero or more [`Event`]s.
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Start signing in with an account name and password.
-    Login { account: String, password: String },
+    /// Start signing in with an account name and password. `remember` asks
+    /// the backend to save the session token for the next launch.
+    Login { account: String, password: String, remember: bool },
     /// Send the Steam Guard code the user typed.
     SubmitGuard { code: String },
     /// Abandon the sign-in that is waiting for a Steam Guard code.
     CancelLogin,
     /// Sign the account out.
     SignOut,
+    /// Turn "Remember session" on (save the token now) or off (forget it).
+    SetRememberSession(bool),
+    /// Ask the backend for the store details of a game (developer, genre,
+    /// description); the answer arrives as a new library snapshot.
+    RequestDetails { app_id: AppId },
     /// Install a game (starts the download, or queues it behind another).
     Install { app_id: AppId },
     PauseToggle { app_id: AppId },
@@ -80,10 +86,16 @@ pub enum Event {
     LoginStep(LoginStep),
     /// Steam wants a Steam Guard code or confirmation.
     Guard(GuardPrompt),
-    /// Signing in finished.
-    LoggedIn { account: Account },
+    /// Signing in finished. `remember` says whether the session token was
+    /// saved for the next launch.
+    LoggedIn { account: Account, remember: bool },
     /// Signing in failed; `message` is ready to show to the user.
     LoginFailed { kind: LoginErrorKind, message: String },
+    /// A saved session was found at startup; the backend is signing in with
+    /// its token. The login screen shows the connecting view.
+    ResumingSession,
+    /// Saving or clearing the saved session failed; the switch went back.
+    SessionSaveFailed,
     /// The whole library changed (new game, progress, status, install dir).
     Library(LibrarySnapshot),
     DownloadStarted { app_id: AppId },

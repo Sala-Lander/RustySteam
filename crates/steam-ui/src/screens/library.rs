@@ -77,6 +77,10 @@ pub struct State {
     filter: Filter,
     completed: Vec<CompletedItem>,
     install_dir: String,
+    disk_free_bytes: u64,
+    disk_total_bytes: u64,
+    disk_used_bytes: u64,
+    disk_label: String,
     /// Wave clock frozen while a download is paused.
     frozen_secs: f32,
     /// When the right-hand detail pane last changed game or state; drives
@@ -96,6 +100,10 @@ impl State {
             filter: Filter::All,
             completed: Vec::new(),
             install_dir: String::new(),
+            disk_free_bytes: 0,
+            disk_total_bytes: 0,
+            disk_used_bytes: 0,
+            disk_label: String::new(),
             frozen_secs: 0.0,
             detail_started: Instant::now(),
             last_detail_kind: NO_KIND,
@@ -115,6 +123,22 @@ impl State {
         &self.completed
     }
 
+    pub fn disk_free_bytes(&self) -> u64 {
+        self.disk_free_bytes
+    }
+
+    pub fn disk_total_bytes(&self) -> u64 {
+        self.disk_total_bytes
+    }
+
+    pub fn disk_used_bytes(&self) -> u64 {
+        self.disk_used_bytes
+    }
+
+    pub fn disk_label(&self) -> &str {
+        &self.disk_label
+    }
+
     pub fn selected(&self) -> Option<&Game> {
         self.game(self.selected)
     }
@@ -130,6 +154,10 @@ impl State {
         self.games = snapshot.games;
         self.completed = snapshot.completed;
         self.install_dir = snapshot.install_dir;
+        self.disk_free_bytes = snapshot.disk_free_bytes;
+        self.disk_total_bytes = snapshot.disk_total_bytes;
+        self.disk_used_bytes = snapshot.disk_used_bytes;
+        self.disk_label = snapshot.disk_label;
         if self.game(self.selected).is_none() {
             if let Some(first) = self.games.first() {
                 self.selected = first.app_id;

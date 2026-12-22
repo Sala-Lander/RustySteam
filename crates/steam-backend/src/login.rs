@@ -43,18 +43,19 @@ const NOT_CONFIRMED: &str = "The sign-in was not confirmed in time. Try again.";
 const EXPIRED: &str = "The sign-in has expired. Try again.";
 const REJECTED: &str = "Steam refused the sign-in. Try again.";
 const FAILED: &str = "Sign-in failed. Try again.";
+const SAVED_EXPIRED: &str = "Your saved session is no longer valid. Sign in again with your password.";
 
 pub type LoginFuture = Pin<Box<dyn Future<Output = LoginEnd> + Send>>;
 
-/// The login pieces kept in memory while the app runs, so the session can
-/// reconnect later. Never written to disk.
+/// The login pieces of the signed-in account: kept in memory while the app
+/// runs and, when "Remember session" is on, saved encrypted to disk by
+/// `session_store`.
 pub struct Relogin {
-    #[allow(dead_code)] // read from the next block on
     pub account_name: String,
-    #[allow(dead_code)] // read from the next block on
     pub refresh_token: String,
-    #[allow(dead_code)] // read from the next block on
     pub steam_id: u64,
+    /// Steam's `new_guard_data`, echoed back on a later password login.
+    pub guard_data: Option<String>,
 }
 
 /// How a sign-in flow ends, plus whatever it still owns at that point.
@@ -205,6 +206,7 @@ async fn log_on(
         cell_id: 0,
         machine_name: DEVICE_NAME,
     };
+    let guard_data = tokens.new_guard_data.clone();
     match tokio::time::timeout(CALL_TIMEOUT, LoggedOnSession::log_on(connection, params)).await {
         Ok(Ok((mut session, _licenses))) => {
             let steam_id = if session.steam_id != 0 {
@@ -225,6 +227,7 @@ async fn log_on(
                     account_name,
                     refresh_token: tokens.refresh_token,
                     steam_id,
+                    guard_data,
                 },
                 owned,
             }
@@ -234,6 +237,91 @@ async fn log_on(
             connection: None,
             kind: LoginErrorKind::Timeout,
             message: TIMED_OUT.to_string(),
+        },
+    }
+}
+
+/// Sign in with a saved session token (no password, no Steam Guard).
+pub fn resume_login(
+    connection: CmConnection,
+    login: steam_auth::StoredLogin,
+    persona_name: String,
+    events: mpsc::Sender<Event>,
+) -> LoginFuture {
+    Box::pin(async move {
+        emit(&events, Event::LoginStep(LoginStep::CheckingAccount)).await;
+        let params = LogOnParams {
+            account_name: &login.account_name,
+            refresh_token: &login.refresh_token,
+            steam_id: login.steam_id,
+            cell_id: 0,
+            machine_name: DEVICE_NAME,
+        };
+        match tokio::time::timeout(CALL_TIMEOUT, LoggedOnSession::log_on(connection, params)).await {
+            Ok(Ok((mut session, _licenses))) => {
+                let steam_id = if session.steam_id != 0 {
+                    session.steam_id
+                } else {
+                    login.steam_id
+                };
+                emit(&events, Event::LoginStep(LoginStep::LoadingLibrary)).await;
+                let owned = library::fetch_owned(&mut session, steam_id).await.unwrap_or_default();
+                let account_name = login.account_name.clone();
+                let persona = if persona_name.trim().is_empty() {
+                    account_name.clone()
+                } else {
+                    persona_name
+                };
+                LoginEnd::LoggedIn {
+                    session,
+                    account: Account {
+                        persona_name: persona,
+                        steam_id,
+                    },
+                    relogin: Relogin {
+                        account_name,
+                        refresh_token: login.refresh_token,
+                        steam_id,
+                        guard_data: login.guard_data,
+                    },
+                    owned,
+                }
+            }
+            Ok(Err(error)) => saved_login_failed(error),
+            Err(_) => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Timeout,
+                message: TIMED_OUT.to_string(),
+            },
+        }
+    })
+}
+
+fn saved_login_failed(error: LogOnError) -> LoginEnd {
+    match error {
+        LogOnError::Rejected(code) => match code {
+            3 | 13 | 20 => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Network,
+                message: OFFLINE_MESSAGE.to_string(),
+            },
+            // Steam no longer accepts the saved token: the caller removes
+            // the saved session file.
+            5 | 8 | 12 | 15 | 18 | 26 | 27 => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Expired,
+                message: SAVED_EXPIRED.to_string(),
+            },
+            _ => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Other,
+                message: FAILED.to_string(),
+            },
+        },
+        _ => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
         },
     }
 }

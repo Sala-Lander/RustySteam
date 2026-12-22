@@ -19,3 +19,14 @@ steam-protos = { path = "../steam-protos" }
 steam-crypto = { path = "../steam-crypto" }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+# Windows-only: DPAPI encryption for the saved login (see session_store.rs).
+# Kept as a target-specific dependency so it is absent on other targets.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+tempfile = "3"

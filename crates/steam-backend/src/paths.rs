@@ -37,3 +37,11 @@ pub fn art_cache_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     base.join("RustySteam").join("art")
 }
+
+/// Cache folder for store details (developer, genre, description).
+pub fn details_cache_dir() -> PathBuf {
+    art_cache_dir()
+        .parent()
+        .map(|parent| parent.join("details"))
+        .unwrap_or_else(|| art_cache_dir().join("details"))
+}

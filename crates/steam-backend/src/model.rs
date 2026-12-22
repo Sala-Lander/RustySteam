@@ -175,4 +175,11 @@ pub struct LibrarySnapshot {
     pub games: Vec<Game>,
     pub completed: Vec<CompletedItem>,
     pub install_dir: String,
+    /// Real disk space of the drive that holds the install folder (0 when
+    /// the drive could not be read).
+    pub disk_free_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub disk_used_bytes: u64,
+    /// Drive label, e.g. "C:" on Windows or "/" elsewhere.
+    pub disk_label: String,
 }
