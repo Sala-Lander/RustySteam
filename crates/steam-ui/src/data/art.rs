@@ -66,3 +66,16 @@ pub fn undertale() -> GameArt {
 pub fn helltaker() -> GameArt {
     art!("../../assets/art/helltaker-cover.jpg", "../../assets/art/helltaker-hero.jpg")
 }
+
+/// The login backdrop: a collage of many game covers cut into slanted
+/// parallelograms, pre-rendered and embedded like the other art.
+pub fn login_collage() -> image::Handle {
+    use std::sync::OnceLock;
+    // Keep one handle for the whole run: iced's image cache is keyed by the
+    // handle id, and a fresh id every frame would never hit the decoded
+    // texture (the image would stay invisible).
+    static COLLAGE: OnceLock<image::Handle> = OnceLock::new();
+    COLLAGE
+        .get_or_init(|| image::Handle::from_bytes(include_bytes!("../../assets/login-collage.jpg").as_slice()))
+        .clone()
+}

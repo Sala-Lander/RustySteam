@@ -1,19 +1,18 @@
-//! The pieces shared between the library sidebar row, the downloads
-//! screen's cards and the big detail hero panel: real cover/hero artwork
-//! (see `data::art`) and the small status pill that reports install state
-//! everywhere it's shown.
+//! Shared building blocks for the library list, the downloads cards and
+//! the big detail panel: cover art, status pills and the animated wave
+//! progress readouts.
 
-use iced::widget::{button, column, container, image, row, text};
-use iced::{Alignment, ContentFit, Element, Length, Theme};
+use iced::widget::{column, container, image, row, text};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
 
-use crate::data::model::{Game, InstallStatus};
+use crate::data::model::{metrics_text, Game, InstallStatus, Progress};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
+use crate::widgets::m3button::AnimatedButton;
+use crate::widgets::motion::Pop;
 use crate::widgets::wave_progress::WaveProgress;
 
-/// A rounded-corner portrait cover image, `width` wide at its natural
-/// 2:3-ish aspect ratio (a fixed height keeps every row/card the same
-/// shape regardless of a given cover's real proportions).
+/// A rounded portrait cover image at a fixed size.
 pub fn cover<'a, M: 'a>(game: &Game, width: f32, height: f32) -> Element<'a, M> {
     image(game.art.cover.clone())
         .width(Length::Fixed(width))
@@ -23,171 +22,188 @@ pub fn cover<'a, M: 'a>(game: &Game, width: f32, height: f32) -> Element<'a, M> 
         .into()
 }
 
-/// The wide hero banner image for the library detail panel.
-pub fn hero<'a, M: 'a>(game: &Game) -> Element<'a, M> {
-    image(game.art.hero.clone())
-        .width(Length::Fill)
-        .height(Length::Fixed(252.0))
-        .content_fit(ContentFit::Cover)
-        .border_radius(20.0)
-        .into()
-}
-
-/// A small filled circle, tinted per status - the reference's
-/// `.status-chip .dot`/`.game-row .dot`: plain color, never an icon
-/// glyph.
-fn dot<'a, M: 'a>(color: iced::Color) -> Element<'a, M> {
-    container(theme::space(Length::Fixed(7.0), Length::Fixed(7.0)))
+pub fn dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {
+    container(theme::space(Length::Fixed(size), Length::Fixed(size)))
         .style(move |_t: &Theme| container::Style {
-            background: Some(iced::Background::Color(color)),
-            border: iced::Border { radius: 3.5.into(), ..iced::Border::default() },
+            background: Some(Background::Color(color)),
+            border: Border { radius: (size / 2.0).into(), ..Border::default() },
             ..container::Style::default()
         })
         .into()
 }
 
-/// The small "Geïnstalleerd" / "Update beschikbaar" / ... pill. The
-/// reference only ever tints the dot and (for an actively "hot" state
-/// like downloading/playing) the chip's own background - a plain
-/// "Geïnstalleerd" chip stays neutral, just with a green dot.
-pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element<'a, M> {
-    let (role, dot_color, label): (theme::Role, iced::Color, String) = match status {
-        InstallStatus::NotInstalled => (theme::Role::Neutral, theme::OUTLINE, "Niet geïnstalleerd".into()),
-        InstallStatus::Queued => (theme::Role::Warning, theme::WARNING, "In wachtrij".into()),
-        InstallStatus::Installing { progress } => {
-            (theme::Role::Accent, tokens.primary(), format!("Downloaden - {:.0}%", progress.fraction() * 100.0))
-        }
-        InstallStatus::Installed { .. } => (theme::Role::Neutral, theme::SUCCESS, "Geïnstalleerd".into()),
-        InstallStatus::UpdateAvailable { .. } => (theme::Role::Warning, theme::WARNING, "Update beschikbaar".into()),
-        InstallStatus::Launching => (theme::Role::Accent, tokens.primary(), "Starten...".into()),
-        InstallStatus::Running => (theme::Role::Success, theme::SUCCESS, "Actief".into()),
-        InstallStatus::Failed { .. } => (theme::Role::Danger, theme::ERROR, "Mislukt".into()),
-    };
+/// Short status label used in chips, rows and properties.
+pub fn status_label(status: &InstallStatus) -> String {
+    match status {
+        InstallStatus::NotInstalled => "Niet geïnstalleerd".into(),
+        InstallStatus::Queued => "In wachtrij".into(),
+        InstallStatus::Installing { progress } => format!("Downloaden · {}%", progress.percent_floor()),
+        InstallStatus::Paused { progress } => format!("Gepauzeerd · {}%", progress.percent_floor()),
+        InstallStatus::Installed { .. } => "Geïnstalleerd".into(),
+        InstallStatus::Launching => "Starten…".into(),
+        InstallStatus::Running => "Actief".into(),
+        InstallStatus::Failed { .. } => "Mislukt".into(),
+    }
+}
 
-    container(row![dot(dot_color), text(label).size(12)].spacing(6).align_y(Alignment::Center))
-        .padding([4.0, 10.0])
-        .style(theme::chip_style(role, tokens))
+/// The small status pill (24 px high) used in the list and on cards.
+pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element<'a, M> {
+    let label = status_label(status);
+    let (role, dot_color, text_color): (theme::Role, Color, Option<Color>) = match status {
+        InstallStatus::NotInstalled => (theme::Role::Neutral, theme::OUTLINE, None),
+        InstallStatus::Queued => (theme::Role::Neutral, theme::WARNING, None),
+        InstallStatus::Installing { .. } => (theme::Role::Accent, tokens.primary(), None),
+        InstallStatus::Paused { .. } => (theme::Role::Warning, theme::WARNING, None),
+        InstallStatus::Installed { .. } => (theme::Role::Neutral, theme::SUCCESS, None),
+        InstallStatus::Launching => (theme::Role::Accent, tokens.primary(), None),
+        InstallStatus::Running => (theme::Role::Success, theme::SUCCESS, Some(theme::SUCCESS)),
+        InstallStatus::Failed { .. } => (theme::Role::Danger, theme::ERROR, None),
+    };
+    let inner = row![dot(dot_color, 7.0), text(label).size(12).style(move |_t: &Theme| iced::widget::text::Style {
+        color: Some(text_color.unwrap_or(theme::ON_SURFACE_VARIANT))
+    })]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let style = theme::chip_style(role, tokens);
+    container(inner).height(Length::Fixed(24.0)).padding([0, 9]).align_y(Alignment::Center).style(move |t: &Theme| style(t)).into()
+}
+
+/// The status pill on top of the hero banner: translucent dark glass with a
+/// light border, readable on any artwork.
+pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element<'a, M> {
+    let label = status_label(status);
+    let (dot_color, fg) = match status {
+        InstallStatus::Installed { .. } => (theme::SUCCESS, Color::from_rgb(1.0, 1.0, 1.0)),
+        InstallStatus::Running => (theme::SUCCESS, theme::hex(0xb9f5c2)),
+        InstallStatus::Installing { .. } | InstallStatus::Launching => (tokens.primary(), theme::hex(0xcfe4ff)),
+        InstallStatus::Paused { .. } => (theme::WARNING, theme::hex(0xffe0a8)),
+        InstallStatus::Queued => (theme::WARNING, theme::hex(0xe2e2ea)),
+        _ => (theme::OUTLINE, theme::hex(0xd8d8e0)),
+    };
+    let inner = row![dot(dot_color, 7.0), text(label).size(12).style(move |_t: &Theme| iced::widget::text::Style {
+        color: Some(fg)
+    })]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    container(inner)
+        .height(Length::Fixed(24.0))
+        .padding([0, 10])
+        .align_y(Alignment::Center)
+        .style(move |_t: &Theme| container::Style {
+            background: Some(Background::Color(Color { a: 0.62, ..theme::BACKGROUND })),
+            border: Border { color: Color { a: 0.14, ..Color::WHITE }, width: 1.0, radius: 8.0.into() },
+            ..container::Style::default()
+        })
         .into()
 }
 
-/// One row in the library sidebar list: cover thumbnail, title + status
-/// dot line, and (when installed/running) a small checkmark/play trailing
-/// icon - matches the mock-up's `.game-row`.
-pub fn library_row<'a, M: Clone + 'a>(game: &Game, selected: bool, tokens: Tokens, on_select: M) -> Element<'a, M> {
-    let subtitle = match (&game.status, &game.last_played) {
-        (InstallStatus::Installing { progress }, _) => {
-            format!("Downloaden - {:.0}%", progress.fraction() * 100.0)
+/// One animated row in the library sidebar list: cover thumbnail, title and
+/// status line, and a trailing mini wave (downloading) or play glyph
+/// (running). Selection moves the accent bar in with a spring pop.
+pub fn library_row<'a, M: Clone + 'a>(
+    game: &Game,
+    selected: bool,
+    paused: bool,
+    now_secs: f32,
+    tokens: Tokens,
+    on_select: M,
+) -> Element<'a, M> {
+    let (subtitle, dot_color, accent_sub): (String, Color, bool) = match &game.status {
+        InstallStatus::Installing { progress } => {
+            (format!("Downloaden · {}%", progress.percent_floor()), theme::OUTLINE, true)
         }
-        (InstallStatus::Running, _) => "Actief".to_string(),
-        (_, Some(when)) => format!("Gespeeld: {when}"),
-        (InstallStatus::Installed { .. }, None) => "Geïnstalleerd".to_string(),
-        _ => game.kind.clone(),
+        InstallStatus::Paused { progress } => {
+            (format!("Gepauzeerd · {}%", progress.percent_floor()), theme::WARNING, false)
+        }
+        InstallStatus::Queued => ("In wachtrij".to_string(), theme::WARNING, false),
+        InstallStatus::Launching => ("Starten…".to_string(), theme::OUTLINE, true),
+        InstallStatus::Running => ("Actief".to_string(), theme::SUCCESS, true),
+        InstallStatus::Installed { .. } => {
+            (format!("Geïnstalleerd · {}", game.size_label), theme::SUCCESS, false)
+        }
+        InstallStatus::Failed { .. } => ("Mislukt".to_string(), theme::ERROR, false),
+        InstallStatus::NotInstalled => ("Niet geïnstalleerd".to_string(), theme::OUTLINE, false),
     };
-    let dot_color = match &game.status {
-        InstallStatus::Installing { .. } | InstallStatus::Launching => tokens.primary(),
-        InstallStatus::Running | InstallStatus::Installed { .. } => theme::SUCCESS,
-        _ => theme::OUTLINE,
-    };
+    let sub_color = if accent_sub { tokens.primary() } else { theme::ON_SURFACE_VARIANT };
 
-    // Only a running game gets a trailing play glyph; the reference
-    // leaves every other row (including a plain "Geïnstalleerd" one)
-    // without a trailing icon at all, except a downloading row, which
-    // gets a fixed-width mini wave instead.
     let trailing: Element<'a, M> = match &game.status {
-        InstallStatus::Running => icon(icons::PLAY, 14.0, theme::color::success).into(),
-        InstallStatus::Installing { progress } => WaveProgress::new(progress.fraction(), tokens).mini().view(),
-        _ => theme::space(Length::Fixed(14.0), Length::Fixed(14.0)).into(),
+        InstallStatus::Running => icon(icons::PLAY, 15.0, |_| theme::SUCCESS).into(),
+        InstallStatus::Installing { progress } | InstallStatus::Paused { progress } => {
+            WaveProgress::new(progress.fraction())
+                .mini()
+                .paused(paused)
+                .at(now_secs)
+                .primary(tokens.primary())
+                .track(tokens.secondary_container())
+                .view(Length::Fixed(56.0), Some(10.0))
+        }
+        _ => theme::space(Length::Fixed(0.0), Length::Shrink).into(),
     };
 
     let body = row![
         cover(game, 44.0, 58.0),
         column![
-            text(game.name.clone()).size(14),
+            text(game.name.clone()).size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
             row![
-                container(theme::space(Length::Fixed(6.0), Length::Fixed(6.0))).style(move |_t: &Theme| {
-                    container::Style {
-                        background: Some(iced::Background::Color(dot_color)),
-                        border: iced::Border { radius: 3.0.into(), ..iced::Border::default() },
-                        ..container::Style::default()
-                    }
-                }),
-                text(subtitle).size(11).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                dot(dot_color, 6.0),
+                text(subtitle)
+                    .size(12)
+                    .style(move |_t: &Theme| iced::widget::text::Style { color: Some(sub_color) }),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         ]
-        .spacing(3),
-        theme::space(Length::Fill, Length::Shrink),
+        .spacing(2)
+        .width(Length::Fill),
         trailing,
     ]
     .spacing(12)
     .align_y(Alignment::Center)
-    .padding(theme::padding4(7.0, 10.0, 7.0, 7.0));
+    .width(Length::Fill);
 
-    let selected_bar_color = if selected { tokens.primary() } else { iced::Color::TRANSPARENT };
-    let selected_bar: Element<'a, M> = container(theme::space(Length::Fixed(3.0), Length::Fixed(30.0)))
+    let button = AnimatedButton::new(body)
+        .width(Length::Fill)
+        .padding(theme::padding4(7.0, 10.0, 7.0, 7.0))
+        .clip_radius(14.0)
+        .on_press(on_select)
+        .style(theme::button_style::plain_row(selected));
+
+    let bar_color = tokens.primary();
+    let bar: Element<'a, M> = container(theme::space(Length::Fixed(3.0), Length::Fixed(30.0)))
         .style(move |_t: &Theme| container::Style {
-            background: Some(iced::Background::Color(selected_bar_color)),
-            border: iced::Border { radius: 2.0.into(), ..iced::Border::default() },
+            background: Some(Background::Color(bar_color)),
+            border: Border { radius: 2.0.into(), ..Border::default() },
             ..container::Style::default()
         })
         .into();
+    let bar = Pop::new(bar, selected);
 
-    let row_el = row![
-        selected_bar,
-        button(body)
-            .width(Length::Fill)
-            .padding(0)
-            .on_press(on_select)
-            .style(move |t: &Theme, status| {
-                if selected {
-                    let s = theme::surface::selected(t);
-                    iced::widget::button::Style {
-                        background: s.background,
-                        text_color: s.text_color.unwrap_or(theme::ON_SURFACE),
-                        border: s.border,
-                        ..iced::widget::button::Style::default()
-                    }
-                } else {
-                    theme::button_style::plain_row(t, status)
-                }
-            }),
-    ]
-    .align_y(Alignment::Center);
-
-    row_el.into()
+    row![container(bar).width(Length::Fixed(3.0)), button]
+        .align_y(Alignment::Center)
+        .into()
 }
 
-/// A slim animated progress bar + "x.x GB / y.y GB - z MB/s" readout, used
-/// in the detail hero panel and downloads cards while a mock install is
-/// running.
-pub fn install_progress<'a, M: 'a>(progress: &crate::data::model::Progress, paused: bool, tokens: Tokens) -> Element<'a, M> {
+/// Wave bar + metrics line for a download (detail panel / downloads card).
+pub fn install_progress<'a, M: 'a>(
+    progress: &Progress,
+    size_label: &str,
+    paused: bool,
+    now_secs: f32,
+    tokens: Tokens,
+) -> Element<'a, M> {
     column![
-        WaveProgress::new(progress.fraction(), tokens).paused(paused).view(),
-        text(format!(
-            "{} / {} - {}/s",
-            human_bytes(progress.bytes_done),
-            human_bytes(progress.bytes_total),
-            if paused { "gepauzeerd".to_string() } else { format!("{}", human_bytes(progress.bytes_per_sec)) }
-        ))
-        .size(11)
-        .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        WaveProgress::new(progress.fraction())
+            .paused(paused)
+            .at(now_secs)
+            .primary(tokens.primary())
+            .track(tokens.secondary_container())
+            .muted(theme::OUTLINE)
+            .view(Length::Fill, None),
+        text(metrics_text(progress, size_label, paused))
+            .size(12)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
     ]
-    .spacing(8)
+    .spacing(9)
     .into()
 }
 
-pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
