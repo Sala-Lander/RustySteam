@@ -1,11 +1,11 @@
 //! Login flow with M3 motion:
 //!
-//! * **Saved session** – one tap to continue with the stored account.
 //! * **Credentials** – account name + password with inline field errors.
 //! * **Steam Guard** – 5-character code.
 //! * **Connecting** – big arc spinner, an indeterminate wavy progress bar
-//!   and a three-step checklist whose items move from pending → spinner →
-//!   pop-in check (420 ms per step).
+//!   and a checklist whose items move from pending → spinner → pop-in
+//!   check. The backend (`steam-backend`) sends the steps, the Steam Guard
+//!   prompt and the final account; this screen only shows them.
 //!
 //! Every stage slides/scales in gently, the background is a collage of game
 //! covers in slanted parallelograms (no technical session details in the
@@ -15,15 +15,13 @@ use std::time::Instant;
 
 use iced::widget::{column, container, image, row, stack, text, text_input};
 use iced::{Alignment, Color, ContentFit, Element, Length, Theme};
+use steam_backend::{Command, GuardPrompt, LoginErrorKind, LoginStep};
 
 use crate::data::art;
-use crate::data::mock;
 use crate::data::model::Account;
 use crate::icons::{self, icon};
 use crate::motion::{self, Curve, STAGE};
 use crate::theme::{self, Tokens};
-use crate::token_store::CachedSession;
-use crate::widgets::avatar::{self, Presence};
 use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::{Pop, Zoom};
 use crate::widgets::spinner::Spinner;
@@ -32,7 +30,6 @@ use crate::widgets::wave_progress::WaveProgress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    Saved,
     Creds,
     Guard,
     Connecting,
@@ -46,18 +43,12 @@ enum Field {
 }
 
 /// Short, non-technical step labels shown while connecting.
-pub const SAVED_STEPS: [&str; 3] = ["Sessie openen", "Verbinden met Steam", "Bibliotheek laden"];
 pub const LOGIN_STEPS: [&str; 3] = ["Account controleren", "Beveiligingscode controleren", "Bibliotheek laden"];
 
-const STEP_MS: u64 = 420;
-const STEP_LEAD_MS: u64 = 50;
-const DONE_TAIL_MS: u64 = 380;
-
+/// The connecting checklist; every item before `active` is done.
 struct ConnectState {
     steps: Vec<&'static str>,
-    persona: String,
-    started: Instant,
-    finished: bool,
+    active: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -68,24 +59,21 @@ pub enum Message {
     GuardCodeChanged(String),
     Submit,
     SubmitGuard,
-    ContinueSaved,
-    UseDifferentAccount,
-    BackToSaved,
     GuardBack,
 }
 
+/// What the login screen asks the app to do after a message or an event.
 #[derive(Debug, Clone)]
 pub enum Outcome {
     None,
+    /// Send this command over the backend bridge.
+    Command(Command),
     LoggedIn { account: Account, remember: bool },
 }
 
 pub struct State {
     stage: Stage,
     stage_started: Instant,
-    /// Kept after "ander account gebruiken" so the user can go back.
-    saved: Option<CachedSession>,
-    has_saved: bool,
     user: String,
     password: String,
     code: String,
@@ -96,17 +84,14 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(saved: Option<CachedSession>) -> Self {
-        let has_saved = saved.is_some();
+    pub fn new() -> Self {
         Self {
-            stage: if has_saved { Stage::Saved } else { Stage::Creds },
+            stage: Stage::Creds,
             stage_started: Instant::now(),
-            saved,
-            has_saved,
             user: String::new(),
             password: String::new(),
             code: String::new(),
-            remember: has_saved,
+            remember: false,
             error: None,
             error_field: None,
             connect: None,
@@ -114,13 +99,11 @@ impl State {
     }
 
     /// State after signing out: straight to the credentials form, with the
-    /// previous account name filled in and no saved session.
+    /// previous account name filled in.
     pub fn for_sign_out(persona: String) -> Self {
         Self {
             stage: Stage::Creds,
             stage_started: Instant::now(),
-            saved: None,
-            has_saved: false,
             user: persona,
             password: String::new(),
             code: String::new(),
@@ -138,12 +121,12 @@ impl State {
         self.error_field = None;
     }
 
-    fn begin_connect(&mut self, steps: &[&'static str], persona: String) {
+    fn begin_connect(&mut self, active: usize) {
         self.stage = Stage::Connecting;
         self.stage_started = Instant::now();
         self.error = None;
         self.error_field = None;
-        self.connect = Some(ConnectState { steps: steps.to_vec(), persona, started: Instant::now(), finished: false });
+        self.connect = Some(ConnectState { steps: LOGIN_STEPS.to_vec(), active });
     }
 
     pub fn update(&mut self, message: Message) -> Outcome {
@@ -187,7 +170,12 @@ impl State {
                     self.error_field = Some(Field::Pass);
                 } else {
                     self.user = user;
-                    self.set_stage(Stage::Guard);
+                    // The backend checks the connection and the account,
+                    // then answers with a Steam Guard prompt or a failure.
+                    return Outcome::Command(Command::Login {
+                        account: self.user.clone(),
+                        password: self.password.clone(),
+                    });
                 }
             }
             Message::SubmitGuard => {
@@ -199,52 +187,85 @@ impl State {
                     self.error_field = Some(Field::Code);
                 } else {
                     self.code = code;
-                    let persona = if self.user.trim().is_empty() {
-                        mock::default_persona().to_string()
-                    } else {
-                        self.user.trim().to_string()
-                    };
-                    self.begin_connect(&LOGIN_STEPS, persona);
+                    // "Account controleren" is already done; the code is
+                    // being checked next. The backend confirms with events.
+                    self.begin_connect(1);
+                    return Outcome::Command(Command::SubmitGuard { code: self.code.clone() });
                 }
             }
-            Message::ContinueSaved => {
-                if let Some(saved) = &self.saved {
-                    let persona = saved.persona_name.clone();
-                    self.user = persona.clone();
-                    self.begin_connect(&SAVED_STEPS, persona);
-                }
-            }
-            Message::UseDifferentAccount => {
-                self.password.clear();
+            Message::GuardBack => {
                 self.set_stage(Stage::Creds);
+                return Outcome::Command(Command::CancelLogin);
             }
-            Message::BackToSaved => {
-                if self.has_saved {
-                    self.set_stage(Stage::Saved);
-                }
-            }
-            Message::GuardBack => self.set_stage(Stage::Creds),
         }
         Outcome::None
     }
 
-    /// Advances the connecting animation; returns `LoggedIn` once all steps
-    /// finished. Called from the app's frame message.
-    pub fn advance(&mut self, now: Instant) -> Outcome {
+    // -- backend events ---------------------------------------------------
+
+    /// A sign-in step from the backend. Only the connecting checklist is
+    /// driven by it; steps that arrive while the form is still visible are
+    /// the real work happening before the next prompt.
+    pub fn on_step(&mut self, step: LoginStep) {
         if self.stage != Stage::Connecting {
-            return Outcome::None;
+            return;
         }
         let Some(connect) = &mut self.connect else {
-            return Outcome::None;
+            return;
         };
-        let total_ms = connect.steps.len() as u64 * STEP_MS + DONE_TAIL_MS;
-        let elapsed_ms = now.saturating_duration_since(connect.started).as_millis() as u64;
-        if elapsed_ms >= total_ms && !connect.finished {
-            connect.finished = true;
-            let persona = connect.persona.clone();
-            return Outcome::LoggedIn { account: mock::account_for(persona), remember: self.remember };
+        let index = match step {
+            LoginStep::CheckingAccount => 0,
+            LoginStep::CheckingGuard => 1,
+            LoginStep::LoadingLibrary => 2,
+        };
+        if index >= connect.active {
+            connect.active = index;
         }
-        Outcome::None
+    }
+
+    /// Steam wants a Steam Guard code: show the code form.
+    pub fn on_guard(&mut self, _prompt: GuardPrompt) {
+        self.connect = None;
+        self.set_stage(Stage::Guard);
+    }
+
+    /// Signing in finished. Clears the secrets and leaves the checklist on
+    /// "all done", so it stays visible while the screen fades out.
+    pub fn on_logged_in(&mut self, account: Account) -> Outcome {
+        self.password.clear();
+        self.code.clear();
+        if let Some(connect) = &mut self.connect {
+            connect.active = connect.steps.len();
+        }
+        Outcome::LoggedIn { account, remember: self.remember }
+    }
+
+    /// Signing in failed; `message` is already a friendly text from the
+    /// backend. Wrong credentials go back to the form, a wrong Guard code
+    /// back to the code form; other kinds leave the form visible too.
+    pub fn on_failed(&mut self, kind: LoginErrorKind, message: String) {
+        self.connect = None;
+        match kind {
+            LoginErrorKind::GuardCode => {
+                if self.stage != Stage::Guard {
+                    self.stage = Stage::Guard;
+                    self.stage_started = Instant::now();
+                }
+                self.error = Some(message);
+                self.error_field = Some(Field::Code);
+            }
+            _ => {
+                if self.stage != Stage::Creds {
+                    self.stage = Stage::Creds;
+                    self.stage_started = Instant::now();
+                }
+                self.error = Some(message);
+                self.error_field = match kind {
+                    LoginErrorKind::Credentials => Some(if self.user.contains('@') { Field::User } else { Field::Pass }),
+                    _ => None,
+                };
+            }
+        }
     }
 
     /// True while the connecting flow runs or a stage is still sliding in.
@@ -268,7 +289,6 @@ impl State {
             });
 
         let body: Element<'_, Message> = match self.stage {
-            Stage::Saved => self.saved_view(tokens),
             Stage::Creds => self.creds_view(tokens),
             Stage::Guard => self.guard_view(tokens),
             Stage::Connecting => self.connecting_view(tokens),
@@ -321,75 +341,6 @@ impl State {
     }
 
     // -- stages ----------------------------------------------------------
-
-    fn saved_view(&self, tokens: Tokens) -> Element<'_, Message> {
-        let persona = self
-            .saved
-            .as_ref()
-            .map(|s| s.persona_name.clone())
-            .unwrap_or_else(|| mock::default_persona().to_string());
-        let initial = persona.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
-
-        let avatar_el = container(avatar::avatar::<Message>(&initial, 72.0, Presence::Online, tokens))
-            .width(Length::Fill)
-            .align_x(Alignment::Center);
-
-        let reassurance = container(
-            row![
-                icon(icons::SHIELD, 16.0, move |_t| tokens.primary()),
-                text("Snel verdergaan zonder opnieuw in te loggen").size(12),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(theme::padding4(6.0, 12.0, 6.0, 12.0))
-        .style(|_t: &Theme| container::Style {
-            background: Some(iced::Background::Color(theme::SURFACE_LOW)),
-            border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
-            ..container::Style::default()
-        });
-
-        let continue_btn = AnimatedButton::new(
-            row![
-                icon(icons::ARROW_RIGHT, 18.0, move |_t| tokens.on_primary()),
-                text(format!("Doorgaan als {persona}")).size(15),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding(theme::padding4(14.0, 24.0, 14.0, 24.0))
-        .clip_radius(theme::PILL)
-        .on_press(Message::ContinueSaved)
-        .style(theme::button_style::filled(tokens));
-
-        let other_btn = AnimatedButton::new(text("Ander account gebruiken").size(14).width(Length::Fill).align_x(Alignment::Center))
-            .width(Length::Fill)
-            .padding(theme::padding4(9.0, 12.0, 9.0, 12.0))
-            .clip_radius(theme::PILL)
-            .on_press(Message::UseDifferentAccount)
-            .style(theme::button_style::text_muted);
-
-        column![
-            avatar_el,
-            text("Welkom terug")
-                .size(26)
-                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
-                .width(Length::Fill)
-                .align_x(Alignment::Center),
-            text(format!("Opgeslagen sessie gevonden voor {persona}"))
-                .size(14)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .width(Length::Fill)
-                .align_x(Alignment::Center),
-            container(reassurance).width(Length::Fill).align_x(Alignment::Center),
-            column![continue_btn, other_btn].spacing(6).width(Length::Fill),
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .into()
-    }
 
     fn creds_view(&self, tokens: Tokens) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
@@ -460,26 +411,11 @@ impl State {
         .style(theme::button_style::filled(tokens));
         items.push(submit.into());
 
-        if self.has_saved {
-            let back = AnimatedButton::new(
-                text("Terug naar opgeslagen sessie")
-                    .size(14)
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(theme::padding4(9.0, 12.0, 9.0, 12.0))
-            .clip_radius(theme::PILL)
-            .on_press(Message::BackToSaved)
-            .style(theme::button_style::text(tokens));
-            items.push(back.into());
-        }
-
         column(items).spacing(14).width(Length::Fill).into()
     }
 
     fn guard_view(&self, tokens: Tokens) -> Element<'_, Message> {
-        let persona = if self.user.trim().is_empty() { mock::default_persona() } else { self.user.trim() };
+        let persona = self.user.trim();
 
         let back = AnimatedButton::new(
             row![
@@ -520,8 +456,13 @@ impl State {
                 .align_x(Alignment::Center)
                 .into(),
         );
+        let prompt = if persona.is_empty() {
+            "Voer de 5 tekens in uit je Steam-app of e-mail.".to_string()
+        } else {
+            format!("Voer de 5 tekens in uit je Steam-app of e-mail voor {persona}.")
+        };
         items.push(
-            text(format!("Voer de 5 tekens in uit je Steam-app of e-mail voor {persona}."))
+            text(prompt)
                 .size(14)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .width(Length::Fill)
@@ -547,14 +488,6 @@ impl State {
             .spacing(6)
             .into(),
         );
-        items.push(
-            text("Demo: elke code van 5 tekens werkt.")
-                .size(12)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .into(),
-        );
         let verify = AnimatedButton::new(
             text("Verifiëren")
                 .size(15)
@@ -572,10 +505,9 @@ impl State {
     }
 
     fn connecting_view(&self, tokens: Tokens) -> Element<'_, Message> {
-        let now = Instant::now();
         let connect = self.connect.as_ref();
         let steps: &[&'static str] = connect.map(|c| c.steps.as_slice()).unwrap_or(&[]);
-        let elapsed_ms = connect.map(|c| now.saturating_duration_since(c.started).as_millis() as u64).unwrap_or(0);
+        let active = connect.map(|c| c.active).unwrap_or(0);
 
         let spinner = container(
             Spinner::new(42.0, tokens.primary())
@@ -589,11 +521,9 @@ impl State {
 
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         for (i, label) in steps.iter().enumerate() {
-            let active_at = i as u64 * STEP_MS + STEP_LEAD_MS;
-            let done_at = (i as u64 + 1) * STEP_MS;
-            let status = if elapsed_ms >= done_at {
+            let status = if i < active {
                 StepStatus::Done
-            } else if elapsed_ms >= active_at {
+            } else if i == active {
                 StepStatus::Active
             } else {
                 StepStatus::Pending
@@ -634,7 +564,12 @@ enum StepStatus {
 }
 
 fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens) -> Element<'a, Message> {
-    let icon_el: Element<'a, Message> = match status {
+    // The check stays in the tree for every state, so `Pop` really springs
+    // it in when the step finishes; while the step is pending or busy the
+    // ring/spinner sits on top of it in the same 22 x 22 slot.
+    let done = status == StepStatus::Done;
+    let check: Element<'a, Message> = Pop::new(icon(icons::CHECK, 17.0, move |_t| tokens.primary()), done).into();
+    let indicator: Element<'a, Message> = match status {
         StepStatus::Pending => container(theme::space(Length::Fixed(16.0), Length::Fixed(16.0)))
             .style(|_t: &Theme| container::Style {
                 border: iced::Border { color: theme::OUTLINE, width: 2.0, radius: 10.0.into() },
@@ -646,16 +581,23 @@ fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens) -> Elem
             .thickness(2.2)
             .at(theme::now_secs())
             .view(),
-        StepStatus::Done => {
-            let check: Element<'a, Message> = icon(icons::CHECK, 17.0, move |_t| tokens.primary()).into();
-            Pop::new(check, true).into()
-        }
+        StepStatus::Done => theme::space(Length::Fixed(16.0), Length::Fixed(16.0)).into(),
     };
-    let icon_slot = container(icon_el)
-        .width(Length::Fixed(22.0))
-        .height(Length::Fixed(22.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
+    let icon_slot: Element<'a, Message> = stack![
+        container(check)
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        container(indicator)
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    ]
+    .width(Length::Fixed(22.0))
+    .height(Length::Fixed(22.0))
+    .into();
 
     let (fg, bg) = match status {
         StepStatus::Pending => (theme::ON_SURFACE_VARIANT, theme::SURFACE_LOW),

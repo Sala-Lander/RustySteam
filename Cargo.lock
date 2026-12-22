@@ -4683,6 +4683,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "steam-backend"
+version = "0.1.0"
+dependencies = [
+ "steam-cm",
+ "tokio",
+]
+
+[[package]]
 name = "steam-cli"
 version = "0.1.0"
 dependencies = [
@@ -4814,8 +4822,7 @@ dependencies = [
  "serde",
  "serde_json",
  "steam-auth",
- "steam-content",
- "steam-session",
+ "steam-backend",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

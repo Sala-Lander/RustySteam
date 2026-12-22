@@ -1,19 +1,19 @@
-//! Real game artwork for the mock library, embedded straight into the
-//! binary via `include_bytes!` so the UI never depends on files existing
-//! next to the executable at runtime.
+//! Game artwork embedded straight into the binary via `include_bytes!` so
+//! the UI never depends on files existing next to the executable at run
+//! time.
 //!
 //! These six JPEGs (public Steam store/library art for six real, publicly
 //! listed AppIDs) are the same assets used by the design reference (a
 //! Material 3 HTML/CSS mock-up the user supplied to pin down this phase's
-//! look) - using the exact same images keeps the native UI a faithful
-//! match rather than an approximation with different art. A later phase
-//! fetching real header art live from Steam's CDN (exactly what the
-//! official client does) is what eventually replaces this module, the
-//! same seam `data::mock` already documents for every other field.
+//! look). They belong to the demo games the backend serves until the real
+//! library lands; a later phase fetching real header art live from Steam's
+//! CDN replaces this lookup, the same seam `steam-backend` documents for
+//! every other piece of demo data.
 
 use iced::widget::image;
+use steam_backend::AppId;
 
-/// One game's two pieces of mock art: a portrait "cover" for list
+/// One game's two pieces of art: a portrait "cover" for list
 /// rows/thumbnails, and a wide "hero" for the library detail panel's
 /// banner.
 #[derive(Debug, Clone)]
@@ -22,12 +22,10 @@ pub struct GameArt {
     pub hero: image::Handle,
 }
 
-// `Game` derives `PartialEq` for its tests/update-diffing, but this mock
-// phase's art never changes at runtime once a `Game` is constructed - so
-// rather than lean on `image::Handle`'s own (id-based) equality, every
-// `GameArt` simply compares equal to every other, the same way two
-// `Game`s that otherwise match are the "same" game regardless of which
-// `image::Handle` instance happens to be holding their bytes.
+// `GameArt` compares equal to every other one: the art never changes at
+// runtime once a game is constructed, so two games that otherwise match
+// are the "same" game regardless of which `image::Handle` instance happens
+// to be holding their bytes.
 impl PartialEq for GameArt {
     fn eq(&self, _other: &Self) -> bool {
         true
@@ -65,6 +63,20 @@ pub fn undertale() -> GameArt {
 
 pub fn helltaker() -> GameArt {
     art!("../../assets/art/helltaker-cover.jpg", "../../assets/art/helltaker-hero.jpg")
+}
+
+/// The art for a game, if this build bundles any: the six demo games have
+/// their own cover and hero, anything else gets the UI's plain placeholder.
+pub fn for_app(app_id: AppId) -> Option<GameArt> {
+    match app_id.0 {
+        1289310 => Some(helltaker()),
+        504230 => Some(celeste()),
+        1145360 => Some(hades()),
+        367520 => Some(hollow_knight()),
+        413150 => Some(stardew_valley()),
+        391540 => Some(undertale()),
+        _ => None,
+    }
 }
 
 /// The login backdrop: a collage of many game covers cut into slanted

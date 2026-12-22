@@ -5,6 +5,7 @@
 use iced::widget::{column, container, image, row, text};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
 
+use crate::data::art;
 use crate::data::model::{metrics_text, Game, InstallStatus, Progress};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
@@ -12,14 +13,24 @@ use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::Pop;
 use crate::widgets::wave_progress::WaveProgress;
 
-/// A rounded portrait cover image at a fixed size.
+/// A rounded portrait cover image at a fixed size (a plain rounded panel
+/// when this build has no art for the game).
 pub fn cover<'a, M: 'a>(game: &Game, width: f32, height: f32) -> Element<'a, M> {
-    image(game.art.cover.clone())
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
-        .content_fit(ContentFit::Cover)
-        .border_radius(10.0)
-        .into()
+    match art::for_app(game.app_id) {
+        Some(game_art) => image(game_art.cover.clone())
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+            .content_fit(ContentFit::Cover)
+            .border_radius(10.0)
+            .into(),
+        None => container(theme::space(Length::Fixed(width), Length::Fixed(height)))
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(theme::SURFACE_HIGH)),
+                border: Border { radius: 10.0.into(), ..Border::default() },
+                ..container::Style::default()
+            })
+            .into(),
+    }
 }
 
 pub fn dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {

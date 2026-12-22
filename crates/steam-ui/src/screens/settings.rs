@@ -6,6 +6,8 @@
 use iced::widget::{column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Theme};
 
+pub use steam_backend::SpeedLimit;
+
 use crate::data::model::Account;
 use crate::icons::{self, icon};
 use crate::theme::{self, Accent, Tokens};
@@ -14,35 +16,6 @@ use crate::widgets::flow::FlowRow;
 use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::Pop;
 use crate::widgets::switch::Switch;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpeedLimit {
-    #[default]
-    Unlimited,
-    Ten,
-    Five,
-}
-
-impl SpeedLimit {
-    pub const ALL: [SpeedLimit; 3] = [SpeedLimit::Unlimited, SpeedLimit::Ten, SpeedLimit::Five];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SpeedLimit::Unlimited => "Onbeperkt",
-            SpeedLimit::Ten => "10 MB/s",
-            SpeedLimit::Five => "5 MB/s",
-        }
-    }
-
-    /// How the mock download speed scales with the limit choice.
-    pub fn factor(self) -> f32 {
-        match self {
-            SpeedLimit::Unlimited => 1.0,
-            SpeedLimit::Ten => 0.55,
-            SpeedLimit::Five => 0.3,
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum Message {

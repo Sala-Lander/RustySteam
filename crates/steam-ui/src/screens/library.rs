@@ -1,20 +1,18 @@
 //! Library screen: filterable list on the left, rich detail panel on the
-//! right. Owns all game state (install progress, queue, launch timers,
-//! completed list) so both the Downloads screen and the detail panel read
-//! from one source of truth; `app.rs` drives `advance()` from the frame
-//! subscription and turns the returned events into snackbars.
+//! right. The games themselves live in `steam-backend`; this screen keeps
+//! only what the view needs (search text, filter, selection, the detail
+//! fade clock) and shows the latest snapshot the backend sent. The
+//! Downloads screen and the detail panel read from this same state.
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use iced::widget::{column, container, image, row, scrollable, stack, text, text_input};
 use iced::{Alignment, ContentFit, Element, Length, Theme};
 
-use crate::data::mock;
-use crate::data::model::{mb_to_bytes, AppId, Game, InstallStatus, Progress};
+use crate::data::art;
+use crate::data::model::{AppId, CompletedItem, Game, InstallStatus, LibrarySnapshot};
 use crate::icons::{self, icon};
 use crate::motion::{self, Curve, DETAIL_FADE};
-use crate::screens::settings::SpeedLimit;
 use crate::theme::{self, Tokens};
 use crate::widgets::flow::FlowRow;
 use crate::widgets::game_tile::{install_progress, library_row, status_chip_hero};
@@ -56,19 +54,6 @@ impl Filter {
 }
 
 #[derive(Debug, Clone)]
-pub struct CompletedItem {
-    pub title: String,
-    pub size_label: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    None,
-    Completed(AppId),
-    Launched(AppId),
-}
-
-#[derive(Debug, Clone)]
 pub enum Message {
     SearchChanged(String),
     SearchCleared,
@@ -81,6 +66,10 @@ pub enum Message {
     PropertiesRequested(AppId),
 }
 
+/// Sentinel for "no detail state seen yet": the library starts empty until
+/// the backend sends its first snapshot.
+const NO_KIND: u8 = u8::MAX;
+
 pub struct State {
     games: Vec<Game>,
     selected: AppId,
@@ -90,8 +79,6 @@ pub struct State {
     install_dir: String,
     /// Wave clock frozen while a download is paused.
     frozen_secs: f32,
-    launching: Option<(AppId, Instant)>,
-    last_tick: Instant,
     /// When the right-hand detail pane last changed game or state; drives
     /// its fade-in.
     detail_started: Instant,
@@ -100,21 +87,16 @@ pub struct State {
 
 impl State {
     pub fn new() -> Self {
-        let games = mock::initial_games();
-        let selected = games[0].app_id;
-        let last_detail_kind = status_kind(&games[0].status);
         Self {
-            games,
-            selected,
+            games: Vec::new(),
+            selected: AppId(0),
             search: String::new(),
             filter: Filter::All,
             completed: Vec::new(),
-            install_dir: mock::default_install_dir(),
+            install_dir: String::new(),
             frozen_secs: 0.0,
-            launching: None,
-            last_tick: Instant::now(),
             detail_started: Instant::now(),
-            last_detail_kind,
+            last_detail_kind: NO_KIND,
         }
     }
 
@@ -130,22 +112,35 @@ impl State {
         self.game(self.selected)
     }
 
-    /// True while something on this screen moves on its own: a download is
-    /// running, a launch is pending, or the detail pane is fading in.
-    pub fn is_animating(&self, now: Instant) -> bool {
-        self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }))
-            || self.launching.is_some()
-            || now.saturating_duration_since(self.detail_started) < DETAIL_FADE
-    }
-
-    pub fn set_install_dir(&mut self, dir: &str) {
-        self.install_dir = dir.to_string();
-        let path = PathBuf::from(dir);
-        for game in &mut self.games {
-            if let InstallStatus::Installed { install_dir, .. } = &mut game.status {
-                *install_dir = path.clone();
+    /// Take the library exactly as the backend just sent it: games,
+    /// completed downloads and the install folder. Picks the first game
+    /// when the current selection is gone (the very first snapshot), freezes
+    /// the wave clock when a download becomes paused, and restarts the
+    /// detail fade when the selected game moves to another state.
+    pub fn apply_snapshot(&mut self, snapshot: LibrarySnapshot) {
+        let now = Instant::now();
+        let was_paused = self.paused_any();
+        self.games = snapshot.games;
+        self.completed = snapshot.completed;
+        self.install_dir = snapshot.install_dir;
+        if self.game(self.selected).is_none() {
+            if let Some(first) = self.games.first() {
+                self.selected = first.app_id;
+                self.last_detail_kind = status_kind(&first.status);
+                self.detail_started = now;
             }
         }
+        if !was_paused && self.paused_any() {
+            self.frozen_secs = theme::now_secs();
+        }
+        self.sync_detail_kind(now);
+    }
+
+    /// True while something on this screen moves on its own: a download is
+    /// running, a launch is starting, or the detail pane is fading in.
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. } | InstallStatus::Launching))
+            || now.saturating_duration_since(self.detail_started) < DETAIL_FADE
     }
 
     pub fn paused_any(&self) -> bool {
@@ -182,7 +177,7 @@ impl State {
     }
 
     pub fn is_launching(&self, id: AppId) -> bool {
-        self.launching.map(|(launching, _)| launching) == Some(id)
+        self.game(id).map(|g| g.status == InstallStatus::Launching).unwrap_or(false)
     }
 
     pub fn update(&mut self, message: Message) {
@@ -205,237 +200,6 @@ impl State {
             }
             _ => {}
         }
-    }
-
-    fn game_mut(&mut self, id: AppId) -> Option<&mut Game> {
-        self.games.iter_mut().find(|g| g.app_id == id)
-    }
-
-    fn eff_speed(game: &Game, limit: SpeedLimit) -> u64 {
-        mb_to_bytes(game.speed_base * limit.factor())
-    }
-
-    fn fresh_progress(&self, id: AppId, limit: SpeedLimit) -> Progress {
-        match self.game(id) {
-            Some(game) => Progress {
-                bytes_done: 0,
-                bytes_total: mb_to_bytes(game.size_mb),
-                bytes_per_sec: Self::eff_speed(game, limit),
-            },
-            None => Progress { bytes_done: 1, bytes_total: 1, bytes_per_sec: 0 },
-        }
-    }
-
-    fn installed_status(&self, id: AppId) -> InstallStatus {
-        match self.game(id) {
-            Some(game) => InstallStatus::Installed {
-                install_dir: PathBuf::from(&self.install_dir),
-                size_on_disk_bytes: mb_to_bytes(game.size_mb),
-            },
-            None => InstallStatus::NotInstalled,
-        }
-    }
-
-    /// Starts a download (or queues it behind an active one). Returns true
-    /// when the download actually started immediately.
-    pub fn start_download(&mut self, id: AppId, limit: SpeedLimit) -> bool {
-        let Some(game) = self.game(id) else {
-            return false;
-        };
-        if game.status.is_installed_or_better() || game.status.is_downloading() || game.status == InstallStatus::Queued {
-            return false;
-        }
-        let has_active = self.games.iter().any(|g| g.status.is_downloading());
-        if has_active {
-            if let Some(g) = self.game_mut(id) {
-                g.status = InstallStatus::Queued;
-            }
-            false
-        } else {
-            let progress = self.fresh_progress(id, limit);
-            if let Some(g) = self.game_mut(id) {
-                g.status = InstallStatus::Installing { progress };
-            }
-            true
-        }
-    }
-
-    fn promote_next(&mut self, limit: SpeedLimit) {
-        if self.games.iter().any(|g| g.status.is_downloading()) {
-            return;
-        }
-        let Some(id) = self.games.iter().find(|g| g.status == InstallStatus::Queued).map(|g| g.app_id) else {
-            return;
-        };
-        let progress = self.fresh_progress(id, limit);
-        if let Some(g) = self.game_mut(id) {
-            g.status = InstallStatus::Installing { progress };
-        }
-    }
-
-    fn finish_download(&mut self, id: AppId, limit: SpeedLimit) {
-        let status = self.installed_status(id);
-        if let Some(game) = self.game_mut(id) {
-            if game.playtime == "—" {
-                game.playtime = "0 min".into();
-            }
-            game.last_played = "vandaag".into();
-            game.status = status;
-            let item = CompletedItem { title: game.name.clone(), size_label: game.size_label.clone() };
-            self.completed.insert(0, item);
-        }
-        self.promote_next(limit);
-    }
-
-    /// Cancels a download or removes a queued game. Returns whether an
-    /// active download was cancelled.
-    pub fn cancel(&mut self, id: AppId, limit: SpeedLimit) -> bool {
-        let Some(game) = self.game_mut(id) else {
-            return false;
-        };
-        let was_active = game.status.is_downloading();
-        if !(was_active || game.status == InstallStatus::Queued) {
-            return false;
-        }
-        game.status = InstallStatus::NotInstalled;
-        if was_active {
-            self.promote_next(limit);
-        }
-        was_active
-    }
-
-    pub fn uninstall(&mut self, id: AppId) -> bool {
-        let Some(game) = self.game(id) else {
-            return false;
-        };
-        if !game.status.is_installed_or_better() {
-            return false;
-        }
-        if self.launching.map(|(launching, _)| launching) == Some(id) {
-            self.launching = None;
-        }
-        if let Some(game) = self.game_mut(id) {
-            game.status = InstallStatus::NotInstalled;
-        }
-        true
-    }
-
-    pub fn toggle_pause(&mut self, id: AppId) {
-        let Some(game) = self.game_mut(id) else {
-            return;
-        };
-        match &game.status {
-            InstallStatus::Installing { progress } => {
-                game.status = InstallStatus::Paused { progress: progress.clone() };
-            }
-            InstallStatus::Paused { progress } => {
-                game.status = InstallStatus::Installing { progress: progress.clone() };
-            }
-            _ => return,
-        }
-        self.frozen_secs = theme::now_secs();
-    }
-
-    pub fn toggle_pause_all(&mut self) {
-        let any_installing = self.games.iter().any(|g| matches!(g.status, InstallStatus::Installing { .. }));
-        if any_installing {
-            self.frozen_secs = theme::now_secs();
-            for game in &mut self.games {
-                if let InstallStatus::Installing { progress } = &game.status {
-                    game.status = InstallStatus::Paused { progress: progress.clone() };
-                }
-            }
-        } else {
-            for game in &mut self.games {
-                if let InstallStatus::Paused { progress } = &game.status {
-                    game.status = InstallStatus::Installing { progress: progress.clone() };
-                }
-            }
-        }
-    }
-
-    /// Launches an installed game; returns false if another launch is still
-    /// in flight or the game isn't installed.
-    pub fn launch(&mut self, id: AppId, now: Instant) -> bool {
-        if self.launching.is_some() {
-            return false;
-        }
-        let Some(game) = self.game_mut(id) else {
-            return false;
-        };
-        if !matches!(game.status, InstallStatus::Installed { .. }) {
-            return false;
-        }
-        game.status = InstallStatus::Launching;
-        self.launching = Some((id, now + Duration::from_millis(900)));
-        true
-    }
-
-    pub fn stop(&mut self, id: AppId) -> bool {
-        let launch_pending = self.launching.map(|(launching, _)| launching) == Some(id);
-        let is_running = self.game(id).map(|g| g.status == InstallStatus::Running).unwrap_or(false);
-        if !launch_pending && !is_running {
-            return false;
-        }
-        if launch_pending {
-            self.launching = None;
-        }
-        let status = self.installed_status(id);
-        if let Some(game) = self.game_mut(id) {
-            game.status = status;
-        }
-        true
-    }
-
-    /// Called every frame (and on slower ticks) while signed in: advances
-    /// downloads, finishes launching timers and reports what happened.
-    pub fn advance(&mut self, now: Instant, limit: SpeedLimit) -> Event {
-        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.15);
-        self.last_tick = now;
-
-        let mut finished: Option<AppId> = None;
-        for game in &mut self.games {
-            let speed = mb_to_bytes(game.speed_base * limit.factor());
-            if let InstallStatus::Installing { progress } = &mut game.status {
-                progress.bytes_per_sec = speed;
-                let add = (speed as f64 * dt as f64) as u64;
-                progress.bytes_done = progress.bytes_done.saturating_add(add).min(progress.bytes_total);
-                if progress.bytes_done >= progress.bytes_total {
-                    progress.bytes_done = progress.bytes_total;
-                    finished = Some(game.app_id);
-                }
-            }
-        }
-        if let Some(id) = finished {
-            self.finish_download(id, limit);
-            self.sync_detail_kind(now);
-            return Event::Completed(id);
-        }
-
-        if let Some((id, at)) = self.launching {
-            if now >= at {
-                self.launching = None;
-                // Only one game runs at a time.
-                let running_ids: Vec<AppId> = self.games.iter().filter(|g| g.is_playing()).map(|g| g.app_id).collect();
-                for running in running_ids {
-                    let status = self.installed_status(running);
-                    if let Some(g) = self.game_mut(running) {
-                        g.status = status;
-                    }
-                }
-                if let Some(game) = self.game_mut(id) {
-                    game.status = InstallStatus::Running;
-                    game.last_played = "vandaag".into();
-                    if game.playtime == "—" {
-                        game.playtime = "0 min".into();
-                    }
-                }
-                self.sync_detail_kind(now);
-                return Event::Launched(id);
-            }
-        }
-        self.sync_detail_kind(now);
-        Event::None
     }
 
     /// Starts the detail fade again when the selected game switches between
@@ -639,19 +403,19 @@ impl State {
         .align_x(Alignment::Start)
         .align_y(Alignment::End)
         .padding(theme::padding4(0.0, 22.0, 18.0, 22.0));
+        let hero_image: Element<'_, Message> = match art::for_app(game.app_id) {
+            Some(game_art) => image(game_art.hero.clone())
+                .width(Length::Fill)
+                .height(Length::Fixed(252.0))
+                .content_fit(ContentFit::Cover)
+                .border_radius(20.0)
+                .into(),
+            None => theme::space(Length::Fill, Length::Fixed(252.0)).into(),
+        };
         let hero = container(
-            stack![
-                image(game.art.hero.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(252.0))
-                    .content_fit(ContentFit::Cover)
-                    .border_radius(20.0),
-                scrim,
-                chip_overlay,
-                title_block,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fixed(252.0)),
+            stack![hero_image, scrim, chip_overlay, title_block]
+                .width(Length::Fill)
+                .height(Length::Fixed(252.0)),
         )
         .width(Length::Fill)
         .height(Length::Fixed(252.0))

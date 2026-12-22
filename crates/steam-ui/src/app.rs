@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use iced::widget::{column, container, mouse_area, row, stack, text, text_input};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
-use crate::data::mock;
+use crate::backend::{self, Bridge};
 use crate::data::model::{Account, AppId, InstallStatus};
 use crate::icons::{self, icon};
 use crate::motion::{
@@ -28,6 +28,7 @@ use crate::widgets::game_tile;
 use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::{Morph, Pop, Reveal, Zoom};
 use crate::widgets::title_bar;
+use steam_backend::{Command, ConnectionState, LoginErrorKind};
 
 pub const VIEW_TOTAL: Duration = Duration::from_millis(390);
 
@@ -114,6 +115,7 @@ struct Snack {
 }
 
 pub struct App {
+    backend: Bridge,
     window_id: Option<iced::window::Id>,
     maximized: bool,
     booted: bool,
@@ -139,6 +141,7 @@ pub struct App {
 pub enum Message {
     WindowOpened(iced::window::Id),
     Frame,
+    Backend(backend::Event),
     TitleBar(title_bar::Message),
     NavSelected(NavDestination),
     Login(login::Message),
@@ -166,7 +169,9 @@ pub enum Message {
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
+        let (backend, run_backend) = Bridge::start();
         let app = Self {
+            backend,
             window_id: None,
             maximized: false,
             booted: false,
@@ -178,7 +183,7 @@ impl App {
             remember_me: false,
             accent: Accent::default(),
             speed_limit: SpeedLimit::Unlimited,
-            install_dir: mock::default_install_dir(),
+            install_dir: steam_backend::default_install_dir(),
             dir_input: String::new(),
             nav: NavDestination::Library,
             view_transition: None,
@@ -193,7 +198,8 @@ impl App {
         });
         // Saved-session detection is switched off for now: always start on
         // the sign-in form and never read, write or clear the real token.
-        (app, capture_window_id)
+        // The backend actor runs as a startup task for the whole app run.
+        (app, Task::batch([capture_window_id, run_backend.discard()]))
     }
 
     pub fn title(&self) -> String {
@@ -209,10 +215,11 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        // Only keep ticking while something really moves; an idle window
-        // draws nothing. Widget-local motion (hover, ripple, switches, pop
+        // Backend events arrive for the whole app run. The frame timer only
+        // ticks while something really moves, so an idle window draws
+        // nothing. Widget-local motion (hover, ripple, switches, pop
         // checks) requests its own redraws from the redraw event instead.
-        if self.is_animating() {
+        let frames = if self.is_animating() {
             iced::window::frames().map(|_| Message::Frame)
         } else if self.snack.is_some() {
             // A visible snackbar waits 4 s before it slides away: check its
@@ -220,7 +227,8 @@ impl App {
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Frame)
         } else {
             Subscription::none()
-        }
+        };
+        Subscription::batch([self.backend.subscription().map(Message::Backend), frames])
     }
 
     /// Whether any app-level animation or timer still needs frames.
@@ -256,6 +264,10 @@ impl App {
                 self.on_frame();
                 Task::none()
             }
+            Message::Backend(event) => {
+                self.handle_backend(event);
+                Task::none()
+            }
             Message::TitleBar(msg) => self.handle_title_bar(msg),
             Message::NavSelected(dest) => {
                 if self.screen == ScreenKind::Main {
@@ -265,7 +277,10 @@ impl App {
             }
             Message::Login(msg) => {
                 if let Some(state) = self.login.as_mut() {
-                    let _ = state.update(msg);
+                    match state.update(msg) {
+                        login::Outcome::Command(command) => self.backend.send(command),
+                        login::Outcome::None | login::Outcome::LoggedIn { .. } => {}
+                    }
                 }
                 Task::none()
             }
@@ -345,7 +360,7 @@ impl App {
         if self.booted || self.window_id.is_none() {
             return;
         }
-        self.login = Some(Box::new(login::State::new(None)));
+        self.login = Some(Box::new(login::State::new()));
         self.screen = ScreenKind::Login;
         self.booted = true;
     }
@@ -398,34 +413,6 @@ impl App {
             }
         }
 
-        // Login: advance the connecting steps.
-        if self.screen == ScreenKind::Login {
-            let mut outcome = None;
-            if let Some(state) = self.login.as_mut() {
-                if let login::Outcome::LoggedIn { account, remember } = state.advance(now) {
-                    outcome = Some((account, remember));
-                }
-            }
-            if let Some((account, remember)) = outcome {
-                self.finish_login(account, remember);
-            }
-        }
-
-        // Main: advance downloads and the launch timer.
-        if self.screen == ScreenKind::Main {
-            let event = self.library.advance(now, self.speed_limit);
-            match event {
-                library::Event::Completed(id) => {
-                    let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
-                    self.show_snack(format!("{title} is geïnstalleerd"), Some(("Spelen".into(), SnackAction::PlayCompleted(id))));
-                }
-                library::Event::Launched(id) => {
-                    let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
-                    self.show_snack(format!("{title} gestart · veel plezier!"), None);
-                }
-                library::Event::None => {}
-            }
-        }
     }
 
     fn handle_title_bar(&mut self, msg: title_bar::Message) -> Task<Message> {
@@ -453,8 +440,110 @@ impl App {
         self.dialog = None;
         self.screen = ScreenKind::Main;
         self.transition = Some(Transition { started: Instant::now() });
-        self.library.set_install_dir(&self.install_dir);
         self.show_snack(format!("Welkom terug, {persona}"), None);
+    }
+
+    // -- backend events ----------------------------------------------------
+
+    fn handle_backend(&mut self, event: backend::Event) {
+        match event {
+            backend::Event::Connection(ConnectionState::Offline) => {
+                self.show_snack(steam_backend::OFFLINE_MESSAGE, None);
+            }
+            backend::Event::Connection(_) => {}
+            backend::Event::LoginStep(step) => {
+                if self.screen == ScreenKind::Login {
+                    if let Some(state) = self.login.as_mut() {
+                        state.on_step(step);
+                    }
+                }
+            }
+            backend::Event::Guard(prompt) => {
+                if self.screen == ScreenKind::Login {
+                    if let Some(state) = self.login.as_mut() {
+                        state.on_guard(prompt);
+                    }
+                }
+            }
+            backend::Event::LoggedIn { account } => {
+                if self.screen == ScreenKind::Login {
+                    let outcome = self.login.as_mut().map(|state| state.on_logged_in(account));
+                    if let Some(login::Outcome::LoggedIn { account, remember }) = outcome {
+                        self.finish_login(account, remember);
+                    }
+                }
+            }
+            backend::Event::LoginFailed { kind, message } => {
+                if self.screen == ScreenKind::Login {
+                    if let Some(state) = self.login.as_mut() {
+                        state.on_failed(kind, message.clone());
+                    }
+                    // A wrong password or code is shown at the field itself;
+                    // everything else (no connection, timeout, ...) also gets
+                    // a friendly message in the snackbar.
+                    if !matches!(kind, LoginErrorKind::Credentials | LoginErrorKind::GuardCode) {
+                        self.show_snack(message, None);
+                    }
+                }
+            }
+            backend::Event::Library(snapshot) => {
+                self.install_dir = snapshot.install_dir.clone();
+                self.library.apply_snapshot(snapshot);
+            }
+            backend::Event::DownloadStarted { app_id } => {
+                self.show_snack(format!("Download gestart: {}", self.game_title(app_id)), None);
+            }
+            backend::Event::Queued { app_id } => {
+                self.show_snack(format!("In wachtrij gezet: {}", self.game_title(app_id)), None);
+            }
+            backend::Event::DownloadCompleted { app_id } => {
+                self.show_snack(
+                    format!("{} is geïnstalleerd", self.game_title(app_id)),
+                    Some(("Spelen".into(), SnackAction::PlayCompleted(app_id))),
+                );
+            }
+            backend::Event::DownloadCancelled { app_id, was_active } => {
+                let title = self.game_title(app_id);
+                if was_active {
+                    self.show_snack(format!("Download geannuleerd: {title}"), None);
+                } else {
+                    self.show_snack(format!("Uit wachtrij verwijderd: {title}"), None);
+                }
+            }
+            backend::Event::Uninstalled { app_id } => {
+                self.show_snack(format!("{} verwijderd", self.game_title(app_id)), None);
+            }
+            backend::Event::Launched { app_id } => {
+                self.show_snack(format!("{} gestart · veel plezier!", self.game_title(app_id)), None);
+            }
+            backend::Event::Stopped { app_id } => {
+                self.show_snack(format!("{} gestopt", self.game_title(app_id)), None);
+            }
+            backend::Event::InstallDirChanged => {
+                self.show_snack("Installatiemap bijgewerkt", None);
+            }
+            backend::Event::SignedOut => self.apply_signed_out(),
+        }
+    }
+
+    fn game_title(&self, id: AppId) -> String {
+        self.library.game(id).map(|g| g.name.clone()).unwrap_or_default()
+    }
+
+    /// The backend confirmed the sign-out: reset the session and slide back
+    /// to the sign-in screen with the previous account name filled in.
+    fn apply_signed_out(&mut self) {
+        let persona = self.account.as_ref().map(|a| a.persona_name.clone()).unwrap_or_default();
+        self.remember_me = false;
+        self.account = None;
+        self.presence = Presence::Online;
+        self.dialog = None;
+        self.snack = None;
+        self.profile = None;
+        self.view_transition = None;
+        self.login = Some(Box::new(login::State::for_sign_out(persona)));
+        self.screen = ScreenKind::Login;
+        self.transition = Some(Transition { started: Instant::now() });
     }
 
     // -- library / downloads / settings -----------------------------------
@@ -462,7 +551,7 @@ impl App {
     fn handle_library(&mut self, msg: library::Message) {
         match msg {
             library::Message::PrimaryAction(id) => self.primary_action(id),
-            library::Message::PauseToggled(id) => self.library.toggle_pause(id),
+            library::Message::PauseToggled(id) => self.backend.send(Command::PauseToggle { app_id: id }),
             library::Message::CancelRequested(id) => self.open_dialog(DialogKind::CancelDownload(id)),
             library::Message::PropertiesRequested(id) => self.open_dialog(DialogKind::Properties(id)),
             other => self.library.update(other),
@@ -470,44 +559,28 @@ impl App {
     }
 
     fn primary_action(&mut self, id: AppId) {
-        let Some(game) = self.library.game(id).cloned() else {
+        let Some(game) = self.library.game(id) else {
             return;
         };
-        if self.library.is_launching(id) {
-            return;
-        }
         match game.status {
             InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Queued => {
                 self.go_nav(NavDestination::Downloads);
             }
-            InstallStatus::Running => {
-                if self.library.stop(id) {
-                    self.show_snack(format!("{} gestopt", game.name), None);
-                }
-            }
+            InstallStatus::Running => self.backend.send(Command::Stop { app_id: id }),
             InstallStatus::NotInstalled | InstallStatus::Failed { .. } => {
                 self.open_dialog(DialogKind::Install(id));
             }
-            InstallStatus::Installed { .. } => {
-                self.library.launch(id, Instant::now());
-            }
+            InstallStatus::Installed { .. } => self.backend.send(Command::Launch { app_id: id }),
             InstallStatus::Launching => {}
         }
     }
 
     fn handle_downloads(&mut self, msg: downloads::Message) {
         match msg {
-            downloads::Message::PauseAllToggled => self.library.toggle_pause_all(),
-            downloads::Message::PauseToggled(id) => self.library.toggle_pause(id),
+            downloads::Message::PauseAllToggled => self.backend.send(Command::PauseAllToggle),
+            downloads::Message::PauseToggled(id) => self.backend.send(Command::PauseToggle { app_id: id }),
             downloads::Message::CancelRequested(id) => self.open_dialog(DialogKind::CancelDownload(id)),
-            downloads::Message::QueueRemove(id) => {
-                let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
-                if self.library.cancel(id, self.speed_limit) {
-                    self.show_snack(format!("Download geannuleerd: {title}"), None);
-                } else {
-                    self.show_snack(format!("Uit wachtrij verwijderd: {title}"), None);
-                }
-            }
+            downloads::Message::QueueRemove(id) => self.backend.send(Command::CancelDownload { app_id: id }),
             downloads::Message::GoLibrary => self.go_nav(NavDestination::Library),
         }
     }
@@ -522,7 +595,10 @@ impl App {
                 self.open_dialog(DialogKind::SignOut);
             }
             settings::Message::AccentChanged(accent) => self.accent = accent,
-            settings::Message::SpeedLimitChanged(limit) => self.speed_limit = limit,
+            settings::Message::SpeedLimitChanged(limit) => {
+                self.speed_limit = limit;
+                self.backend.send(Command::SetSpeedLimit(limit));
+            }
             settings::Message::DirEditRequested => {
                 self.dir_input = self.install_dir.clone();
                 self.open_dialog(DialogKind::DirEdit);
@@ -556,62 +632,32 @@ impl App {
     }
 
     fn confirm_install(&mut self, id: AppId) {
-        let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
         self.close_dialog();
-        let started = self.library.start_download(id, self.speed_limit);
         self.go_nav(NavDestination::Downloads);
-        if started {
-            self.show_snack(format!("Download gestart: {title}"), None);
-        } else {
-            self.show_snack(format!("In wachtrij gezet: {title}"), None);
-        }
+        self.backend.send(Command::Install { app_id: id });
     }
 
     fn confirm_cancel(&mut self, id: AppId) {
-        let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
         self.close_dialog();
-        let was_active = self.library.cancel(id, self.speed_limit);
-        if was_active {
-            self.show_snack(format!("Download geannuleerd: {title}"), None);
-        } else {
-            self.show_snack(format!("Uit wachtrij verwijderd: {title}"), None);
-        }
+        self.backend.send(Command::CancelDownload { app_id: id });
     }
 
     fn confirm_uninstall(&mut self, id: AppId) {
-        let title = self.library.game(id).map(|g| g.name.clone()).unwrap_or_default();
         self.close_dialog();
-        if self.library.uninstall(id) {
-            self.show_snack(format!("{title} verwijderd"), None);
-        }
+        self.backend.send(Command::Uninstall { app_id: id });
     }
 
     fn save_dir(&mut self) {
         let value = self.dir_input.trim().to_string();
         self.close_dialog();
         if !value.is_empty() {
-            self.install_dir = value.clone();
-            self.library.set_install_dir(&value);
-            self.show_snack("Installatiemap bijgewerkt", None);
+            self.backend.send(Command::SetInstallDir(value));
         }
     }
 
     fn confirm_sign_out(&mut self) {
-        let persona = self
-            .account
-            .as_ref()
-            .map(|a| a.persona_name.clone())
-            .unwrap_or_else(|| mock::default_persona().to_string());
-        self.remember_me = false;
-        self.account = None;
-        self.presence = Presence::Online;
-        self.dialog = None;
-        self.snack = None;
-        self.profile = None;
-        self.view_transition = None;
-        self.login = Some(Box::new(login::State::for_sign_out(persona)));
-        self.screen = ScreenKind::Login;
-        self.transition = Some(Transition { started: Instant::now() });
+        self.close_dialog();
+        self.backend.send(Command::SignOut);
     }
 
     // -- profile popup / snackbar -------------------------------------------
@@ -647,7 +693,7 @@ impl App {
         if let Some((_, SnackAction::PlayCompleted(id))) = snack.action {
             self.library.update(library::Message::GameSelected(id));
             self.go_nav(NavDestination::Library);
-            self.library.launch(id, Instant::now());
+            self.backend.send(Command::Launch { app_id: id });
         }
     }
 

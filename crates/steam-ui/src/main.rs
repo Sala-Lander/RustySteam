@@ -3,16 +3,16 @@
 //! Design 3's dark color-role system (see `theme.rs`) - "Steam, but in a
 //! near-black Google jasje", per the brief.
 //!
-//! This phase wires up every screen (login, library, downloads, settings)
-//! against the mock data in `data::mock` rather than the real
-//! steam-session/steam-content/steam-install/steam-launch crates - see
-//! `data/mock.rs`'s and `screens/library.rs`'s doc comments for exactly
-//! where that seam is, so the next phase swaps data sources in rather
-//! than rewriting screens.
+//! Every screen talks to `steam-backend` through the bridge in `backend`:
+//! the UI sends commands and receives updates, so no screen calls a Steam
+//! crate directly. The backend opens a real connection to Steam at startup;
+//! the sign-in flow and the demo library are placeholders that the next
+//! blocks replace with the real Steam calls, with the UI staying as it is.
 
 #![allow(dead_code)]
 
 mod app;
+mod backend;
 mod data;
 mod icons;
 mod motion;
