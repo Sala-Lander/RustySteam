@@ -7,21 +7,21 @@
 //!
 //! * at startup it opens a real connection to a Steam CM server (the same
 //!   code path as `steam-cli`), and reports [`ConnectionState`];
-//! * signing in ([`Command::Login`], [`Command::SubmitGuard`]) runs as a
-//!   small state machine that reports each step, the Steam Guard prompt and
-//!   the final account;
-//! * installing, downloading, launching and stopping are simulated on the
-//!   demo library from [`demo`], ticking at the same speed logic the UI
-//!   used before, so every screen keeps working with or without a
-//!   connection.
+//! * signing in ([`Command::Login`], [`Command::SubmitGuard`]) is real:
+//!   `steam-auth` checks the account name and password, asks for the Steam
+//!   Guard code (or waits for approval in the Steam app / by e-mail), polls
+//!   for the tokens and `steam-session` sends the real logon. The refresh
+//!   token stays in memory only, for as long as the app runs;
+//! * installing, downloading, launching and stopping are still simulated on
+//!   the demo library from [`demo`] until the next blocks use real licenses,
+//!   `steam-install` and `steam-launch`.
 //!
-//! The sign-in flow and the demo library are placeholders: the next blocks
-//! replace their bodies with `steam-auth`/`steam-session`, real licenses and
-//! `steam-install`/`steam-launch`. The commands, the events and the UI stay
-//! as they are.
+//! The commands, the events and the UI stay the same while the placeholder
+//! parts get their real code.
 
 mod connect;
 mod demo;
+mod login;
 mod messages;
 mod model;
 
@@ -34,18 +34,16 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
+use steam_auth::{AuthSession, GuardKind as AuthGuardKind};
 use steam_cm::CmConnection;
+use steam_session::LoggedOnSession;
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 
-use crate::demo::demo_account;
+use crate::login::{LoginEnd, LoginFuture, Relogin};
 
 /// How often an active download updates its progress.
 const TICK: Duration = Duration::from_millis(50);
-
-/// Time between the demo sign-in steps (stand-in for the real network
-/// calls `steam-auth` will make in the next block).
-const DEMO_STEP: Duration = Duration::from_millis(450);
 
 /// How long a launch shows "Starten…" before the game counts as running.
 const LAUNCH_DELAY: Duration = Duration::from_millis(900);
@@ -55,18 +53,22 @@ pub const OFFLINE_MESSAGE: &str = "Geen verbinding met Steam. Controleer je inte
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Option<CmConnection>> + Send>>;
 
-/// What the demo sign-in is waiting for.
-enum LoginWait {
-    /// The user is typing a Steam Guard code.
-    Code { account_name: String },
+/// One wake-up of the actor loop: a command, a timer, the connection attempt
+/// finishing, or the sign-in flow finishing.
+enum Step {
+    Command(Option<Command>),
+    Timer(Instant),
+    Connected(Option<CmConnection>),
+    Login(LoginEnd),
 }
 
-/// A scheduled follow-up of the demo sign-in.
-enum LoginTimer {
-    /// Show the "Bibliotheek laden" step.
-    LoadingLibrary { account_name: String },
-    /// Finish signing in as this account.
-    Finish { account_name: String },
+/// A sign-in that is waiting for the user to type a Steam Guard code. The
+/// connection stays with the session until the code (or a cancel) arrives.
+struct AwaitCode {
+    connection: CmConnection,
+    auth: AuthSession,
+    code_kind: AuthGuardKind,
+    account: String,
 }
 
 /// Starts the backend actor. It runs until the UI drops the command channel.
@@ -74,48 +76,74 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
     let mut actor = Actor::new(events);
     actor.emit(Event::Connection(ConnectionState::Connecting)).await;
     actor.emit_library().await;
-
-    let mut connect_fut: ConnectFuture = Box::pin(connect::connect());
-    let mut connect_done = false;
+    actor.start_connect();
 
     loop {
         let next = actor.next_deadline();
-        let timer = async {
-            match next {
-                Some(deadline) => tokio::time::sleep_until(TokioInstant::from_std(deadline)).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            result = &mut connect_fut, if !connect_done => {
-                connect_done = true;
-                actor.on_connected(result).await;
-            }
-            _ = timer => {
-                actor.on_timer(Instant::now()).await;
-            }
-            command = commands.recv() => {
-                match command {
-                    Some(command) => actor.on_command(command).await,
-                    // The UI is gone: there is nobody left to send updates to.
-                    None => break,
+        // Poll the connection attempt, the sign-in flow, the timer and the
+        // command channel together. The borrows of the actor end when the
+        // step is produced, so the handlers can use the actor again.
+        let step = {
+            let connect = &mut actor.connecting;
+            let sign_in = &mut actor.login;
+            let commands = &mut commands;
+            async move {
+                let connection = async {
+                    match connect.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<Option<CmConnection>>().await,
+                    }
+                };
+                let login = async {
+                    match sign_in.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<LoginEnd>().await,
+                    }
+                };
+                let timer = async {
+                    match next {
+                        Some(deadline) => tokio::time::sleep_until(TokioInstant::from_std(deadline)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    result = connection => Step::Connected(result),
+                    result = login => Step::Login(result),
+                    _ = timer => Step::Timer(Instant::now()),
+                    command = commands.recv() => Step::Command(command),
                 }
             }
+            .await
+        };
+        match step {
+            Step::Connected(connection) => actor.on_connected(connection).await,
+            Step::Login(end) => actor.on_login_end(end).await,
+            Step::Timer(now) => actor.on_timer(now).await,
+            Step::Command(Some(command)) => actor.on_command(command).await,
+            // The UI is gone: there is nobody left to send updates to.
+            Step::Command(None) => break,
         }
     }
 }
 
 struct Actor {
     events: mpsc::Sender<Event>,
-    connection: ConnectionState,
-    /// The open CM connection, kept alive for the real sign-in flow in the
-    /// next block.
-    _connection: Option<CmConnection>,
-    /// A sign-in request that arrived while the startup connection attempt
-    /// was still running.
-    waiting_for_connect: Option<String>,
-    login: Option<LoginWait>,
-    login_timer: Option<(Instant, LoginTimer)>,
+    connection_state: ConnectionState,
+    /// The running connection attempt, if any.
+    connecting: Option<ConnectFuture>,
+    /// An open connection that is not bound to a session or a sign-in.
+    connection: Option<CmConnection>,
+    /// The signed-on session; owns its connection.
+    session: Option<LoggedOnSession>,
+    /// The refresh token of the signed-on account, kept in memory only for
+    /// as long as the app runs (used to reconnect from the next block on).
+    relogin: Option<Relogin>,
+    /// A sign-in that arrived while the connection attempt was still running.
+    pending_login: Option<(String, String)>,
+    /// The running sign-in flow, if any.
+    login: Option<LoginFuture>,
+    /// Steam asked for a typed code for this sign-in.
+    await_code: Option<AwaitCode>,
     account: Option<Account>,
     games: Vec<Game>,
     completed: Vec<CompletedItem>,
@@ -130,11 +158,14 @@ impl Actor {
         let now = Instant::now();
         Self {
             events,
-            connection: ConnectionState::Connecting,
-            _connection: None,
-            waiting_for_connect: None,
+            connection_state: ConnectionState::Connecting,
+            connecting: None,
+            connection: None,
+            session: None,
+            relogin: None,
+            pending_login: None,
             login: None,
-            login_timer: None,
+            await_code: None,
             account: None,
             games: demo::initial_games(),
             completed: Vec::new(),
@@ -145,11 +176,13 @@ impl Actor {
         }
     }
 
-    async fn emit(&self, event: Event) {
+    // `&mut self` (not `&self`): the actor stays `Send` as long as no shared
+    // reference to it is held across an await point.
+    async fn emit(&mut self, event: Event) {
         let _ = self.events.send(event).await;
     }
 
-    async fn emit_library(&self) {
+    async fn emit_library(&mut self) {
         self.emit(Event::Library(LibrarySnapshot {
             games: self.games.clone(),
             completed: self.completed.clone(),
@@ -160,20 +193,30 @@ impl Actor {
 
     // -- connection ---------------------------------------------------------
 
+    /// Open a new connection attempt when none is running and none is open.
+    fn start_connect(&mut self) {
+        if self.connecting.is_some() || self.connection.is_some() || self.session.is_some() {
+            return;
+        }
+        self.connection_state = ConnectionState::Connecting;
+        self.connecting = Some(Box::pin(connect::connect()));
+    }
+
     async fn on_connected(&mut self, connection: Option<CmConnection>) {
+        self.connecting = None;
         match connection {
             Some(connection) => {
-                self._connection = Some(connection);
-                self.connection = ConnectionState::Online;
+                self.connection = Some(connection);
+                self.connection_state = ConnectionState::Online;
                 self.emit(Event::Connection(ConnectionState::Online)).await;
-                if let Some(account_name) = self.waiting_for_connect.take() {
-                    self.start_login(account_name).await;
+                if let Some((account, password)) = self.pending_login.take() {
+                    self.begin_login(account, password);
                 }
             }
             None => {
-                self.connection = ConnectionState::Offline;
+                self.connection_state = ConnectionState::Offline;
                 self.emit(Event::Connection(ConnectionState::Offline)).await;
-                if self.waiting_for_connect.take().is_some() {
+                if self.pending_login.take().is_some() {
                     self.emit(Event::LoginFailed {
                         kind: LoginErrorKind::Network,
                         message: OFFLINE_MESSAGE.to_string(),
@@ -188,15 +231,9 @@ impl Actor {
 
     async fn on_command(&mut self, command: Command) {
         match command {
-            // The password and code are only checked for emptiness by the
-            // UI in this block; `steam-auth` takes them over in block 2.
-            Command::Login { account, .. } => self.on_login(account).await,
-            Command::SubmitGuard { .. } => self.on_submit_guard().await,
-            Command::CancelLogin => {
-                self.waiting_for_connect = None;
-                self.login = None;
-                self.login_timer = None;
-            }
+            Command::Login { account, password } => self.on_login(account, password).await,
+            Command::SubmitGuard { code } => self.on_submit_guard(code).await,
+            Command::CancelLogin => self.on_cancel_login().await,
             Command::SignOut => self.on_sign_out().await,
             Command::Install { app_id } => self.on_install(app_id).await,
             Command::PauseToggle { app_id } => {
@@ -220,18 +257,19 @@ impl Actor {
         }
     }
 
-    // -- sign-in (placeholder until the steam-auth block) -------------------
+    // -- sign-in (steam-auth + steam-session) -------------------------------
 
-    async fn on_login(&mut self, account_name: String) {
-        // A new attempt replaces anything left from an earlier one.
-        self.login = None;
-        self.login_timer = None;
-        match self.connection {
-            ConnectionState::Online => self.start_login(account_name).await,
+    async fn on_login(&mut self, account: String, password: String) {
+        // Already signed in, or a sign-in is still running: nothing to do.
+        if self.session.is_some() || self.login.is_some() || self.await_code.is_some() {
+            return;
+        }
+        match self.connection_state {
+            ConnectionState::Online => self.begin_login(account, password),
             ConnectionState::Connecting => {
-                // The startup connection attempt is still running; continue
-                // with this sign-in as soon as it finishes.
-                self.waiting_for_connect = Some(account_name);
+                // The connection attempt is still running; continue with this
+                // sign-in as soon as it finishes.
+                self.pending_login = Some((account, password));
             }
             ConnectionState::Offline => {
                 self.emit(Event::LoginFailed {
@@ -239,53 +277,131 @@ impl Actor {
                     message: OFFLINE_MESSAGE.to_string(),
                 })
                 .await;
+                // Try again in the background, so a retry works when the
+                // network is back.
+                self.start_connect();
             }
         }
     }
 
-    async fn start_login(&mut self, account_name: String) {
-        self.emit(Event::LoginStep(LoginStep::CheckingAccount)).await;
-        self.login = Some(LoginWait::Code { account_name });
-        self.emit(Event::Guard(GuardPrompt::Code { kind: GuardKind::DeviceCode, hint: None })).await;
-    }
-
-    async fn on_submit_guard(&mut self) {
-        // Placeholder check: the demo accepts every code; the real Steam
-        // Guard check in `steam-auth` replaces this in the next block.
-        let Some(LoginWait::Code { account_name }) = self.login.take() else {
+    fn begin_login(&mut self, account: String, password: String) {
+        let Some(connection) = self.connection.take() else {
+            // No free connection: connect again and keep this sign-in for
+            // when the connection is up.
+            self.pending_login = Some((account, password));
+            self.start_connect();
             return;
         };
-        self.emit(Event::LoginStep(LoginStep::CheckingGuard)).await;
-        self.login_timer = Some((Instant::now() + DEMO_STEP, LoginTimer::LoadingLibrary { account_name }));
+        self.login = Some(login::begin_login(connection, account, password, self.events.clone()));
     }
 
-    async fn tick_login(&mut self, now: Instant) {
-        let Some((at, _)) = &self.login_timer else {
-            return;
-        };
-        if now < *at {
+    async fn on_submit_guard(&mut self, code: String) {
+        if self.login.is_some() {
             return;
         }
-        let Some((_, timer)) = self.login_timer.take() else {
+        let Some(waiting) = self.await_code.take() else {
             return;
         };
-        match timer {
-            LoginTimer::LoadingLibrary { account_name } => {
-                self.emit(Event::LoginStep(LoginStep::LoadingLibrary)).await;
-                self.login_timer = Some((now + DEMO_STEP, LoginTimer::Finish { account_name }));
+        self.login = Some(login::submit_code(
+            waiting.connection,
+            waiting.auth,
+            code,
+            waiting.code_kind,
+            waiting.account,
+            self.events.clone(),
+        ));
+    }
+
+    async fn on_cancel_login(&mut self) {
+        self.pending_login = None;
+        if self.login.take().is_some() && self.connection.is_none() && self.session.is_none() {
+            // The running flow owned the connection; dropping it closed the
+            // connection. Open a fresh one so the next sign-in is ready.
+            self.start_connect();
+        }
+        if let Some(waiting) = self.await_code.take() {
+            if self.connection.is_none() && self.session.is_none() {
+                self.connection = Some(waiting.connection);
+                self.connection_state = ConnectionState::Online;
             }
-            LoginTimer::Finish { account_name } => {
-                let account = demo_account(account_name);
+        }
+    }
+
+    async fn on_login_end(&mut self, end: LoginEnd) {
+        self.login = None;
+        match end {
+            LoginEnd::NeedCode {
+                connection,
+                auth,
+                code_kind,
+                account,
+                prompt,
+            } => {
+                self.await_code = Some(AwaitCode {
+                    connection,
+                    auth,
+                    code_kind,
+                    account,
+                });
+                self.emit(Event::Guard(prompt)).await;
+            }
+            LoginEnd::CodeRejected {
+                connection,
+                auth,
+                code_kind,
+                account,
+                message,
+            } => {
+                self.await_code = Some(AwaitCode {
+                    connection,
+                    auth,
+                    code_kind,
+                    account,
+                });
+                self.emit(Event::LoginFailed {
+                    kind: LoginErrorKind::GuardCode,
+                    message,
+                })
+                .await;
+            }
+            LoginEnd::LoggedIn {
+                session,
+                relogin,
+                account,
+            } => {
+                self.session = Some(session);
+                self.relogin = Some(relogin);
                 self.account = Some(account.clone());
                 self.emit(Event::LoggedIn { account }).await;
+            }
+            LoginEnd::Failed {
+                connection,
+                kind,
+                message,
+            } => {
+                match connection {
+                    Some(connection) => {
+                        self.connection = Some(connection);
+                        self.connection_state = ConnectionState::Online;
+                    }
+                    // The flow lost its connection: open a fresh one so a
+                    // retry works.
+                    None => self.start_connect(),
+                }
+                self.emit(Event::LoginFailed { kind, message }).await;
             }
         }
     }
 
     async fn on_sign_out(&mut self) {
-        self.waiting_for_connect = None;
+        self.pending_login = None;
+        // Dropping a running sign-in closes the connection it used. The
+        // session and the refresh token leave memory here; nothing was
+        // ever written to disk.
         self.login = None;
-        self.login_timer = None;
+        self.await_code = None;
+        self.session = None;
+        self.relogin = None;
         self.account = None;
         // A launch that was still starting is cancelled again. Running games
         // and downloads keep their state and continue after the next sign-in,
@@ -310,6 +426,11 @@ impl Actor {
             self.emit_library().await;
         }
         self.emit(Event::SignedOut).await;
+        if self.connection.is_none() {
+            // The signed-on connection went away with the session. Open a
+            // fresh one so the next sign-in is ready.
+            self.start_connect();
+        }
     }
 
     // -- library / downloads / launch (placeholder until blocks 3 and 4) ---
@@ -428,8 +549,8 @@ impl Actor {
     // -- timers -------------------------------------------------------------
 
     /// The next moment the actor has to wake up for, if any: a download
-    /// tick, a launch finishing, or a demo sign-in step. When there is
-    /// nothing to do the actor sleeps until the next command arrives.
+    /// tick or a launch finishing. When there is nothing to do the actor
+    /// sleeps until the next command arrives.
     fn next_deadline(&self) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let mut consider = |at: Instant| {
@@ -448,16 +569,12 @@ impl Actor {
                 consider(at);
             }
         }
-        if let Some((at, _)) = &self.login_timer {
-            consider(*at);
-        }
         next
     }
 
     async fn on_timer(&mut self, now: Instant) {
         self.tick_games(now).await;
         self.tick_launch(now).await;
-        self.tick_login(now).await;
     }
 
     async fn tick_games(&mut self, now: Instant) {

@@ -170,8 +170,10 @@ impl State {
                     self.error_field = Some(Field::Pass);
                 } else {
                     self.user = user;
-                    // The backend checks the connection and the account,
-                    // then answers with a Steam Guard prompt or a failure.
+                    // Show the connecting checklist while the backend checks
+                    // the account with Steam; the backend answers with the
+                    // Steam Guard prompt, a failure or the signed-in account.
+                    self.begin_connect(0);
                     return Outcome::Command(Command::Login {
                         account: self.user.clone(),
                         password: self.password.clone(),

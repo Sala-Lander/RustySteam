@@ -5,16 +5,10 @@
 
 use std::path::PathBuf;
 
-use crate::model::{mb_to_bytes, Account, AppId, DepotInfo, Game, InstallStatus, Progress};
-
-pub const DEMO_STEAM_ID: u64 = 76_561_199_572_191_147;
+use crate::model::{mb_to_bytes, AppId, DepotInfo, Game, InstallStatus, Progress};
 
 pub fn default_install_dir() -> String {
     "C:\\Users\\Lander Calcoen\\Downloads\\Games".to_string()
-}
-
-pub fn demo_account(persona_name: String) -> Account {
-    Account { persona_name, steam_id: DEMO_STEAM_ID }
 }
 
 pub fn initial_games() -> Vec<Game> {

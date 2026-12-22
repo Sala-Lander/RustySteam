@@ -9,4 +9,6 @@ publish = false
 
 [dependencies]
 steam-cm = { path = "../steam-cm" }
-tokio = { workspace = true, features = ["sync"] }
+steam-auth = { path = "../steam-auth" }
+steam-session = { path = "../steam-session" }
+tokio = { workspace = true, features = ["sync", "time"] }

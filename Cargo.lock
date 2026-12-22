@@ -4686,7 +4686,9 @@ dependencies = [
 name = "steam-backend"
 version = "0.1.0"
 dependencies = [
+ "steam-auth",
  "steam-cm",
+ "steam-session",
  "tokio",
 ]
 

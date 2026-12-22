@@ -1,0 +1,470 @@
+//! Real sign-in: account name and password through `steam-auth`, Steam Guard
+//! (typed code, or approval in the Steam app / by e-mail link), then the
+//! signed-on CM session through `steam-session`.
+//!
+//! Every step is a plain future that runs inside the backend actor loop. The
+//! connection is moved into the future and comes back with the result. The
+//! refresh token is only kept in memory by the actor for as long as the app
+//! runs; nothing is read from or written to disk.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use steam_auth::{AuthError, AuthSession, GuardKind as AuthGuardKind, LoginTokens, PasswordEncryptError};
+use steam_cm::{CmConnection, ServiceMethodError};
+use steam_session::{LogOnError, LogOnParams, LoggedOnSession};
+use tokio::sync::mpsc;
+
+use crate::messages::{Event, GuardKind, GuardPrompt, LoginErrorKind, LoginStep};
+use crate::model::Account;
+use crate::OFFLINE_MESSAGE;
+
+/// Name Steam shows in the account's list of signed-in devices.
+const DEVICE_NAME: &str = "RustySteam";
+
+/// How often `PollAuthSessionStatus` is tried (the server suggests about
+/// five seconds between tries).
+const POLL_ATTEMPTS: u32 = 30;
+
+/// Time limit for one call that must answer (start and logon).
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+const WRONG_CREDENTIALS: &str =
+    "Accountnaam of wachtwoord is onjuist. Controleer je accountnaam en wachtwoord.";
+const WRONG_CREDENTIALS_EMAIL: &str =
+    "Accountnaam of wachtwoord is onjuist. Vul je accountnaam in, niet je e-mailadres.";
+const WRONG_CODE: &str = "De Steam Guard-code is onjuist. Controleer de code en probeer het opnieuw.";
+const EXPIRED_CODE: &str = "De Steam Guard-code is verlopen. Probeer het opnieuw.";
+const TOO_MANY_ATTEMPTS: &str = "Te veel pogingen. Wacht even en probeer het opnieuw.";
+const TIMED_OUT: &str = "Steam reageert niet op tijd. Probeer het opnieuw.";
+const NOT_CONFIRMED: &str = "De aanmelding is niet op tijd bevestigd. Probeer het opnieuw.";
+const EXPIRED: &str = "De aanmelding is verlopen. Probeer het opnieuw.";
+const REJECTED: &str = "Steam heeft de aanmelding geweigerd. Probeer het opnieuw.";
+const FAILED: &str = "Aanmelden is mislukt. Probeer het opnieuw.";
+
+pub type LoginFuture = Pin<Box<dyn Future<Output = LoginEnd> + Send>>;
+
+/// The login pieces kept in memory while the app runs, so the session can
+/// reconnect later. Never written to disk.
+pub struct Relogin {
+    #[allow(dead_code)] // read from the next block on
+    pub account_name: String,
+    #[allow(dead_code)] // read from the next block on
+    pub refresh_token: String,
+    #[allow(dead_code)] // read from the next block on
+    pub steam_id: u64,
+}
+
+/// How a sign-in flow ends, plus whatever it still owns at that point.
+pub enum LoginEnd {
+    /// Steam wants a typed Steam Guard code.
+    NeedCode {
+        connection: CmConnection,
+        auth: AuthSession,
+        code_kind: AuthGuardKind,
+        account: String,
+        prompt: GuardPrompt,
+    },
+    /// The code was not accepted; the same session waits for another try.
+    CodeRejected {
+        connection: CmConnection,
+        auth: AuthSession,
+        code_kind: AuthGuardKind,
+        account: String,
+        message: String,
+    },
+    /// Signed in: the session and the in-memory relogin pieces.
+    LoggedIn {
+        session: LoggedOnSession,
+        relogin: Relogin,
+        account: Account,
+    },
+    /// Signing in failed. `connection` is `None` when the flow lost it.
+    Failed {
+        connection: Option<CmConnection>,
+        kind: LoginErrorKind,
+        message: String,
+    },
+}
+
+/// Start signing in with an account name and password. Ends with a Steam
+/// Guard code prompt, a failed sign-in, or (when Steam needs no typed code)
+/// the signed-in session.
+pub fn begin_login(
+    connection: CmConnection,
+    account: String,
+    password: String,
+    events: mpsc::Sender<Event>,
+) -> LoginFuture {
+    Box::pin(async move {
+        emit(&events, Event::LoginStep(LoginStep::CheckingAccount)).await;
+        let mut connection = connection;
+        let result = tokio::time::timeout(
+            CALL_TIMEOUT,
+            steam_auth::begin_auth_session_via_credentials(&mut connection, &account, &password, DEVICE_NAME, None),
+        )
+        .await;
+        let auth = match result {
+            Ok(Ok(auth)) => auth,
+            Ok(Err(error)) => return begin_failed(&error, &account, connection),
+            Err(_) => {
+                return LoginEnd::Failed {
+                    connection: None,
+                    kind: LoginErrorKind::Timeout,
+                    message: TIMED_OUT.to_string(),
+                }
+            }
+        };
+
+        // A typed code is preferred when Steam offers one. Without it the
+        // sign-in is approved in the Steam app or through an e-mail link,
+        // which only needs polling while the connecting screen stays up.
+        let typed = auth.allowed_confirmations.iter().find_map(|confirmation| match confirmation.kind {
+            AuthGuardKind::EmailCode | AuthGuardKind::DeviceCode => {
+                Some((confirmation.kind, confirmation.message.clone()))
+            }
+            _ => None,
+        });
+        if let Some((code_kind, hint)) = typed {
+            return LoginEnd::NeedCode {
+                connection,
+                code_kind,
+                account,
+                prompt: GuardPrompt::Code {
+                    kind: guard_kind(code_kind),
+                    hint,
+                },
+                auth,
+            };
+        }
+        confirm_and_log_on(connection, auth, account, events).await
+    })
+}
+
+/// Send the typed Steam Guard code, poll for the tokens and log on.
+pub fn submit_code(
+    connection: CmConnection,
+    auth: AuthSession,
+    code: String,
+    code_kind: AuthGuardKind,
+    account: String,
+    events: mpsc::Sender<Event>,
+) -> LoginFuture {
+    Box::pin(async move {
+        emit(&events, Event::LoginStep(LoginStep::CheckingGuard)).await;
+        let mut connection = connection;
+        if let Err(error) = steam_auth::submit_steam_guard_code(&mut connection, &auth, &code, code_kind).await {
+            return code_failed(error, connection, auth, code_kind, account);
+        }
+        match steam_auth::poll_until_tokens(&mut connection, &auth, POLL_ATTEMPTS).await {
+            Ok(tokens) => log_on(connection, auth, tokens, account, events).await,
+            Err(error) => code_poll_failed(error, connection, auth, code_kind, account),
+        }
+    })
+}
+
+/// Poll for the tokens when no typed code is needed (no Steam Guard, or
+/// approval in the Steam app / by e-mail link), then log on.
+async fn confirm_and_log_on(
+    mut connection: CmConnection,
+    auth: AuthSession,
+    account: String,
+    events: mpsc::Sender<Event>,
+) -> LoginEnd {
+    emit(&events, Event::LoginStep(LoginStep::CheckingGuard)).await;
+    match steam_auth::poll_until_tokens(&mut connection, &auth, POLL_ATTEMPTS).await {
+        Ok(tokens) => log_on(connection, auth, tokens, account, events).await,
+        Err(error) => confirm_poll_failed(error, connection),
+    }
+}
+
+/// Send the real `CMsgClientLogon` with the refresh token and hand back the
+/// signed-on session.
+async fn log_on(
+    connection: CmConnection,
+    auth: AuthSession,
+    tokens: LoginTokens,
+    fallback_account: String,
+    events: mpsc::Sender<Event>,
+) -> LoginEnd {
+    let account_name = tokens
+        .account_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fallback_account);
+    emit(&events, Event::LoginStep(LoginStep::LoadingLibrary)).await;
+    let auth_steam_id = auth.steamid;
+    let params = LogOnParams {
+        account_name: &account_name,
+        refresh_token: &tokens.refresh_token,
+        steam_id: auth_steam_id,
+        cell_id: 0,
+        machine_name: DEVICE_NAME,
+    };
+    match tokio::time::timeout(CALL_TIMEOUT, LoggedOnSession::log_on(connection, params)).await {
+        Ok(Ok((session, _licenses))) => {
+            let steam_id = if session.steam_id != 0 {
+                session.steam_id
+            } else {
+                auth_steam_id
+            };
+            LoginEnd::LoggedIn {
+                session,
+                account: Account {
+                    persona_name: account_name.clone(),
+                    steam_id,
+                },
+                relogin: Relogin {
+                    account_name,
+                    refresh_token: tokens.refresh_token,
+                    steam_id,
+                },
+            }
+        }
+        Ok(Err(error)) => log_on_failed(error),
+        Err(_) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Timeout,
+            message: TIMED_OUT.to_string(),
+        },
+    }
+}
+
+// -- error classification ----------------------------------------------------
+
+async fn emit(events: &mpsc::Sender<Event>, event: Event) {
+    let _ = events.send(event).await;
+}
+
+fn guard_kind(kind: AuthGuardKind) -> GuardKind {
+    match kind {
+        AuthGuardKind::EmailCode => GuardKind::EmailCode,
+        _ => GuardKind::DeviceCode,
+    }
+}
+
+/// The Steam `EResult` of an auth error, if Steam answered with one.
+fn eresult_of(error: &AuthError) -> Option<i32> {
+    match error {
+        AuthError::ServiceMethod(ServiceMethodError::Failed { eresult, .. }) => Some(*eresult),
+        AuthError::PasswordEncrypt(PasswordEncryptError::ServiceMethod(ServiceMethodError::Failed {
+            eresult,
+            ..
+        })) => Some(*eresult),
+        _ => None,
+    }
+}
+
+fn begin_failed(error: &AuthError, account: &str, connection: CmConnection) -> LoginEnd {
+    match eresult_of(error) {
+        // Steam did not accept the account name / password pair.
+        Some(5) => {
+            let message = if account.contains('@') {
+                WRONG_CREDENTIALS_EMAIL
+            } else {
+                WRONG_CREDENTIALS
+            };
+            LoginEnd::Failed {
+                connection: Some(connection),
+                kind: LoginErrorKind::Credentials,
+                message: message.to_string(),
+            }
+        }
+        Some(84) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => match error {
+            AuthError::TimedOut => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Timeout,
+                message: TIMED_OUT.to_string(),
+            },
+            // A malformed RSA key from Steam is not a network problem, but
+            // the answer still did not work: keep the connection for a retry.
+            AuthError::PasswordEncrypt(error) if !matches!(error, PasswordEncryptError::ServiceMethod(_)) => {
+                LoginEnd::Failed {
+                    connection: Some(connection),
+                    kind: LoginErrorKind::Other,
+                    message: FAILED.to_string(),
+                }
+            }
+            _ => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Network,
+                message: OFFLINE_MESSAGE.to_string(),
+            },
+        },
+    }
+}
+
+fn code_failed(
+    error: AuthError,
+    connection: CmConnection,
+    auth: AuthSession,
+    code_kind: AuthGuardKind,
+    account: String,
+) -> LoginEnd {
+    match eresult_of(&error) {
+        Some(5 | 2 | 88) => LoginEnd::CodeRejected {
+            connection,
+            auth,
+            code_kind,
+            account,
+            message: WRONG_CODE.to_string(),
+        },
+        Some(65 | 27) => LoginEnd::CodeRejected {
+            connection,
+            auth,
+            code_kind,
+            account,
+            message: EXPIRED_CODE.to_string(),
+        },
+        // Too many tries: keep the prompt up so the user can wait and retry.
+        Some(84) => LoginEnd::CodeRejected {
+            connection,
+            auth,
+            code_kind,
+            account,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+    }
+}
+
+fn code_poll_failed(
+    error: AuthError,
+    connection: CmConnection,
+    auth: AuthSession,
+    code_kind: AuthGuardKind,
+    account: String,
+) -> LoginEnd {
+    if let AuthError::TimedOut = error {
+        return LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Timeout,
+            message: NOT_CONFIRMED.to_string(),
+        };
+    }
+    match eresult_of(&error) {
+        Some(5 | 2 | 65 | 27 | 88) => LoginEnd::CodeRejected {
+            connection,
+            auth,
+            code_kind,
+            account,
+            message: WRONG_CODE.to_string(),
+        },
+        Some(84) => LoginEnd::CodeRejected {
+            connection,
+            auth,
+            code_kind,
+            account,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+    }
+}
+
+fn confirm_poll_failed(error: AuthError, connection: CmConnection) -> LoginEnd {
+    if let AuthError::TimedOut = error {
+        return LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Timeout,
+            message: NOT_CONFIRMED.to_string(),
+        };
+    }
+    match eresult_of(&error) {
+        Some(5 | 2 | 27 | 65) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Expired,
+            message: EXPIRED.to_string(),
+        },
+        Some(84) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+    }
+}
+
+fn log_on_failed(error: LogOnError) -> LoginEnd {
+    match error {
+        LogOnError::Rejected(code) => match code {
+            3 | 13 | 20 => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Network,
+                message: OFFLINE_MESSAGE.to_string(),
+            },
+            5 | 8 | 12 | 15 | 18 | 26 | 27 => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Rejected,
+                message: REJECTED.to_string(),
+            },
+            _ => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Other,
+                message: FAILED.to_string(),
+            },
+        },
+        _ => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+    }
+}
