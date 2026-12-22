@@ -519,6 +519,9 @@ impl App {
             backend::Event::Launched { app_id } => {
                 self.show_snack(format!("{} started · have fun!", self.game_title(app_id)), None);
             }
+            backend::Event::LaunchFailed { message, .. } => {
+                self.show_snack(message, None);
+            }
             backend::Event::Stopped { app_id } => {
                 self.show_snack(format!("{} stopped", self.game_title(app_id)), None);
             }

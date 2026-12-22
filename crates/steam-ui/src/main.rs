@@ -5,9 +5,8 @@
 //!
 //! Every screen talks to `steam-backend` through the bridge in `backend`:
 //! the UI sends commands and receives updates, so no screen calls a Steam
-//! crate directly. The backend opens a real connection to Steam at startup;
-//! the sign-in flow and the demo library are placeholders that the next
-//! blocks replace with the real Steam calls, with the UI staying as it is.
+//! crate directly. The backend runs every real Steam call: connection and
+//! sign-in, the library, installs, launching and sign-out.
 
 #![allow(dead_code)]
 

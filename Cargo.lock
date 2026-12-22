@@ -4692,6 +4692,7 @@ dependencies = [
  "steam-content",
  "steam-crypto",
  "steam-install",
+ "steam-launch",
  "steam-protos",
  "steam-session",
  "steam-vdf",

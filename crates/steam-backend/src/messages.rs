@@ -98,6 +98,9 @@ pub enum Event {
     Uninstalled { app_id: AppId },
     /// A launch finished starting: the game is now running.
     Launched { app_id: AppId },
+    /// The game could not start; `message` is ready to show to the user.
+    LaunchFailed { app_id: AppId, message: String },
+    /// The game exited or was stopped.
     Stopped { app_id: AppId },
     InstallDirChanged,
     SignedOut,

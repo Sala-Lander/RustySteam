@@ -13,6 +13,7 @@ steam-auth = { path = "../steam-auth" }
 steam-session = { path = "../steam-session" }
 steam-content = { path = "../steam-content" }
 steam-install = { path = "../steam-install" }
+steam-launch = { path = "../steam-launch" }
 steam-vdf = { path = "../steam-vdf" }
 steam-protos = { path = "../steam-protos" }
 steam-crypto = { path = "../steam-crypto" }

@@ -17,10 +17,12 @@
 //!   downloaded into a local cache;
 //! * installing, pausing, resuming, cancelling and uninstalling are real:
 //!   `steam-content` + `steam-install` download the depots and write the
-//!   files. Launching a game is still simulated until the next block.
+//!   files;
+//! * launching, stopping and signing out are real too: `steam-launch`
+//!   builds and starts the game process from the app's PICS launch entries,
+//!   the backend watches the process until it exits, and signing out sends
+//!   the real `CMsgClientLogOff` to Steam.
 //!
-//! The commands, the events and the UI stay the same while placeholder
-//! parts get their real code.
 
 mod art;
 mod connect;
@@ -40,12 +42,15 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use steam_auth::{AuthSession, GuardKind as AuthGuardKind};
 use steam_cm::CmConnection;
+use steam_content::get_app_info;
+use steam_launch::{plan_launch, Target};
 use steam_session::LoggedOnSession;
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
@@ -54,8 +59,8 @@ use crate::install::{DownloadProgress, PrepareEnd};
 use crate::library::OwnedGame;
 use crate::login::{LoginEnd, LoginFuture, Relogin};
 
-/// How long a launch shows "Starting…" before the game counts as running.
-const LAUNCH_DELAY: Duration = Duration::from_millis(900);
+/// How often the backend checks whether the running game is still alive.
+const RUNNING_POLL: Duration = Duration::from_millis(500);
 
 /// Friendly text shown when Steam cannot be reached.
 pub const OFFLINE_MESSAGE: &str = "No connection to Steam. Check your internet and try again.";
@@ -63,6 +68,7 @@ pub const OFFLINE_MESSAGE: &str = "No connection to Steam. Check your internet a
 type ConnectFuture = Pin<Box<dyn Future<Output = Option<CmConnection>> + Send>>;
 type InstallFuture = Pin<Box<dyn Future<Output = InstallEnd> + Send>>;
 type ArtFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type LaunchFuture = Pin<Box<dyn Future<Output = LaunchEnd> + Send>>;
 
 /// One artwork update from the background art download.
 type ArtMsg = (AppId, String, String);
@@ -76,6 +82,7 @@ enum Step {
     Connected(Option<CmConnection>),
     Login(LoginEnd),
     Install(InstallEnd),
+    Launch(LaunchEnd),
     Progress(Option<DownloadProgress>),
     Art(Option<ArtMsg>),
     ArtJob,
@@ -94,6 +101,27 @@ struct AwaitCode {
 enum InstallEnd {
     Prepared { app_id: AppId, result: PrepareEnd },
     Downloaded { app_id: AppId, result: install::DownloadEnd },
+}
+
+/// The end of a launch: the real game process, or why it could not start.
+enum LaunchEnd {
+    Started {
+        session: LoggedOnSession,
+        game: GameSession,
+        child: Child,
+    },
+    Failed {
+        app_id: AppId,
+        game: Option<GameSession>,
+        session: Option<LoggedOnSession>,
+        message: String,
+    },
+}
+
+/// The real game process that is running right now.
+struct RunningGame {
+    session: GameSession,
+    child: Child,
 }
 
 /// The install that is being prepared or downloaded right now.
@@ -142,6 +170,7 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let connect = &mut actor.connecting;
             let sign_in = &mut actor.login;
             let install_run = &mut actor.install_run;
+            let launch_task = &mut actor.launching;
             let art_rx = &mut actor.art_rx;
             let art_task = &mut actor.art_task;
             let progress_rx = &mut actor.progress_rx;
@@ -163,6 +192,12 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     match install_run.as_mut() {
                         Some(run) => run.future_mut().await,
                         None => std::future::pending::<InstallEnd>().await,
+                    }
+                };
+                let launch = async {
+                    match launch_task.as_mut() {
+                        Some((_, _, future)) => future.await,
+                        None => std::future::pending::<LaunchEnd>().await,
                     }
                 };
                 let art_message = async {
@@ -188,6 +223,7 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     result = connection => Step::Connected(result),
                     result = login => Step::Login(result),
                     result = install => Step::Install(result),
+                    result = launch => Step::Launch(result),
                     message = art_message => Step::Art(message),
                     _ = art_job => Step::ArtJob,
                     message = progress => Step::Progress(message),
@@ -201,6 +237,7 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             Step::Connected(connection) => actor.on_connected(connection).await,
             Step::Login(end) => actor.on_login_end(end).await,
             Step::Install(end) => actor.on_install_end(end).await,
+            Step::Launch(end) => actor.on_launch_end(end).await,
             Step::Art(message) => actor.on_art(message).await,
             Step::ArtJob => {
                 actor.art_task = None;
@@ -255,10 +292,11 @@ struct Actor {
     /// Background cover/hero downloads.
     art_task: Option<ArtFuture>,
     art_rx: Option<mpsc::UnboundedReceiver<ArtMsg>>,
-    /// A launch that is still starting.
-    launching: Option<(GameSession, Instant)>,
-    /// The game that is running right now (simulated until the next block).
-    running: Option<GameSession>,
+    /// A launch that is still starting (asking Steam for the game info and
+    /// spawning the process).
+    launching: Option<(AppId, GameSession, LaunchFuture)>,
+    /// The real game process that is running right now.
+    running: Option<RunningGame>,
 }
 
 impl Actor {
@@ -486,7 +524,7 @@ impl Actor {
                 self.account = Some(account.clone());
                 self.build_library(&owned);
                 self.launching = None;
-                self.running = None;
+                self.kill_running();
                 self.completed.clear();
                 self.emit_library().await;
                 self.emit(Event::LoggedIn { account }).await;
@@ -582,11 +620,16 @@ impl Actor {
         self.cancel_after_prepare = None;
         self.art_task = None;
         self.art_rx = None;
-        self.session = None;
+        // Stop the real game process that is still running, if any.
+        self.kill_running();
+        self.launching = None;
+        // Real sign-out: send CMsgClientLogOff to Steam, then drop the
+        // session. The token leaves memory here; nothing was written to disk.
+        if let Some(mut session) = self.session.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.log_off()).await;
+        }
         self.relogin = None;
         self.account = None;
-        self.launching = None;
-        self.running = None;
         self.rate = None;
         self.games.clear();
         self.completed.clear();
@@ -928,16 +971,18 @@ impl Actor {
         if !game.status.is_installed_or_better() {
             return;
         }
+        // A launch that is still starting uses the Steam session; wait for
+        // it to finish before an uninstall can run.
+        if self.launching.is_some() {
+            return;
+        }
         let base = PathBuf::from(&self.install_dir);
         let dir = match &game.status {
             InstallStatus::Installed { install_dir, .. } => Some(install_dir.clone()),
-            _ => self.launching.as_ref().map(|(session, _)| session.install_dir.clone()),
+            _ => self.running.as_ref().map(|running| running.session.install_dir.clone()),
         };
-        if self.launching.as_ref().map(|(session, _)| session.app_id) == Some(id) {
-            self.launching = None;
-        }
-        if self.running.as_ref().map(|session| session.app_id) == Some(id) {
-            self.running = None;
+        if self.running.as_ref().map(|running| running.session.app_id) == Some(id) {
+            self.stop_running_process();
         }
         let _ = installed::remove_install(&base, id.0, dir.as_deref());
         if let Some(game) = self.game_mut(id) {
@@ -950,7 +995,7 @@ impl Actor {
     }
 
     async fn on_launch(&mut self, id: AppId) {
-        if self.launching.is_some() {
+        if self.launching.is_some() || self.running.is_some() {
             return;
         }
         let Some(game) = self.game(id) else {
@@ -963,37 +1008,142 @@ impl Actor {
         else {
             return;
         };
-        let session = GameSession {
+        let game_session = GameSession {
             app_id: id,
             install_dir: install_dir.clone(),
             size_bytes: *size_on_disk_bytes,
         };
+        let Some(mut session) = self.session.take() else {
+            // Not signed in / session lost: the game cannot start.
+            self.restore_installed(game_session);
+            self.emit_library().await;
+            self.emit(Event::LaunchFailed {
+                app_id: id,
+                message: "No connection to Steam. Sign in again and try again.".to_string(),
+            })
+            .await;
+            return;
+        };
         if let Some(game) = self.game_mut(id) {
             game.status = InstallStatus::Launching;
         }
-        self.launching = Some((session, Instant::now() + LAUNCH_DELAY));
         self.emit_library().await;
+
+        // The real launch: read the app's launch entries from Steam (PICS),
+        // pick the Windows x64 entry and start the executable.
+        let info = game_session.clone();
+        let future: LaunchFuture = Box::pin(async move {
+            let http = reqwest::Client::new();
+            let app_info = match get_app_info(&http, &mut session, id.0, None, false).await {
+                Ok(found) => found,
+                Err(error) => {
+                    return LaunchEnd::Failed {
+                        app_id: id,
+                        game: Some(info),
+                        session: Some(session),
+                        message: format!("Could not load the game info from Steam: {error}"),
+                    }
+                }
+            };
+            let plan = match plan_launch(&app_info, &info.install_dir, id.0, &Target::WINDOWS_X64, true) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return LaunchEnd::Failed {
+                        app_id: id,
+                        game: Some(info),
+                        session: Some(session),
+                        message: format!("Could not start the game: {error}"),
+                    }
+                }
+            };
+            let mut command = plan.command.command;
+            match command.spawn() {
+                Ok(child) => LaunchEnd::Started {
+                    session,
+                    game: info,
+                    child,
+                },
+                Err(error) => LaunchEnd::Failed {
+                    app_id: id,
+                    game: Some(info),
+                    session: Some(session),
+                    message: format!("Could not start the game: {error}"),
+                },
+            }
+        });
+        self.launching = Some((id, game_session, future));
+    }
+
+    async fn on_launch_end(&mut self, end: LaunchEnd) {
+        self.launching = None;
+        match end {
+            LaunchEnd::Started {
+                session: steam_session,
+                game,
+                child,
+            } => {
+                self.session = Some(steam_session);
+                let id = game.app_id;
+                if let Some(entry) = self.game_mut(id) {
+                    entry.status = InstallStatus::Running;
+                    entry.last_played = "Today".to_string();
+                    if entry.playtime == "—" {
+                        entry.playtime = "0 min".to_string();
+                    }
+                }
+                self.running = Some(RunningGame { session: game, child });
+                self.emit_library().await;
+                self.emit(Event::Launched { app_id: id }).await;
+            }
+            LaunchEnd::Failed {
+                app_id,
+                game,
+                session,
+                message,
+            } => {
+                if let Some(session) = session {
+                    self.session = Some(session);
+                }
+                if let Some(game) = game {
+                    self.restore_installed(game);
+                }
+                self.emit_library().await;
+                self.emit(Event::LaunchFailed { app_id, message }).await;
+            }
+        }
     }
 
     async fn on_stop(&mut self, id: AppId) {
-        if let Some((session, _)) = &self.launching {
-            if session.app_id == id {
-                let session = session.clone();
-                self.launching = None;
-                self.restore_installed(session);
-                self.emit_library().await;
-                self.emit(Event::Stopped { app_id: id }).await;
-                return;
-            }
+        // A launch that is still starting uses the Steam session; let it
+        // finish first.
+        if self.launching.is_some() {
+            return;
         }
-        if let Some(session) = &self.running {
-            if session.app_id == id {
-                let session = session.clone();
-                self.running = None;
-                self.restore_installed(session);
-                self.emit_library().await;
-                self.emit(Event::Stopped { app_id: id }).await;
-            }
+        if self.running.as_ref().map(|running| running.session.app_id) != Some(id) {
+            return;
+        }
+        self.stop_running_process();
+        self.emit_library().await;
+        self.emit(Event::Stopped { app_id: id }).await;
+    }
+
+    /// End the real game process (kill and wait) and put the game back to
+    /// Installed. Does not send events.
+    fn stop_running_process(&mut self) {
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
+        let _ = running.child.kill();
+        let _ = running.child.wait();
+        self.restore_installed(running.session);
+    }
+
+    /// Kill the running game process without restoring any game state
+    /// (used when the library is cleared on sign-out or a new sign-in).
+    fn kill_running(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
         }
     }
 
@@ -1043,50 +1193,37 @@ impl Actor {
 
     // -- timers -------------------------------------------------------------
 
-    /// The next moment the actor has to wake up for, if any: a launch
-    /// finishing. When there is nothing to do the actor sleeps until the
-    /// next command, event or progress report arrives.
+    /// The next moment the actor has to wake up for, if any: checking
+    /// whether the running game process is still alive. When there is
+    /// nothing to do the actor sleeps until the next command or event.
     fn next_deadline(&self) -> Option<Instant> {
-        if self.account.is_some() {
-            if let Some((_, at)) = &self.launching {
-                return Some(*at);
-            }
+        if self.account.is_some() && self.running.is_some() {
+            Some(Instant::now() + RUNNING_POLL)
+        } else {
+            None
         }
-        None
     }
 
-    async fn on_timer(&mut self, now: Instant) {
-        self.tick_launch(now).await;
+    async fn on_timer(&mut self, _now: Instant) {
+        self.tick_running().await;
     }
 
-    async fn tick_launch(&mut self, now: Instant) {
-        if self.account.is_none() {
-            return;
-        }
-        let Some((_, at)) = &self.launching else {
+    /// The game closed by itself: put it back to Installed and tell the UI.
+    async fn tick_running(&mut self) {
+        let Some(running) = self.running.as_mut() else {
             return;
         };
-        if now < *at {
-            return;
+        match running.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => return,
         }
-        let Some((session, _)) = self.launching.take() else {
+        let Some(running) = self.running.take() else {
             return;
         };
-        // Only one game runs at a time.
-        if let Some(previous) = self.running.take() {
-            self.restore_installed(previous);
-        }
-        if let Some(game) = self.game_mut(session.app_id) {
-            game.status = InstallStatus::Running;
-            game.last_played = "Today".to_string();
-            if game.playtime == "—" {
-                game.playtime = "0 min".to_string();
-            }
-        }
-        let id = session.app_id;
-        self.running = Some(session);
+        let id = running.session.app_id;
+        self.restore_installed(running.session);
         self.emit_library().await;
-        self.emit(Event::Launched { app_id: id }).await;
+        self.emit(Event::Stopped { app_id: id }).await;
     }
 
     // -- helpers ------------------------------------------------------------

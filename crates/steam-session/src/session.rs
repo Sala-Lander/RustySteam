@@ -15,13 +15,13 @@ use std::collections::VecDeque;
 use prost::Message;
 use steam_cm::{
     emsg::{
-        K_EMSG_CLIENT_LICENSE_LIST, K_EMSG_CLIENT_LOGON, K_EMSG_CLIENT_LOGON_RESPONSE,
+        K_EMSG_CLIENT_LICENSE_LIST, K_EMSG_CLIENT_LOG_OFF, K_EMSG_CLIENT_LOGON, K_EMSG_CLIENT_LOGON_RESPONSE,
         K_EMSG_MULTI, K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, K_EMSG_SERVICE_METHOD_RESPONSE,
         K_ERESULT_OK,
     },
     proto_envelope, CmConnection, RecvError,
 };
-use steam_protos::{CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti, CMsgProtoBufHeader};
+use steam_protos::{CMsgClientLogOff, CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti, CMsgProtoBufHeader};
 use thiserror::Error;
 
 use steam_cm::multi::{self, MultiError};
@@ -349,6 +349,23 @@ impl LoggedOnSession {
                 return Ok(responses);
             }
         }
+    }
+
+    /// End the session on Steam: send the real `CMsgClientLogOff` message.
+    /// The server ends the session and closes the connection. This is
+    /// best-effort: a network error just means the connection is gone.
+    pub async fn log_off(&mut self) -> Result<(), SessionError> {
+        let job_id = self.connection.next_job_id();
+        let header = CMsgProtoBufHeader {
+            jobid_source: Some(job_id),
+            steamid: Some(self.steam_id),
+            client_sessionid: Some(self.session_id),
+            realm: Some(1),
+            ..Default::default()
+        };
+        let packet = proto_envelope::encode(K_EMSG_CLIENT_LOG_OFF, &header, &CMsgClientLogOff {}.encode_to_vec());
+        self.connection.send_encrypted(&packet).await?;
+        Ok(())
     }
 
     /// Call an authenticated "service method" (`ContentServerDirectory.*`
