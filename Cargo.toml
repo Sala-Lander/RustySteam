@@ -6,6 +6,7 @@ members = [
     "crates/steam-cm",
     "crates/steam-auth",
     "crates/steam-session",
+    "crates/steam-backend",
     "crates/steam-vdf",
     "crates/steam-content",
     "crates/steam-install",
@@ -48,10 +49,11 @@ shlex = "1"
 # UI phase additions. iced's "tokio" executor feature is enabled so the UI
 # can freely use tokio::time::sleep etc. inside Task::future/Task::perform -
 # matching the tokio runtime every backend crate above already uses, which
-# matters once this UI is wired to the real login/content/install/launch
-# calls instead of today's mock data. "image" renders the bundled mock
-# cover/hero art (crates/steam-ui/src/data/art.rs); "canvas" draws the
-# animated wave progress bar (crates/steam-ui/src/widgets/wave_progress.rs).
+# matters for the bridge to the real login/content/install/launch calls in
+# `steam-backend` (the UI sends commands and receives updates). "image"
+# renders the bundled demo cover/hero art (crates/steam-ui/src/data/art.rs);
+# "canvas" draws the animated wave progress bar
+# (crates/steam-ui/src/widgets/wave_progress.rs).
 iced = { version = "0.14", default-features = true, features = ["tokio", "svg", "advanced", "image", "canvas"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

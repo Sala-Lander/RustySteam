@@ -1,0 +1,119 @@
+//! The protocol between the UI and the backend: what the UI can ask for
+//! ([`Command`]) and what the backend reports back ([`Event`]).
+
+use crate::model::{Account, AppId, LibrarySnapshot, SpeedLimit};
+
+/// A request from the UI. The backend answers with zero or more [`Event`]s.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Start signing in with an account name and password. `remember` asks
+    /// the backend to save the session token for the next launch.
+    Login { account: String, password: String, remember: bool },
+    /// Send the Steam Guard code the user typed.
+    SubmitGuard { code: String },
+    /// Abandon the sign-in that is waiting for a Steam Guard code.
+    CancelLogin,
+    /// Sign the account out.
+    SignOut,
+    /// Turn "Remember session" on (save the token now) or off (forget it).
+    SetRememberSession(bool),
+    /// Ask the backend for the store details of a game (developer, genre,
+    /// description); the answer arrives as a new library snapshot.
+    RequestDetails { app_id: AppId },
+    /// Install a game (starts the download, or queues it behind another).
+    Install { app_id: AppId },
+    PauseToggle { app_id: AppId },
+    PauseAllToggle,
+    /// Cancel an active download or remove a queued game.
+    CancelDownload { app_id: AppId },
+    Uninstall { app_id: AppId },
+    Launch { app_id: AppId },
+    Stop { app_id: AppId },
+    SetSpeedLimit(SpeedLimit),
+    SetInstallDir(String),
+}
+
+/// Whether the backend has a working connection to Steam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// The startup connection attempt is still running.
+    Connecting,
+    Online,
+    Offline,
+}
+
+/// A step in the sign-in flow, shown in the connecting checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStep {
+    CheckingAccount,
+    CheckingGuard,
+    LoadingLibrary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardKind {
+    DeviceCode,
+    EmailCode,
+}
+
+/// What Steam asks the user to do to finish signing in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardPrompt {
+    Code { kind: GuardKind, hint: Option<String> },
+    AppConfirm { hint: Option<String> },
+    EmailConfirm { hint: Option<String> },
+}
+
+/// Which kind of problem stopped a sign-in attempt. The `message` on the
+/// event is always a friendly English text ready for the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginErrorKind {
+    Credentials,
+    GuardCode,
+    Expired,
+    Rejected,
+    Network,
+    Timeout,
+    Other,
+}
+
+/// An update from the backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// The startup connection attempt changed state.
+    Connection(ConnectionState),
+    /// The sign-in flow reached another step.
+    LoginStep(LoginStep),
+    /// Steam wants a Steam Guard code or confirmation.
+    Guard(GuardPrompt),
+    /// Signing in finished. `remember` says whether the session token was
+    /// saved for the next launch.
+    LoggedIn { account: Account, remember: bool },
+    /// Signing in failed; `message` is ready to show to the user.
+    LoginFailed { kind: LoginErrorKind, message: String },
+    /// A saved session was found at startup; the backend is signing in with
+    /// its token. The login screen shows the connecting view.
+    ResumingSession,
+    /// Saving or clearing the saved session failed; the switch went back.
+    SessionSaveFailed,
+    /// The whole library changed (new game, progress, status, install dir).
+    Library(LibrarySnapshot),
+    DownloadStarted { app_id: AppId },
+    /// The download was put in the queue behind another one.
+    Queued { app_id: AppId },
+    /// The install or download failed; `message` is ready to show to the user.
+    DownloadFailed { app_id: AppId, message: String },
+    DownloadCompleted { app_id: AppId },
+    /// An active download was cancelled (`was_active`) or a queued game was
+    /// removed from the queue.
+    DownloadCancelled { app_id: AppId, was_active: bool },
+    Uninstalled { app_id: AppId },
+    /// A launch finished starting: the game is now running.
+    Launched { app_id: AppId },
+    /// The game could not start; `message` is ready to show to the user.
+    LaunchFailed { app_id: AppId, message: String },
+    /// The game exited or was stopped.
+    Stopped { app_id: AppId },
+    InstallDirChanged,
+    SignedOut,
+}

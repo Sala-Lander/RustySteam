@@ -44,6 +44,10 @@ pub const K_EMSG_CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE: u32 = 5439;
 /// Request/response pair for fetching app/package metadata (PICS).
 pub const K_EMSG_CLIENT_PICS_PRODUCT_INFO_REQUEST: u32 = 8903;
 pub const K_EMSG_CLIENT_PICS_PRODUCT_INFO_RESPONSE: u32 = 8904;
+/// Sent to end a logged-on CM session (sign out).
+pub const K_EMSG_CLIENT_LOG_OFF: u32 = 706;
+/// The server's reply to [`K_EMSG_CLIENT_LOG_OFF`].
+pub const K_EMSG_CLIENT_LOGGED_OFF: u32 = 757;
 
 /// High bit of the message-type field: set on every message once the
 /// channel is encrypted, to mark it as using the protobuf header.

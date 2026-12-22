@@ -1,22 +1,22 @@
 //! RustySteam's native UI shell (phase 6, UI-only pass): a frameless,
 //! custom-chrome window drawn entirely in Iced, following Material
-//! Design 3's dark color-role system (`Theme::custom` + the `Extended`
-//! palette, see `theme.rs`) - "Steam, but in a near-black Google jasje",
-//! per the brief.
+//! Design 3's dark color-role system (see `theme.rs`) - "Steam, but in a
+//! near-black Google jasje", per the brief.
 //!
-//! This phase wires up every screen (login, library, downloads, settings)
-//! against the mock data in `data::mock` rather than the real
-//! steam-session/steam-content/steam-install/steam-launch crates - see
-//! `data/mock.rs`'s and `screens/library.rs`'s doc comments for exactly
-//! where that seam is, so the next phase swaps data sources in rather
-//! than rewriting screens.
+//! Every screen talks to `steam-backend` through the bridge in `backend`:
+//! the UI sends commands and receives updates, so no screen calls a Steam
+//! crate directly. The backend runs every real Steam call: connection and
+//! sign-in, the library, installs, launching and sign-out.
+
+#![allow(dead_code)]
 
 mod app;
+mod backend;
 mod data;
 mod icons;
+mod motion;
 mod screens;
 mod theme;
-mod token_store;
 mod widgets;
 
 use iced::window;

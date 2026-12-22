@@ -1,68 +1,60 @@
-//! Real game artwork for the mock library, embedded straight into the
-//! binary via `include_bytes!` so the UI never depends on files existing
-//! next to the executable at runtime.
+//! Game artwork.
 //!
-//! These six JPEGs (public Steam store/library art for six real, publicly
-//! listed AppIDs) are the same assets used by the design reference (a
-//! Material 3 HTML/CSS mock-up the user supplied to pin down this phase's
-//! look) - using the exact same images keeps the native UI a faithful
-//! match rather than an approximation with different art. A later phase
-//! fetching real header art live from Steam's CDN (exactly what the
-//! official client does) is what eventually replaces this module, the
-//! same seam `data::mock` already documents for every other field.
+//! Real games get their cover and hero art from `steam-backend`: the
+//! backend downloads them from Steam's CDN into a local cache and puts the
+//! file paths in [`Game::cover_path`] / [`Game::hero_path`]. While the
+//! download is still running (or failed) the UI shows a plain placeholder.
+//! There is no bundled demo art.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use iced::widget::image;
+use steam_backend::Game;
 
-/// One game's two pieces of mock art: a portrait "cover" for list
-/// rows/thumbnails, and a wide "hero" for the library detail panel's
-/// banner.
-#[derive(Debug, Clone)]
-pub struct GameArt {
-    pub cover: image::Handle,
-    pub hero: image::Handle,
+/// Cached handles for real art files, keyed by path. iced keeps its own
+/// image cache keyed by the handle id, so the same handle must be reused on
+/// every frame; making a fresh handle each frame would never hit the decoded
+/// texture.
+#[derive(Debug, Default)]
+pub struct ArtCache {
+    files: RefCell<HashMap<String, image::Handle>>,
 }
 
-// `Game` derives `PartialEq` for its tests/update-diffing, but this mock
-// phase's art never changes at runtime once a `Game` is constructed - so
-// rather than lean on `image::Handle`'s own (id-based) equality, every
-// `GameArt` simply compares equal to every other, the same way two
-// `Game`s that otherwise match are the "same" game regardless of which
-// `image::Handle` instance happens to be holding their bytes.
-impl PartialEq for GameArt {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+impl ArtCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn file(&self, path: &str) -> image::Handle {
+        if let Some(handle) = self.files.borrow().get(path) {
+            return handle.clone();
+        }
+        let handle = image::Handle::from_path(path);
+        self.files.borrow_mut().insert(path.to_string(), handle.clone());
+        handle
+    }
+
+    /// Cover art for a game, when the backend downloaded it.
+    pub fn cover(&self, game: &Game) -> Option<image::Handle> {
+        game.cover_path.as_deref().map(|path| self.file(path))
+    }
+
+    /// Hero art for a game, when the backend downloaded it.
+    pub fn hero(&self, game: &Game) -> Option<image::Handle> {
+        game.hero_path.as_deref().map(|path| self.file(path))
     }
 }
 
-macro_rules! art {
-    ($cover:literal, $hero:literal) => {
-        GameArt {
-            cover: image::Handle::from_bytes(include_bytes!($cover).as_slice()),
-            hero: image::Handle::from_bytes(include_bytes!($hero).as_slice()),
-        }
-    };
-}
-
-pub fn hollow_knight() -> GameArt {
-    art!("../../assets/art/hollowknight-cover.jpg", "../../assets/art/hollowknight-hero.jpg")
-}
-
-pub fn hades() -> GameArt {
-    art!("../../assets/art/hades-cover.jpg", "../../assets/art/hades-hero.jpg")
-}
-
-pub fn celeste() -> GameArt {
-    art!("../../assets/art/celeste-cover.jpg", "../../assets/art/celeste-hero.jpg")
-}
-
-pub fn stardew_valley() -> GameArt {
-    art!("../../assets/art/stardew-cover.jpg", "../../assets/art/stardew-hero.jpg")
-}
-
-pub fn undertale() -> GameArt {
-    art!("../../assets/art/undertale-cover.jpg", "../../assets/art/undertale-hero.jpg")
-}
-
-pub fn helltaker() -> GameArt {
-    art!("../../assets/art/helltaker-cover.jpg", "../../assets/art/helltaker-hero.jpg")
+/// The login backdrop: a collage of many game covers cut into slanted
+/// parallelograms, pre-rendered and embedded.
+pub fn login_collage() -> image::Handle {
+    use std::sync::OnceLock;
+    // Keep one handle for the whole run: iced's image cache is keyed by the
+    // handle id, and a fresh id every frame would never hit the decoded
+    // texture (the image would stay invisible).
+    static COLLAGE: OnceLock<image::Handle> = OnceLock::new();
+    COLLAGE
+        .get_or_init(|| image::Handle::from_bytes(include_bytes!("../../assets/login-collage.jpg").as_slice()))
+        .clone()
 }

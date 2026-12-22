@@ -22,6 +22,11 @@ pub trait ChunkSource {
         chunk_sha: &[u8],
         expected_adler32: u32,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, Self::Error>> + Send;
+
+    /// Bytes that were already on disk and did not need a download (a
+    /// resumed install). Lets a caller show progress that continues from the
+    /// previous run instead of starting again at zero.
+    fn on_reused(&self, _depot_id: u32, _bytes: u64) {}
 }
 
 /// The real [`ChunkSource`]: downloads from a CDN server via

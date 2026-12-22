@@ -4683,6 +4683,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "steam-backend"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "steam-auth",
+ "steam-cm",
+ "steam-content",
+ "steam-crypto",
+ "steam-install",
+ "steam-launch",
+ "steam-protos",
+ "steam-session",
+ "steam-vdf",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "steam-cli"
 version = "0.1.0"
 dependencies = [
@@ -4813,13 +4835,10 @@ dependencies = [
  "iced",
  "serde",
  "serde_json",
- "steam-auth",
- "steam-content",
- "steam-session",
+ "steam-backend",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "windows 0.58.0",
 ]
 
 [[package]]

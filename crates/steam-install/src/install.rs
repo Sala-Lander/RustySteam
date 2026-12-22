@@ -238,6 +238,9 @@ async fn install_one_file<S: ChunkSource>(
         if hash_matches {
             // Whole-file hash already matches the target - assume the
             // existing bytes are correct and leave the file untouched.
+            if total_size > 0 {
+                source.on_reused(depot_id, total_size);
+            }
             return Ok((0, 0, false));
         }
 
@@ -285,6 +288,9 @@ async fn install_one_file<S: ChunkSource>(
             }
         }
         fs::remove_file(&staging_path).map_err(|e| io_err(&staging_path, e))?;
+        if bytes_reused > 0 {
+            source.on_reused(depot_id, bytes_reused);
+        }
 
         let downloaded =
             download_and_write(source, depot_id, &mut new_file, full_path, &needed).await?;
@@ -318,6 +324,9 @@ async fn install_one_file<S: ChunkSource>(
         }
     }
 
+    if bytes_already_valid > 0 {
+        source.on_reused(depot_id, bytes_already_valid);
+    }
     if needed.is_empty() {
         return Ok((0, bytes_already_valid, false));
     }

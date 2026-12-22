@@ -1,247 +1,328 @@
-//! The settings screen: account info, the "remember me" switch (mirrors
-//! [`crate::token_store`]/the login screen's checkbox, so turning it off
-//! here also clears the cached session immediately rather than waiting
-//! for the next login), the accent-color switcher that repaints the whole
-//! app live, the install location + a (cosmetic, this phase has no real
-//! bandwidth throttle yet) download speed-limit picker, and an "about"
-//! card.
+//! Settings screen: account, appearance (accent color), downloads (install
+//! folder + speed limit) and an about card. The scrollable wraps the whole
+//! padded column, so the scrollbar sits at the right edge of the pane like
+//! in the reference instead of inside the padding.
 
-use iced::widget::{button, column, container, row, stack, text, text_input, toggler};
-use iced::{Alignment, Element, Length};
+use iced::widget::{column, container, row, scrollable, text};
+use iced::{Alignment, Element, Length, Theme};
+
+pub use steam_backend::SpeedLimit;
 
 use crate::data::model::Account;
 use crate::icons::{self, icon};
 use crate::theme::{self, Accent, Tokens};
+use crate::widgets::avatar::{self, Presence};
+use crate::widgets::flow::FlowRow;
+use crate::widgets::m3button::AnimatedButton;
+use crate::widgets::motion::Pop;
+use crate::widgets::switch::Switch;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpeedLimit {
-    Unlimited,
-    Mb10,
-    Mb5,
-}
-
-impl SpeedLimit {
-    pub const ALL: [SpeedLimit; 3] = [SpeedLimit::Unlimited, SpeedLimit::Mb10, SpeedLimit::Mb5];
-
-    fn label(self) -> &'static str {
-        match self {
-            SpeedLimit::Unlimited => "Onbeperkt",
-            SpeedLimit::Mb10 => "10 MB/s",
-            SpeedLimit::Mb5 => "5 MB/s",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Message {
-    RememberMeToggled(bool),
+    RememberToggled(bool),
     SignOutRequested,
     AccentChanged(Accent),
     SpeedLimitChanged(SpeedLimit),
-}
-
-fn card<'a>(title: &'a str, content: Element<'a, Message>) -> Element<'a, Message> {
-    container(
-        column![
-            text(title).size(14).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
-            content,
-        ]
-        .spacing(14),
-    )
-    .padding(20)
-    .width(Length::Fixed(620.0))
-    .style(theme::surface::card)
-    .into()
-}
-
-fn row_label<'a>(title: &'a str, subtitle: Option<&'a str>) -> Element<'a, Message> {
-    let mut col = column![text(title).size(14)].spacing(3);
-    if let Some(s) = subtitle {
-        col = col.push(text(s).size(11).style(|t: &iced::Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }));
-    }
-    col.into()
+    DirEditRequested,
 }
 
 pub fn view<'a>(
-    account: &'a Account,
-    remember_me: bool,
+    account: &Account,
+    remember: bool,
     accent: Accent,
     speed_limit: SpeedLimit,
-    install_dir: &'a str,
+    install_dir: &str,
     tokens: Tokens,
 ) -> Element<'a, Message> {
-    let header = row![
-        icon(icons::SETTINGS, 20.0, move |_t| tokens.primary()),
-        text("Instellingen").size(22).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    let account_card = card(
-        "Account",
-        row![
-            crate::widgets::avatar::avatar(&account.initial(), 48.0, crate::widgets::avatar::Presence::Online, tokens),
-            column![
-                text(account.persona_name.clone()).size(15).font(iced::Font {
-                    weight: iced::font::Weight::Bold,
-                    ..iced::Font::DEFAULT
-                }),
-                text(format!("SteamID: {}", account.steam_id)).size(12).style(|t: &iced::Theme| {
-                    iced::widget::text::Style { color: Some(theme::color::muted(t)) }
-                }),
-            ]
-            .spacing(3),
-            theme::space(Length::Fill, Length::Shrink),
-            button(
-                row![icon(icons::LOGOUT, 14.0, move |_t| tokens.on_secondary_container()), text("Afmelden")]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            )
-            .padding([10, 16])
-            .on_press(Message::SignOutRequested)
-            .style(theme::button_style::tonal(tokens)),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .into(),
-    );
-
-    let session_card = card(
-        "Sessie",
+    let head = container(
         column![
-            row![
-                row_label("Sessie onthouden", Some("Het token wordt versleuteld opgeslagen met Windows DPAPI.")),
-                theme::space(Length::Fill, Length::Shrink),
-                toggler(remember_me).on_toggle(Message::RememberMeToggled).size(22).style(theme::switch_style(tokens)),
-            ]
-            .align_y(Alignment::Center),
+            text("Settings")
+                .size(24)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("Account, appearance and downloads")
+                .size(13)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
         ]
-        .into(),
-    );
-
-    let accent_card = card(
-        "Weergave",
-        column![
-            row_label("Accentkleur", Some("Kleurt knoppen, selecties en de voortgangsbalk.")),
-            row(Accent::ALL.map(|a| accent_swatch(a, a == accent).into())).spacing(14),
-        ]
-        .spacing(12)
-        .into(),
-    );
-
-    let downloads_card = card(
-        "Downloads",
-        column![
-            column![
-                row_label("Installatiemap", None),
-                row![
-                    text_input("", install_dir).padding(10).style(theme::input_style::readonly),
-                    button(text("Wijzigen").size(13)).padding([10, 16]).style(theme::button_style::tonal(tokens)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(8),
-            column![
-                row_label("Snelheidslimiet", Some("Beperkt de downloadsnelheid.")),
-                row(SpeedLimit::ALL.iter().enumerate().map(|(i, &s)| {
-                    let pos = match i {
-                        0 => theme::button_style::SegPos::First,
-                        i if i == SpeedLimit::ALL.len() - 1 => theme::button_style::SegPos::Last,
-                        _ => theme::button_style::SegPos::Middle,
-                    };
-                    button(text(s.label()).size(12))
-                        .padding([8, 14])
-                        .on_press(Message::SpeedLimitChanged(s))
-                        .style(theme::button_style::segmented(pos, s == speed_limit, tokens))
-                        .into()
-                }))
-                .spacing(0),
-            ]
-            .spacing(8),
-        ]
-        .spacing(18)
-        .into(),
-    );
-
-    let about_card = card(
-        "Over",
-        column![
-            row![row_label("Versie", None), theme::space(Length::Fill, Length::Shrink), text("0.1.0 (UI-schil)").size(13)]
-                .align_y(Alignment::Center),
-            row![
-                row_label("Broncode", None),
-                theme::space(Length::Fill, Length::Shrink),
-                text("github.com/Sala-Lander/RustySteam").size(12).style(|t: &iced::Theme| {
-                    iced::widget::text::Style { color: Some(theme::color::muted(t)) }
-                }),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(10)
-        .into(),
-    );
-
-    container(
-        iced::widget::scrollable(
-            column![header, account_card, session_card, accent_card, downloads_card, about_card].spacing(16),
-        )
-        .height(Length::Fill),
+        .spacing(3),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(32)
-    .style(theme::surface::base)
+    .padding(theme::padding4(24.0, 28.0, 12.0, 28.0));
+
+    // -- Account -----------------------------------------------------------
+    let sign_out = AnimatedButton::new(text("Sign out").size(14))
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::SignOutRequested)
+        .style(theme::button_style::tonal(tokens));
+    let account_row: Element<'a, Message> = row![
+        avatar::avatar::<Message>(&account.initial(), 48.0, Presence::Online, tokens),
+        column![
+            text(account.persona_name.clone())
+                .size(15)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text(account.steam_id_label())
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        ]
+        .spacing(1)
+        .width(Length::Fill),
+        sign_out,
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center)
+    .into();
+    let remember_row: Element<'a, Message> = row![
+        column![
+            text("Remember session")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("Sign in again quickly on this device. You do not need to enter your password and code again.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(remember, tokens).on_toggle(Message::RememberToggled(!remember)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let account_card = card(
+        column![
+            card_title("Account"),
+            container(account_row).padding(theme::padding4(0.0, 0.0, 16.0, 0.0)),
+            divider(),
+            container(remember_row).padding(theme::padding4(14.0, 0.0, 2.0, 0.0)),
+        ]
+        .spacing(0),
+    );
+
+    // -- Appearance ----------------------------------------------------------
+    let swatches: Vec<Element<'a, Message>> = Accent::ALL
+        .iter()
+        .map(|&option| {
+            let selected = option == accent;
+            let swatch_tokens = Tokens { accent: option };
+            let dot_color = swatch_tokens.primary();
+            let ink = swatch_tokens.on_primary();
+            // Always present so the check springs in when the swatch is picked.
+            let check_icon: Element<'a, Message> = Pop::new(icon(icons::CHECK, 20.0, move |_t| ink), selected).into();
+            let dot_inner = container(
+                container(check_icon)
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(dot_color)),
+                    border: iced::Border { radius: 20.0.into(), ..iced::Border::default() },
+                    ..container::Style::default()
+                }),
+            )
+            .padding(3)
+            .style(move |_t: &Theme| container::Style {
+                border: iced::Border {
+                    color: if selected { theme::ON_SURFACE } else { iced::Color::TRANSPARENT },
+                    width: 2.0,
+                    radius: 24.0.into(),
+                },
+                ..container::Style::default()
+            });
+            let label = text(option.label()).size(12).font(iced::Font {
+                weight: iced::font::Weight::Medium,
+                ..iced::Font::DEFAULT
+            });
+            AnimatedButton::new(
+                column![dot_inner, label].spacing(7).align_x(Alignment::Center),
+            )
+            .padding(theme::padding4(2.0, 2.0, 2.0, 2.0))
+            .clip_radius(14.0)
+            .hover_scale(1.06)
+            .on_press(Message::AccentChanged(option))
+            .style(move |t, s| theme::button_style::swatch(t, s))
+            .into()
+        })
+        .collect();
+    let accent_row = FlowRow::new(swatches, 18.0).line_spacing(14.0).width(Length::Fill);
+    let appearance_card = card(
+        column![
+            card_title("Appearance"),
+            row_title("Accent color"),
+            row_sub("Colors buttons, selections and the progress bar."),
+            container(accent_row).padding(theme::padding4(14.0, 2.0, 2.0, 2.0)),
+        ]
+        .spacing(0),
+    );
+
+    // -- Downloads -----------------------------------------------------------
+    let dir_field = container(
+        row![
+            icon(icons::FOLDER, 18.0, theme::color::muted),
+            text(install_dir.to_string())
+                .size(13)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(48.0))
+    .padding(theme::padding4(0.0, 14.0, 0.0, 14.0))
+    .align_y(Alignment::Center)
+    .style(|_t: &Theme| container::Style {
+        background: Some(iced::Background::Color(theme::SURFACE_LOW)),
+        border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 12.0.into() },
+        ..container::Style::default()
+    });
+    let edit_dir = AnimatedButton::new(text("Change").size(14))
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::DirEditRequested)
+        .style(theme::button_style::tonal(tokens));
+    let dir_row = row![container(dir_field).width(Length::Fill), edit_dir].spacing(10).align_y(Alignment::Center);
+
+    let segments: Vec<Element<'a, Message>> = SpeedLimit::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &limit)| {
+            let selected = limit == speed_limit;
+            let pos = match (i, SpeedLimit::ALL.len()) {
+                (_, 1) => theme::button_style::SegPos::Only,
+                (0, _) => theme::button_style::SegPos::First,
+                (n, total) if n + 1 == total => theme::button_style::SegPos::Last,
+                _ => theme::button_style::SegPos::Middle,
+            };
+            AnimatedButton::new(
+                text(limit.label())
+                    .size(13)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            )
+            .padding(theme::padding4(10.0, 18.0, 10.0, 18.0))
+            .clip_radius(match pos {
+                theme::button_style::SegPos::First => iced::border::Radius { top_left: theme::PILL, bottom_left: theme::PILL, top_right: 0.0, bottom_right: 0.0 },
+                theme::button_style::SegPos::Last => iced::border::Radius { top_right: theme::PILL, bottom_right: theme::PILL, top_left: 0.0, bottom_left: 0.0 },
+                theme::button_style::SegPos::Only => theme::PILL.into(),
+                theme::button_style::SegPos::Middle => 0.0.into(),
+            })
+            .on_press(Message::SpeedLimitChanged(limit))
+            .style(theme::button_style::segmented(pos, selected, tokens))
+            .into()
+        })
+        .collect();
+    let segmented = container(
+        container(row(segments).spacing(0))
+            .clip(true)
+            .style(|_t: &Theme| container::Style {
+                border: iced::Border { color: theme::OUTLINE, width: 1.0, radius: theme::PILL.into() },
+                ..container::Style::default()
+            }),
+    )
+    .padding(theme::padding4(12.0, 0.0, 0.0, 0.0));
+
+    let downloads_card = card(
+        column![
+            card_title("Downloads"),
+            row_title("Install folder"),
+            container(dir_row).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)),
+            divider_padded(),
+            column![
+                row_title("Speed limit"),
+                row_sub("Limit the download speed. The choice applies at once."),
+            ]
+            .spacing(0),
+            segmented,
+        ]
+        .spacing(0),
+    );
+
+    // -- About -------------------------------------------------------------
+    let about_rows: Vec<Element<'a, Message>> = vec![
+        over_row("Version", "0.1.0 · phase 6 (UI)"),
+        over_row("UI toolkit", "iced 0.14 · Material 3 Dark"),
+        over_row("Steam backend", "Real connection, sign-in, library and installs"),
+        over_row("This app", "Native app with real Steam data"),
+    ];
+    let about_card = card(
+        column![card_title("About"), column(about_rows).spacing(0)].spacing(0),
+    );
+
+    let content = container(
+        column![account_card, appearance_card, downloads_card, about_card]
+            .spacing(14)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .max_width(760.0);
+
+    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 28.0, 32.0, 28.0)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::scrollable_style);
+
+    column![head, scroll].width(Length::Fill).height(Length::Fill).into()
+}
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .padding(theme::padding4(20.0, 22.0, 18.0, 22.0))
+        .style(theme::surface::card)
+        .into()
+}
+
+fn card_title<'a>(label: &'static str) -> Element<'a, Message> {
+    container(
+        text(label)
+            .size(16)
+            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+    )
+    .padding(theme::padding4(0.0, 0.0, 12.0, 0.0))
     .into()
 }
 
-fn accent_swatch<'a>(accent: Accent, selected: bool) -> Element<'a, Message> {
-    let swatch_tokens = Tokens { accent };
-    let color = swatch_tokens.primary();
-    // The swatch's own "ink" - the reference draws the selected
-    // checkmark in that accent's `--on-primary`, not the app's current
-    // accent, since the swatch always shows its *own* colors.
-    let ink = swatch_tokens.on_primary();
+fn row_title<'a>(label: &'static str) -> Element<'a, Message> {
+    text(label)
+        .size(14)
+        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+        .into()
+}
 
-    let dot = container(theme::space(Length::Fixed(34.0), Length::Fixed(34.0)))
-        .style(move |_t: &iced::Theme| iced::widget::container::Style {
-            background: Some(iced::Background::Color(color)),
-            border: iced::Border { radius: 17.0.into(), ..iced::Border::default() },
-            ..iced::widget::container::Style::default()
-        });
+fn row_sub<'a>(label: &'static str) -> Element<'a, Message> {
+    container(
+        text(label)
+            .size(12)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+            .width(Length::Fill),
+    )
+    .padding(theme::padding4(2.0, 0.0, 0.0, 0.0))
+    .into()
+}
 
-    let swatch: Element<'_, Message> = if selected {
-        stack![
-            dot,
-            container(icon(icons::CHECK, 16.0, move |_t| ink))
-                .width(Length::Fixed(34.0))
-                .height(Length::Fixed(34.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
+fn divider<'a>() -> Element<'a, Message> {
+    container(theme::space(Length::Fill, Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .style(theme::surface::divider)
+        .into()
+}
+
+fn divider_padded<'a>() -> Element<'a, Message> {
+    container(divider())
+        .padding(theme::padding4(8.0, 0.0, 6.0, 0.0))
+        .into()
+}
+
+fn over_row<'a>(label: &'static str, value: &'static str) -> Element<'a, Message> {
+    container(
+        row![
+            text(label).size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            theme::space(Length::Fill, Length::Shrink),
+            text(value).size(13).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
         ]
-        .width(Length::Fixed(34.0))
-        .height(Length::Fixed(34.0))
-        .into()
-    } else {
-        dot.into()
-    };
-
-    // A two-ring halo around the selected swatch: a surface-colored gap
-    // then an on-surface ring, standing off from the color circle itself
-    // (the reference's selected-swatch box-shadow) rather than a border
-    // drawn flush against it.
-    let haloed = container(swatch).padding(4).style(move |_t: &iced::Theme| iced::widget::container::Style {
-        border: iced::Border {
-            color: if selected { theme::ON_SURFACE } else { iced::Color::TRANSPARENT },
-            width: 2.0,
-            radius: 23.0.into(),
-        },
-        ..iced::widget::container::Style::default()
-    });
-
-    button(column![haloed, text(accent.label()).size(10)].spacing(6).align_x(Alignment::Center))
-        .padding(4)
-        .on_press(Message::AccentChanged(accent))
-        .style(|_t: &iced::Theme, _s| iced::widget::button::Style::default())
-        .into()
+        .spacing(16)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(theme::padding4(9.0, 0.0, 9.0, 0.0))
+    .into()
 }
