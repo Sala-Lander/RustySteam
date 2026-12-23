@@ -1,12 +1,13 @@
-//! Cloud saves screen: pick an installed game on the left, see what Steam
-//! Cloud holds for it on the right, resolve conflicts and sync.
+//! Steam Cloud section of the per-game settings: see what Steam Cloud holds
+//! for one game, sync single files or everything, resolve conflicts and open
+//! the local save folder.
 
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, row, scrollable, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
 use crate::data::model::{
-    fmt_disk_bytes, AppId, CloudFile, CloudFileState, CloudPhase, CloudSnapshot, ConflictChoice, Game, InstallStatus,
+    fmt_disk_bytes, AppId, CloudFile, CloudFileAction, CloudFileState, CloudPhase, CloudSnapshot, ConflictChoice, Game,
 };
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
@@ -15,17 +16,19 @@ use crate::widgets::m3button::AnimatedButton;
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// A game was clicked in the list.
-    GameSelected(AppId),
     /// Look again at the selected game (refresh).
     Refresh,
     /// Sync the selected game with the chosen conflict rule.
     SyncNow,
     /// Pick which copy wins when a file changed on both sides.
     ChoiceChanged(ConflictChoice),
+    /// Sync one save file: upload it, download it, or delete the cloud copy.
+    FileAction { raw_name: String, action: CloudFileAction },
+    /// Open a save folder in the file manager.
+    OpenFolder(String),
 }
 
-/// State of the Cloud saves screen while the app runs.
+/// State of the Cloud saves section while the app runs.
 pub struct State {
     pub selected: Option<AppId>,
     pub snapshot: Option<CloudSnapshot>,
@@ -99,202 +102,68 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-fn is_installed(game: &Game) -> bool {
-    matches!(game.status, InstallStatus::Installed { .. })
-}
-
-pub fn view<'a>(state: &State, games: &[Game], tokens: Tokens) -> Element<'a, Message> {
-    let list = game_list(state, games, tokens);
-    let detail = detail_pane(state, tokens);
-    row![list, detail].width(Length::Fill).height(Length::Fill).into()
-}
-
-fn game_list<'a>(state: &State, games: &[Game], tokens: Tokens) -> Element<'a, Message> {
-    let installed: Vec<&Game> = games.iter().filter(|game| is_installed(game)).collect();
-    let head = container(
-        column![
-            text("Cloud saves")
-                .size(22)
-                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("Steam Cloud saves of your installed games")
-                .size(12)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+/// The Cloud saves section inside the per-game settings.
+pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Message> {
+    let Some(snapshot) = state.snapshot.as_ref().filter(|snapshot| snapshot.app_id == game.app_id) else {
+        return column![
+            muted_banner("Steam Cloud saves have not been read yet for this game."),
+            container(muted_banner("Open this tab again to look at Steam Cloud.")).padding(theme::padding4(10.0, 0.0, 0.0, 0.0)),
         ]
-        .spacing(2),
-    )
-    .width(Length::Fill)
-    .padding(theme::padding4(20.0, 18.0, 12.0, 18.0));
-
-    let head_divider = container(theme::space(Length::Fill, Length::Fixed(1.0)))
+        .spacing(0)
         .width(Length::Fill)
-        .style(theme::surface::divider);
-
-    let body: Element<'a, Message> = if installed.is_empty() {
-        container(
-            column![
-                text("No installed games yet")
-                    .size(14)
-                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                text("Cloud saves need the game's save folder on this PC.")
-                    .size(12)
-                    .align_x(Alignment::Center)
-                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center(Length::Fill)
-        .into()
-    } else {
-        let rows: Vec<Element<'a, Message>> = installed
-            .iter()
-            .map(|game| {
-                let picked = state.selected == Some(game.app_id);
-                let pending = state
-                    .snapshot
-                    .as_ref()
-                    .filter(|snapshot| snapshot.app_id == game.app_id)
-                    .map(|snapshot| snapshot.pending())
-                    .unwrap_or(0);
-                let icon_color = if picked { tokens.primary() } else { theme::ON_SURFACE_VARIANT };
-                let mut line: Vec<Element<'a, Message>> = vec![
-                    icon(icons::CLOUD, 18.0, move |_| icon_color).into(),
-                    column![
-                        text(game.name.clone())
-                            .size(13)
-                            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
-                            .wrapping(Wrapping::WordOrGlyph)
-                            .width(Length::Fill),
-                        text("Installed")
-                            .size(11)
-                            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill)
-                    .into(),
-                ];
-                if pending > 0 {
-                    let fg = tokens.on_primary();
-                    line.push(
-                        container(
-                            text(pending.to_string())
-                                .size(11)
-                                .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
-                                .style(move |_t: &Theme| iced::widget::text::Style { color: Some(fg) }),
-                        )
-                        .padding([1, 7])
-                        .style(move |_t: &Theme| container::Style {
-                            background: Some(Background::Color(tokens.primary())),
-                            border: Border { radius: theme::PILL.into(), ..Border::default() },
-                            ..container::Style::default()
-                        })
-                        .into(),
-                    );
-                }
-                AnimatedButton::new(row(line).spacing(10).align_y(Alignment::Center).width(Length::Fill))
-                    .width(Length::Fill)
-                    .padding(theme::padding4(9.0, 10.0, 9.0, 10.0))
-                    .clip_radius(14.0)
-                    .on_press(Message::GameSelected(game.app_id))
-                    .style(theme::button_style::plain_row(picked))
-                    .into()
-            })
-            .collect();
-        let list = scrollable(container(column(rows).spacing(2).width(Length::Fill)).padding(theme::padding4(6.0, 10.0, 12.0, 10.0)))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::scrollable_style);
-        container(list).width(Length::Fill).height(Length::Fill).into()
-    };
-
-    container(column![head, head_divider, body].height(Length::Fill).width(Length::Fill))
-        .width(Length::Fixed(296.0))
-        .height(Length::Fill)
-        .style(|_t: &Theme| container::Style {
-            background: Some(Background::Color(theme::SURFACE_LOW)),
-            border: Border {
-                color: theme::OUTLINE_VARIANT,
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
-    let Some(snapshot) = state.current() else {
-        let (title, sub) = match state.selected {
-            Some(_) => ("Looking at Steam Cloud…", "Reading the cloud config and save files."),
-            None => ("Pick an installed game", "Its Steam Cloud saves show up here."),
-        };
-        return container(
-            column![
-                icon(icons::CLOUD, 42.0, |_| theme::OUTLINE),
-                text(title)
-                    .size(16)
-                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                text(sub)
-                    .size(12)
-                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-            ]
-            .spacing(8)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center(Length::Fill)
         .into();
     };
 
     let busy = snapshot.phase.is_busy();
     let can_sync = snapshot.enabled && !busy && snapshot.pending() > 0;
+    let folder = snapshot.folders.first().cloned();
+    // Only offer "Open folder" when the folder is really on this PC.
+    let open_folder = folder
+        .as_ref()
+        .filter(|path| std::path::Path::new(path.as_str()).is_dir())
+        .cloned();
 
-    // -- header ---------------------------------------------------------------
-    let folders = if snapshot.folders.is_empty() {
-        String::new()
-    } else {
-        format!("Save folder: {}", snapshot.folders.join(", "))
-    };
-    // Material layout: one centred content column with a readable maximum
-    // width; the header uses the same column so the title, buttons and cards
-    // line up. 24 px side margins, 16 px card padding, 8 px grid.
-    const CONTENT_W: f32 = 640.0;
-    // Title and buttons share one row; the save folder gets its own full-width
-    // line below it, so a long path can never run under the buttons.
+    // -- top row: title and buttons ------------------------------------------
+    let mut buttons: Vec<Element<'a, Message>> = Vec::new();
+    if let Some(path) = &open_folder {
+        let fg = tokens.on_secondary_container();
+        buttons.push(
+            AnimatedButton::new(
+                row![icon(icons::FOLDER, 16.0, move |_| fg), text("Open folder").size(12)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding(theme::padding4(8.0, 14.0, 8.0, 12.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::OpenFolder(path.clone()))
+            .style(theme::button_style::tonal(tokens))
+            .into(),
+        );
+    }
+    buttons.push(refresh_button(busy, tokens));
+    buttons.push(sync_button(can_sync, tokens));
     let title_row = row![
-        text(snapshot.app_name.clone())
-            .size(20)
+        text("Steam Cloud")
+            .size(15)
             .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
-            .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
-        refresh_button(busy, tokens),
-        sync_button(can_sync, tokens),
+        row(buttons).spacing(6).align_y(Alignment::Center),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
     .width(Length::Fill);
-    let mut head_parts: Vec<Element<'a, Message>> = vec![title_row.into()];
-    if !folders.is_empty() {
-        head_parts.push(
-            text(folders)
-                .size(12)
+
+    let mut head: Vec<Element<'a, Message>> = vec![title_row.into()];
+    if let Some(path) = &folder {
+        head.push(
+            text(format!("Save folder: {path}"))
+                .size(11)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .into(),
         );
     }
-    let head = container(
-        container(column(head_parts).spacing(6).width(Length::Fill))
-            .width(Length::Fill)
-            .max_width(CONTENT_W),
-    )
-    .width(Length::Fill)
-    .align_x(Alignment::Center)
-    .padding(theme::padding4(20.0, 24.0, 12.0, 24.0));
 
     // -- phase banner ---------------------------------------------------------
     let phase_banner: Element<'a, Message> = match &snapshot.phase {
@@ -327,97 +196,97 @@ fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     };
 
     // -- conflicts ------------------------------------------------------------
-    let conflicts = if snapshot.conflicts() > 0 {
+    let conflicts: Option<Element<'a, Message>> = if snapshot.conflicts() > 0 {
         let chips: Vec<Element<'a, Message>> = [ConflictChoice::KeepNewest, ConflictChoice::KeepLocal, ConflictChoice::KeepRemote]
             .iter()
             .map(|&choice| {
                 let selected = choice == state.choice;
-                AnimatedButton::new(text(choice.label()).size(13).font(iced::Font {
+                AnimatedButton::new(text(choice.label()).size(12).font(iced::Font {
                     weight: iced::font::Weight::Medium,
                     ..iced::Font::DEFAULT
                 }))
-                .padding(theme::padding4(9.0, 16.0, 9.0, 16.0))
+                .padding(theme::padding4(7.0, 12.0, 7.0, 12.0))
                 .clip_radius(theme::PILL)
                 .on_press(Message::ChoiceChanged(choice))
                 .style(theme::button_style::filter_chip(selected, tokens))
                 .into()
             })
             .collect();
-        card(
+        Some(
             column![
-                card_title("Resolve conflicts"),
+                text("Resolve conflicts")
+                    .size(13)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
                 text("These files changed on this PC and in Steam Cloud. Pick which copy wins when you sync.")
-                    .size(12)
+                    .size(11)
                     .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-                container(FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill))
-                    .padding(theme::padding4(12.0, 0.0, 0.0, 0.0)),
+                container(FlowRow::new(chips, 6.0).line_spacing(6.0).width(Length::Fill))
+                    .padding(theme::padding4(8.0, 0.0, 0.0, 0.0)),
             ]
-            .spacing(4),
+            .spacing(3)
+            .width(Length::Fill)
+            .into(),
         )
     } else {
-        theme::space(Length::Fill, Length::Shrink).into()
+        None
     };
 
     // -- files ----------------------------------------------------------------
-    let file_rows: Vec<Element<'a, Message>> = snapshot.files.iter().map(|file| file_row(file, tokens)).collect();
+    let can_act = snapshot.enabled && !snapshot.folders.is_empty();
+    let file_rows: Vec<Element<'a, Message>> = snapshot
+        .files
+        .iter()
+        .map(|file| file_row(file, busy || !can_act, tokens))
+        .collect();
     let files_body: Element<'a, Message> = if file_rows.is_empty() {
         text("No save files yet. They appear after the game writes a save.")
-            .size(13)
+            .size(12)
             .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
             .into()
     } else {
-        // Clear gaps between the file tiles so their rounded edges never
-        // touch or look stacked on top of each other.
         column(file_rows).spacing(8).into()
     };
     let files_card = card(
         column![
             row![
                 text("Files")
-                    .size(16)
+                    .size(14)
                     .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
                 theme::space(Length::Fill, Length::Shrink),
                 text(format!("{} file(s)", snapshot.files.len()))
-                    .size(12)
+                    .size(11)
                     .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
             ]
             .align_y(Alignment::Center)
-            .padding(theme::padding4(0.0, 0.0, 10.0, 0.0)),
+            .padding(theme::padding4(0.0, 0.0, 8.0, 0.0)),
             files_body,
         ]
         .spacing(0),
     );
 
-    let last_sync: Element<'a, Message> = if snapshot.last_sync_unix > 0 {
-        text(format!("Last sync: {}", fmt_unix_utc(snapshot.last_sync_unix)))
-            .size(11)
-            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-            .into()
-    } else {
-        theme::space(Length::Shrink, Length::Shrink).into()
-    };
-
-    let content = column![phase_banner, conflicts, files_card, last_sync]
-        .spacing(12)
-        .width(Length::Fill)
-        .max_width(CONTENT_W);
-    let scroll = scrollable(
-        container(content)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .padding(theme::padding4(8.0, 24.0, 24.0, 24.0)),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::scrollable_style);
-
-    column![head, scroll].width(Length::Fill).height(Length::Fill).into()
+    let mut content: Vec<Element<'a, Message>> = vec![
+        column(head).spacing(4).width(Length::Fill).into(),
+        phase_banner,
+    ];
+    if let Some(conflicts) = conflicts {
+        content.push(conflicts);
+    }
+    content.push(files_card);
+    if snapshot.last_sync_unix > 0 {
+        content.push(
+            text(format!("Last sync: {}", fmt_unix_utc(snapshot.last_sync_unix)))
+                .size(11)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .into(),
+        );
+    }
+    column(content).spacing(10).width(Length::Fill).into()
 }
 
 fn refresh_button<'a>(busy: bool, tokens: Tokens) -> Element<'a, Message> {
     let ink = if busy { theme::OUTLINE } else { tokens.primary() };
-    AnimatedButton::new(icon(icons::SYNC, 18.0, move |_| ink))
-        .padding(theme::padding4(9.0, 11.0, 9.0, 11.0))
+    AnimatedButton::new(icon(icons::SYNC, 16.0, move |_| ink))
+        .padding(theme::padding4(8.0, 9.0, 8.0, 9.0))
         .clip_radius(theme::PILL)
         .on_press_maybe((!busy).then_some(Message::Refresh))
         .disabled(busy)
@@ -429,16 +298,16 @@ fn sync_button<'a>(enabled: bool, tokens: Tokens) -> Element<'a, Message> {
     let ink = if enabled { tokens.on_primary() } else { theme::OUTLINE };
     AnimatedButton::new(
         row![
-            icon(icons::CLOUD, 16.0, move |_| ink),
-            text("Sync now").size(13).font(iced::Font {
+            icon(icons::CLOUD, 15.0, move |_| ink),
+            text("Sync now").size(12).font(iced::Font {
                 weight: iced::font::Weight::Medium,
                 ..iced::Font::DEFAULT
             }),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center),
     )
-    .padding(theme::padding4(10.0, 18.0, 10.0, 16.0))
+    .padding(theme::padding4(8.0, 14.0, 8.0, 12.0))
     .clip_radius(theme::PILL)
     .on_press_maybe(enabled.then_some(Message::SyncNow))
     .disabled(!enabled)
@@ -446,7 +315,26 @@ fn sync_button<'a>(enabled: bool, tokens: Tokens) -> Element<'a, Message> {
     .into()
 }
 
-fn file_row<'a>(file: &CloudFile, tokens: Tokens) -> Element<'a, Message> {
+/// Small text button in a file tile ("Upload", "Delete cloud", ...).
+fn file_action_button<'a>(label: &'static str, danger: bool, message: Message, tokens: Tokens) -> Element<'a, Message> {
+    AnimatedButton::new(text(label).size(11).font(iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..iced::Font::DEFAULT
+    }))
+    .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+    .clip_radius(theme::PILL)
+    .on_press(message)
+    .style(move |t, status| {
+        if danger {
+            theme::button_style::danger(t, status)
+        } else {
+            theme::button_style::tonal(tokens)(t, status)
+        }
+    })
+    .into()
+}
+
+fn file_row<'a>(file: &CloudFile, busy: bool, tokens: Tokens) -> Element<'a, Message> {
     let (role, dot_color) = match &file.state {
         CloudFileState::Synced => (theme::Role::Success, theme::SUCCESS),
         CloudFileState::Upload | CloudFileState::Download => (theme::Role::Accent, tokens.primary()),
@@ -470,43 +358,97 @@ fn file_row<'a>(file: &CloudFile, tokens: Tokens) -> Element<'a, Message> {
                 border: Border { radius: 4.0.into(), ..Border::default() },
                 ..container::Style::default()
             }),
-            text(chip_label).size(12).style(move |_t: &Theme| iced::widget::text::Style {
+            text(chip_label).size(11).style(move |_t: &Theme| iced::widget::text::Style {
                 color: Some(dot_color)
             }),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center),
     )
-    .height(Length::Fixed(24.0))
-    .padding([0, 9])
+    .height(Length::Fixed(22.0))
+    .padding([0, 8])
     .align_y(Alignment::Center)
     .style(move |t: &Theme| chip_style(t));
 
+    // Per-file actions: sync one file on its own, or delete the cloud copy.
+    let mut actions: Vec<Element<'a, Message>> = Vec::new();
+    if !busy {
+        let raw = file.raw_name.clone();
+        match &file.state {
+            CloudFileState::Upload => actions.push(file_action_button(
+                "Upload",
+                false,
+                Message::FileAction { raw_name: raw, action: CloudFileAction::Upload },
+                tokens,
+            )),
+            CloudFileState::Download => actions.push(file_action_button(
+                "Download",
+                false,
+                Message::FileAction { raw_name: raw, action: CloudFileAction::Download },
+                tokens,
+            )),
+            CloudFileState::Conflict => {
+                actions.push(file_action_button(
+                    "Use local",
+                    false,
+                    Message::FileAction { raw_name: raw.clone(), action: CloudFileAction::Upload },
+                    tokens,
+                ));
+                actions.push(file_action_button(
+                    "Use cloud",
+                    false,
+                    Message::FileAction { raw_name: raw, action: CloudFileAction::Download },
+                    tokens,
+                ));
+            }
+            CloudFileState::DeleteRemote => actions.push(file_action_button(
+                "Delete cloud",
+                true,
+                Message::FileAction { raw_name: raw, action: CloudFileAction::DeleteRemote },
+                tokens,
+            )),
+            CloudFileState::Synced if file.remote_size > 0 => actions.push(file_action_button(
+                "Delete cloud",
+                true,
+                Message::FileAction { raw_name: raw, action: CloudFileAction::DeleteRemote },
+                tokens,
+            )),
+            _ => {}
+        }
+    }
+
+    let mut detail_line: Vec<Element<'a, Message>> = vec![
+        text(detail)
+            .size(11)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into(),
+    ];
+    if !actions.is_empty() {
+        detail_line.push(row(actions).spacing(4).align_y(Alignment::Center).into());
+    }
+
     container(
-        row![
-            column![
+        column![
+            row![
                 text(file.name.clone())
                     .size(13)
                     .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
                     .wrapping(Wrapping::WordOrGlyph)
                     .width(Length::Fill),
-                text(detail)
-                    .size(11)
-                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .width(Length::Fill),
+                chip,
             ]
-            .spacing(2)
+            .spacing(8)
+            .align_y(Alignment::Center)
             .width(Length::Fill),
-            chip,
+            row(detail_line).spacing(8).align_y(Alignment::Center).width(Length::Fill),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center)
+        .spacing(4)
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
-    // Flat inset tile: no outline, so tiles cannot stack their borders.
+    .padding(theme::padding4(9.0, 11.0, 9.0, 11.0))
     .style(|_t: &Theme| container::Style {
         background: Some(Background::Color(theme::SURFACE_LOW)),
         text_color: Some(theme::ON_SURFACE),
@@ -519,29 +461,33 @@ fn file_row<'a>(file: &CloudFile, tokens: Tokens) -> Element<'a, Message> {
 fn muted_banner<'a>(message: &str) -> Element<'a, Message> {
     container(
         text(message.to_string())
-            .size(13)
+            .size(12)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill)
             .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
+    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
     .style(theme::surface::low)
     .into()
 }
 
 fn ok_banner<'a>(message: &str) -> Element<'a, Message> {
-    let tone = container(
-        row![
-            icon(icons::CHECK, 16.0, |_| theme::SUCCESS),
-            text(message.to_string()).size(13).style(|_t: &Theme| iced::widget::text::Style {
+    let tone = row![
+        icon(icons::CHECK, 15.0, |_| theme::SUCCESS),
+        text(message.to_string())
+            .size(12)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .style(|_t: &Theme| iced::widget::text::Style {
                 color: Some(theme::ON_SURFACE)
             }),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    );
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
     container(tone)
         .width(Length::Fill)
-        .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
+        .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
         .style(theme::surface::low)
         .into()
 }
@@ -549,16 +495,20 @@ fn ok_banner<'a>(message: &str) -> Element<'a, Message> {
 fn warn_banner<'a>(message: &str) -> Element<'a, Message> {
     container(
         row![
-            icon(icons::WARNING, 16.0, |_| theme::WARNING),
-            text(message.to_string()).size(13).style(|_t: &Theme| iced::widget::text::Style {
-                color: Some(theme::ON_SURFACE)
-            }),
+            icon(icons::WARNING, 15.0, |_| theme::WARNING),
+            text(message.to_string())
+                .size(12)
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .style(|_t: &Theme| iced::widget::text::Style {
+                    color: Some(theme::ON_SURFACE)
+                }),
         ]
-        .spacing(8)
+        .spacing(7)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
+    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
     .style(theme::surface::low)
     .into()
 }
@@ -566,17 +516,18 @@ fn warn_banner<'a>(message: &str) -> Element<'a, Message> {
 fn error_banner<'a>(message: &str) -> Element<'a, Message> {
     container(
         row![
-            icon(icons::WARNING, 16.0, |_| theme::ERROR),
+            icon(icons::WARNING, 15.0, |_| theme::ERROR),
             text(message.to_string())
-                .size(13)
+                .size(12)
+                .wrapping(Wrapping::WordOrGlyph)
                 .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ON_ERROR_CONTAINER) })
                 .width(Length::Fill),
         ]
-        .spacing(8)
+        .spacing(7)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
+    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
     .style(theme::surface::error_banner)
     .into()
 }
@@ -584,17 +535,7 @@ fn error_banner<'a>(message: &str) -> Element<'a, Message> {
 fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
         .width(Length::Fill)
-        .padding(theme::padding4(16.0, 16.0, 12.0, 16.0))
+        .padding(theme::padding4(12.0, 12.0, 10.0, 12.0))
         .style(theme::surface::card)
         .into()
-}
-
-fn card_title<'a>(label: &'static str) -> Element<'a, Message> {
-    container(
-        text(label)
-            .size(16)
-            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-    )
-    .padding(theme::padding4(0.0, 0.0, 6.0, 0.0))
-    .into()
 }

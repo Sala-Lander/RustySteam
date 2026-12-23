@@ -24,6 +24,9 @@ pub enum Message {
     AccentChanged(Accent),
     SpeedLimitChanged(SpeedLimit),
     DirEditRequested,
+    MinimizeToTrayToggled(bool),
+    StartWithWindowsToggled(bool),
+    ClearCacheRequested,
 }
 
 pub fn view<'a>(
@@ -32,6 +35,8 @@ pub fn view<'a>(
     accent: Accent,
     speed_limit: SpeedLimit,
     install_dir: &str,
+    minimize_to_tray: bool,
+    start_with_windows: bool,
     tokens: Tokens,
 ) -> Element<'a, Message> {
     let head = container(
@@ -236,6 +241,76 @@ pub fn view<'a>(
         .spacing(0),
     );
 
+    // -- Window & startup -----------------------------------------------------
+    let minimize_row: Element<'a, Message> = row![
+        column![
+            text("Minimize to tray")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("The close button hides RustySteam to the tray. Click the tray icon to open it again.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(minimize_to_tray, tokens).on_toggle(Message::MinimizeToTrayToggled(!minimize_to_tray)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let startup_row: Element<'a, Message> = row![
+        column![
+            text("Start with Windows")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("RustySteam opens automatically when you sign in to Windows.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(start_with_windows, tokens).on_toggle(Message::StartWithWindowsToggled(!start_with_windows)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let system_card = card(
+        column![
+            card_title("Window & startup"),
+            container(minimize_row).padding(theme::padding4(0.0, 0.0, 14.0, 0.0)),
+            divider(),
+            container(startup_row).padding(theme::padding4(14.0, 0.0, 2.0, 0.0)),
+        ]
+        .spacing(0),
+    );
+
+    // -- Cache ---------------------------------------------------------------
+    let clear_cache = AnimatedButton::new(text("Clear cache").size(14))
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::ClearCacheRequested)
+        .style(theme::button_style::tonal(tokens));
+    let cache_row: Element<'a, Message> = row![
+        column![
+            text("Downloaded covers and game info")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("RustySteam stores these files in %LOCALAPPDATA%\\RustySteam so they load fast. Clearing them frees disk space; they are downloaded again when needed.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        clear_cache,
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let cache_card = card(column![card_title("Cache"), cache_row].spacing(0));
+
     // -- About -------------------------------------------------------------
     let about_rows: Vec<Element<'a, Message>> = vec![
         over_row("Version", "0.1.0 · phase 6 (UI)"),
@@ -248,7 +323,7 @@ pub fn view<'a>(
     );
 
     let content = container(
-        column![account_card, appearance_card, downloads_card, about_card]
+        column![account_card, appearance_card, downloads_card, system_card, cache_card, about_card]
             .spacing(14)
             .width(Length::Fill),
     )

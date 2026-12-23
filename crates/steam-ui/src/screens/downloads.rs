@@ -18,6 +18,8 @@ pub enum Message {
     PauseToggled(AppId),
     CancelRequested(AppId),
     QueueRemove(AppId),
+    QueueMoveUp(AppId),
+    QueueMoveDown(AppId),
     GoLibrary,
 }
 
@@ -168,7 +170,10 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
     if !queued.is_empty() {
         body.push(section_title(format!("In the queue ({})", queued.len())).into());
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
-        for game in &queued {
+        let queue_len = queued.len();
+        for (index, game) in queued.iter().enumerate() {
+            let up = queue_move_button(icons::ARROW_UP, index > 0, Message::QueueMoveUp(game.app_id));
+            let down = queue_move_button(icons::ARROW_DOWN, index + 1 < queue_len, Message::QueueMoveDown(game.app_id));
             let remove = AnimatedButton::new(icon(icons::TRASH, 19.0, theme::color::muted))
                 .width(Length::Fixed(40.0))
                 .height(Length::Fixed(40.0))
@@ -188,9 +193,11 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
                 ]
                 .spacing(1)
                 .width(Length::Fill),
+                up,
+                down,
                 remove,
             ]
-            .spacing(12)
+            .spacing(8)
             .align_y(Alignment::Center);
             rows.push(container(row_el).width(Length::Fill).padding(theme::padding4(10.0, 12.0, 10.0, 14.0)).into());
         }
@@ -312,6 +319,20 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
     column![container(head).width(Length::Fill).padding(theme::padding4(24.0, 28.0, 12.0, 28.0)), scroll]
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+}
+
+/// Small arrow button to move a queued game up or down in the queue.
+fn queue_move_button<'a>(icon_bytes: &'static [u8], enabled: bool, message: Message) -> Element<'a, Message> {
+    let ink = if enabled { theme::ON_SURFACE_VARIANT } else { theme::OUTLINE };
+    AnimatedButton::new(icon(icon_bytes, 18.0, move |_| ink))
+        .width(Length::Fixed(36.0))
+        .height(Length::Fixed(36.0))
+        .padding(0)
+        .clip_radius(theme::PILL)
+        .on_press_maybe(enabled.then_some(message))
+        .disabled(!enabled)
+        .style(theme::button_style::icon)
         .into()
 }
 

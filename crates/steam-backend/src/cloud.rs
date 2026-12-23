@@ -38,7 +38,7 @@ use steam_session::{LoggedOnSession, SessionError};
 use steam_vdf::Vdf;
 
 use crate::library::session_dead;
-use crate::model::{AppId, CloudFile, CloudFileState, CloudPhase, CloudSnapshot, ConflictChoice};
+use crate::model::{AppId, CloudFile, CloudFileAction, CloudFileState, CloudPhase, CloudSnapshot, ConflictChoice};
 use crate::paths;
 
 /// `k_EResultOK`, used as `batch_eresult` on a successful upload batch.
@@ -1063,6 +1063,7 @@ fn build_files(
             let r = remote.get(name);
             CloudFile {
                 name: display_cloud_name(name),
+                raw_name: name.clone(),
                 local_size: l.map(|entry| entry.size).unwrap_or(0),
                 remote_size: r.map(|entry| entry.size).unwrap_or(0),
                 local_modified: l.map(|entry| entry.modified).unwrap_or(0),
@@ -1128,8 +1129,22 @@ async fn collect(
         candidate
     };
     if targets.is_empty() {
-        collected.enabled = true;
-        collected.note = "RustySteam does not know where this game keeps its save files on this PC.".to_string();
+        // No local save folder yet (the game is not installed, or the save
+        // folder only lives inside the install folder). Still show what
+        // Steam Cloud holds; syncing stays off until there is a folder.
+        collected.note = if install_dir.is_none() {
+            "This game is not installed on this PC. Steam Cloud files are shown; install the game to sync them."
+                .to_string()
+        } else {
+            "RustySteam does not know where this game keeps its save files on this PC.".to_string()
+        };
+        collected.remote = match prefetched_remote {
+            Some(remote) => remote,
+            None => list_remote(session, app_id.0).await?,
+        };
+        let state = load_state(steam_id, app_id.0);
+        collected.base = state.files;
+        collected.last_sync = state.last_sync;
         return Ok(collected);
     }
     collected.folders = {
@@ -1417,6 +1432,145 @@ pub async fn sync(
             &remaining,
         ),
         dead: false,
+    }
+}
+
+/// Sync one save file: upload the local copy, download the cloud copy, or
+/// delete the copy in Steam Cloud. Returns the new snapshot of the game.
+pub async fn sync_file(
+    session: &mut LoggedOnSession,
+    http: &reqwest::Client,
+    steam_id: u64,
+    app_id: AppId,
+    app_name: &str,
+    install_dir: Option<&Path>,
+    raw_name: &str,
+    action: CloudFileAction,
+) -> CloudOutcome {
+    let collected = match collect(session, http, steam_id, app_id, install_dir).await {
+        Ok(collected) => collected,
+        Err(error) => {
+            let dead = error.is_dead();
+            return CloudOutcome {
+                snapshot: failed_snapshot(app_id, app_name, &error),
+                dead,
+            };
+        }
+    };
+    if !collected.enabled || collected.targets.is_empty() {
+        let actions = plan(&collected.local, &collected.remote, &collected.base);
+        return CloudOutcome {
+            snapshot: snapshot_from(&collected, app_id, app_name, CloudPhase::Ready, &actions),
+            dead: false,
+        };
+    }
+
+    let mut state = SyncState {
+        last_sync: collected.last_sync,
+        files: collected.base.clone(),
+    };
+    let mut uploaded = 0u32;
+    let mut downloaded = 0u32;
+    let mut deleted = 0u32;
+
+    let result: Result<(), CloudError> = async {
+        match action {
+            CloudFileAction::Upload => {
+                let entry = collected
+                    .local
+                    .get(raw_name)
+                    .ok_or_else(|| CloudError::Message(format!("{raw_name} is not on this PC.")))?;
+                let bytes = std::fs::read(&entry.path)
+                    .map_err(|_| CloudError::Message(format!("Could not read {raw_name} on disk.")))?;
+                let batch = begin_batch(session, app_id.0, &[raw_name.to_string()], &[]).await?;
+                let sent = upload_file(session, http, app_id.0, batch, raw_name, &bytes, entry.modified).await;
+                let ok = sent.is_ok();
+                let completed = complete_batch(session, app_id.0, batch, ok).await;
+                sent?;
+                completed?;
+                state.files.insert(raw_name.to_string(), entry.sha1.clone());
+                uploaded = 1;
+            }
+            CloudFileAction::Download => {
+                let entry = collected
+                    .remote
+                    .get(raw_name)
+                    .ok_or_else(|| CloudError::Message(format!("{raw_name} is not in Steam Cloud.")))?;
+                let dest = local_path_for(&collected.targets, raw_name)
+                    .ok_or_else(|| CloudError::Message(format!("No local save folder for {raw_name}.")))?;
+                let bytes = download_file(session, http, app_id.0, raw_name).await?;
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let temp = dest.with_extension("rustysteam-tmp");
+                let written = std::fs::write(&temp, &bytes)
+                    .map_err(|error| CloudError::Message(format!("Could not save {raw_name}: {error}")))
+                    .and_then(|_| {
+                        if dest.exists() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        std::fs::rename(&temp, &dest).map_err(|error| CloudError::Message(format!("Could not save {raw_name}: {error}")))
+                    });
+                written?;
+                if entry.modified > 0 {
+                    if let Ok(file) = std::fs::File::options().write(true).open(&dest) {
+                        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(entry.modified));
+                    }
+                }
+                state.files.insert(raw_name.to_string(), entry.sha1.clone());
+                downloaded = 1;
+            }
+            CloudFileAction::DeleteRemote => {
+                if collected.remote.contains_key(raw_name) {
+                    let batch = begin_batch(session, app_id.0, &[], &[raw_name.to_string()]).await?;
+                    let removed = delete_remote(session, app_id.0, raw_name, Some(batch)).await;
+                    let ok = removed.is_ok();
+                    let completed = complete_batch(session, app_id.0, batch, ok).await;
+                    removed?;
+                    completed?;
+                    deleted = 1;
+                }
+                state.files.remove(raw_name);
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    state.last_sync = timestamp_secs();
+    let _ = save_state(steam_id, app_id.0, &state);
+
+    // Refresh both sides so the result is real.
+    let mut after = collected;
+    after.base = state.files;
+    after.last_sync = state.last_sync;
+    after.local = scan_local(&after.targets);
+    if let Ok(remote) = list_remote(session, app_id.0).await {
+        after.remote = remote;
+    }
+    let remaining = plan(&after.local, &after.remote, &after.base);
+    match result {
+        Ok(()) => CloudOutcome {
+            snapshot: snapshot_from(
+                &after,
+                app_id,
+                app_name,
+                CloudPhase::Done {
+                    uploaded,
+                    downloaded,
+                    deleted,
+                },
+                &remaining,
+            ),
+            dead: false,
+        },
+        Err(error) => {
+            let dead = error.is_dead();
+            CloudOutcome {
+                snapshot: snapshot_from(&after, app_id, app_name, CloudPhase::Failed(error.friendly()), &remaining),
+                dead,
+            }
+        }
     }
 }
 

@@ -183,6 +183,7 @@ pub fn build_games(
                 depots_intro: None,
                 cover_path,
                 hero_path,
+                launch_options: String::new(),
                 status,
             }
         })
@@ -222,6 +223,7 @@ pub fn build_games(
             depots_intro: None,
             cover_path,
             hero_path,
+            launch_options: String::new(),
             status: InstallStatus::Installed {
                 install_dir: on_disk.install_dir.clone(),
                 size_on_disk_bytes: on_disk.size_bytes,

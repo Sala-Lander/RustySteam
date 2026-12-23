@@ -25,6 +25,7 @@ serde_json = { workspace = true }
 sha1 = "0.10"
 hex = { workspace = true }
 thiserror = { workspace = true }
+shlex = { workspace = true }
 
 # Windows-only: DPAPI encryption for the saved login (see session_store.rs).
 # Kept as a target-specific dependency so it is absent on other targets.

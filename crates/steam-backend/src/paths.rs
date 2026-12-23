@@ -21,6 +21,15 @@ pub fn default_install_dir() -> String {
     "C:\\Games".to_string()
 }
 
+/// Folder with the app's own files (settings, cache):
+/// `%LOCALAPPDATA%\RustySteam` on Windows, `~/.cache/RustySteam` elsewhere.
+pub fn config_dir() -> PathBuf {
+    art_cache_dir()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| art_cache_dir().join(".."))
+}
+
 /// Cache folder for cover and hero images: `%LOCALAPPDATA%\RustySteam\art`
 /// on Windows, `~/.cache/RustySteam/art` elsewhere.
 pub fn art_cache_dir() -> PathBuf {

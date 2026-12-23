@@ -148,6 +148,8 @@ pub struct State {
     /// Filter / sort menus under their buttons are open.
     filter_open: bool,
     sort_open: bool,
+    /// Queued downloads in the order the backend starts them.
+    queue: Vec<AppId>,
     completed: Vec<CompletedItem>,
     install_dir: String,
     disk_free_bytes: u64,
@@ -179,6 +181,7 @@ impl State {
             sort: Sort::Name,
             filter_open: false,
             sort_open: false,
+            queue: Vec::new(),
             completed: Vec::new(),
             install_dir: String::new(),
             disk_free_bytes: 0,
@@ -240,6 +243,7 @@ impl State {
         let now = Instant::now();
         let was_paused = self.paused_any();
         self.games = snapshot.games;
+        self.queue = snapshot.queue;
         self.completed = snapshot.completed;
         self.install_dir = snapshot.install_dir;
         self.disk_free_bytes = snapshot.disk_free_bytes;
@@ -276,7 +280,19 @@ impl State {
     }
 
     pub fn queued(&self) -> Vec<&Game> {
-        self.games.iter().filter(|g| g.status == InstallStatus::Queued).collect()
+        let mut ordered: Vec<&Game> = self
+            .queue
+            .iter()
+            .filter_map(|id| self.game(*id))
+            .filter(|game| game.status == InstallStatus::Queued)
+            .collect();
+        // Games queued before the backend sent their queue position go last.
+        for game in self.games.iter().filter(|game| game.status == InstallStatus::Queued) {
+            if !ordered.iter().any(|found| found.app_id == game.app_id) {
+                ordered.push(game);
+            }
+        }
+        ordered
     }
 
     pub fn playing(&self) -> Option<&Game> {

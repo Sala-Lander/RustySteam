@@ -126,6 +126,12 @@ impl State {
             .unwrap_or(&[])
     }
 
+    /// True while any friend is typing (keeps the typing text ticking).
+    pub fn any_typing(&self) -> bool {
+        let now = unix_now();
+        self.snapshot.typing.iter().any(|entry| entry.until_unix > now)
+    }
+
     pub fn thread_loaded(&self) -> bool {
         let Some(id) = self.selected else {
             return false;
@@ -182,12 +188,46 @@ fn activity(friend: &Friend) -> (String, iced::Color) {
     }
 }
 
-fn fmt_clock(timestamp: u32) -> String {
+/// Current Unix time in seconds.
+fn unix_now() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
+}
+
+/// True when this friend is typing right now.
+fn typing_active(state: &State, friend_id: u64, now: u32) -> bool {
+    state
+        .snapshot
+        .typing
+        .iter()
+        .any(|entry| entry.friend_id == friend_id && entry.until_unix > now)
+}
+
+/// Time of a message: "14:32" for today, "2026-12-22 14:32" for older
+/// messages. Times are UTC, the same clock Steam sends.
+fn fmt_clock(timestamp: u32, now: u32) -> String {
     if timestamp == 0 {
         return String::new();
     }
     let secs = timestamp % 86_400;
-    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+    let clock = format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
+    if timestamp / 86_400 == now / 86_400 {
+        return clock;
+    }
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = (timestamp / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {clock}")
 }
 
 pub fn view<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
@@ -286,11 +326,16 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         empty_note("No friends yet", "Friends on your Steam account show up here.")
     } else {
         let unread = state.unread_map();
+        let now = unix_now();
         let rows: Vec<Element<'a, Message>> = ordered_friends(state)
             .into_iter()
             .map(|friend| {
                 let picked = state.selected == Some(friend.steam_id);
-                let (activity, activity_color) = activity(friend);
+                let (activity, activity_color) = if typing_active(state, friend.steam_id, now) {
+                    ("typing…".to_string(), tokens.primary())
+                } else {
+                    activity(friend)
+                };
                 let count = if picked { 0 } else { unread.get(&friend.steam_id).copied().unwrap_or(0) };
                 let mut line: Vec<Element<'a, Message>> = vec![
                     avatar::avatar::<Message>(&friend.initial(), 36.0, presence_of(friend.presence), tokens),
@@ -395,7 +440,12 @@ fn chat_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .into();
     };
 
-    let (activity, activity_color) = activity(friend);
+    let now = unix_now();
+    let (activity, activity_color) = if typing_active(state, friend.steam_id, now) {
+        ("typing…".to_string(), tokens.primary())
+    } else {
+        activity(friend)
+    };
     let header = container(
         row![
             avatar::avatar::<Message>(&friend.initial(), 40.0, presence_of(friend.presence), tokens),
@@ -432,7 +482,7 @@ fn chat_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     } else {
         let rows: Vec<Element<'a, Message>> = messages
             .iter()
-            .map(|message| bubble(message, tokens))
+            .map(|message| bubble(message, now, tokens))
             .collect();
         let list = scrollable(container(column(rows).spacing(6).width(Length::Fill)).padding(theme::padding4(16.0, 20.0, 16.0, 20.0)))
             .width(Length::Fill)
@@ -467,7 +517,7 @@ fn chat_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .into()
 }
 
-fn bubble<'a>(message: &ChatMessage, tokens: Tokens) -> Element<'a, Message> {
+fn bubble<'a>(message: &ChatMessage, now: u32, tokens: Tokens) -> Element<'a, Message> {
     let mine = message.from_me;
     let bg = if mine { tokens.primary_container() } else { theme::SURFACE_HIGH };
     let fg = if mine { tokens.on_primary_container() } else { theme::ON_SURFACE };
@@ -477,7 +527,7 @@ fn bubble<'a>(message: &ChatMessage, tokens: Tokens) -> Element<'a, Message> {
         }),
     ]
     .spacing(2);
-    let clock = fmt_clock(message.timestamp);
+    let clock = fmt_clock(message.timestamp, now);
     let bubble = container(
         column![
             body,

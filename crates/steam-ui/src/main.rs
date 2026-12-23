@@ -17,6 +17,7 @@ mod icons;
 mod motion;
 mod screens;
 mod theme;
+mod tray;
 mod widgets;
 
 use iced::window;
@@ -33,6 +34,9 @@ pub fn main() -> iced::Result {
             size: Size::new(1320.0, 800.0),
             min_size: Some(Size::new(1040.0, 600.0)),
             decorations: false,
+            // Close requests go through the app so it can hide to the tray.
+            exit_on_close_request: false,
+            icon: window::icon::from_rgba(include_bytes!("../assets/tray.rgba").to_vec(), 64, 64).ok(),
             ..window::Settings::default()
         })
         .centered()

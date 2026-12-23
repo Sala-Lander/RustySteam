@@ -26,11 +26,16 @@ use steam_protos::{
 use steam_session::{LoggedOnSession, RawMessage, SessionError};
 
 use crate::model::{
-    account_id_from_steam_id, steam_id_from_account, AppId, ChatMessage, ChatThread, Friend, FriendPresence, FriendsSnapshot,
+    account_id_from_steam_id, steam_id_from_account, AppId, ChatMessage, ChatThread, ChatTyping, Friend, FriendPresence,
+    FriendsSnapshot,
 };
 
 /// `EChatEntryType::k_EChatEntryTypeChatMsg` - a normal text message.
 const CHAT_ENTRY_TEXT: i32 = 1;
+/// `EChatEntryType::k_EChatEntryTypeTyping` - the friend is typing.
+const CHAT_ENTRY_TYPING: i32 = 2;
+/// How long a typing indicator stays visible without a new signal.
+const TYPING_SECS: u32 = 6;
 
 /// `EFriendRelationship::k_EFriendRelationshipFriend`.
 const RELATIONSHIP_FRIEND: u32 = 3;
@@ -61,6 +66,9 @@ pub struct SocialState {
     /// Unread counts from the last `GetActiveMessageSessions` answer, for
     /// conversations that were never opened.
     active_unread: HashMap<u64, u32>,
+    /// Friends who are typing right now, with the Unix time the indicator
+    /// goes away.
+    typing: HashMap<u64, u32>,
 }
 
 impl SocialState {
@@ -220,6 +228,16 @@ impl SocialState {
         changed
     }
 
+    /// Remember that `friend_id` is typing for a few seconds.
+    fn mark_typing(&mut self, friend_id: u64) -> bool {
+        if friend_id == 0 || friend_id == self.my_steam_id {
+            return false;
+        }
+        let until = crate::library::unix_now() as u32 + TYPING_SECS;
+        self.typing.insert(friend_id, until);
+        true
+    }
+
     fn apply_classic_message(&mut self, body: &[u8]) -> bool {
         let Ok(incoming) = CMsgClientFriendMsgIncoming::decode(body) else {
             return false;
@@ -227,7 +245,11 @@ impl SocialState {
         let Some(from) = incoming.steamid_from else {
             return false;
         };
-        if incoming.chat_entry_type.unwrap_or(CHAT_ENTRY_TEXT) != CHAT_ENTRY_TEXT {
+        let entry_type = incoming.chat_entry_type.unwrap_or(CHAT_ENTRY_TEXT);
+        if entry_type == CHAT_ENTRY_TYPING {
+            return self.mark_typing(from);
+        }
+        if entry_type != CHAT_ENTRY_TEXT {
             return false;
         }
         let text = incoming
@@ -258,7 +280,13 @@ impl SocialState {
         let Some(from) = note.steamid_friend else {
             return false;
         };
-        if note.chat_entry_type.unwrap_or(CHAT_ENTRY_TEXT) != CHAT_ENTRY_TEXT {
+        let local_echo = note.local_echo.unwrap_or(false);
+        let entry_type = note.chat_entry_type.unwrap_or(CHAT_ENTRY_TEXT);
+        if entry_type == CHAT_ENTRY_TYPING {
+            let from_me = local_echo || from == self.my_steam_id;
+            return !from_me && self.mark_typing(from);
+        }
+        if entry_type != CHAT_ENTRY_TEXT {
             return false;
         }
         let text = note
@@ -289,6 +317,8 @@ impl SocialState {
         if friend_id == 0 {
             return false;
         }
+        // A real message means the friend stopped typing.
+        self.typing.remove(&friend_id);
         let open = self.open_friend == friend_id;
         let thread = self.threads.entry(friend_id).or_insert_with(|| ChatThread {
             friend_id,
@@ -416,8 +446,19 @@ impl SocialState {
         }
         threads.sort_by_key(|thread| thread.friend_id);
         let unread_total: u32 = threads.iter().map(|thread| thread.unread).sum();
+        let now = crate::library::unix_now() as u32;
+        let typing: Vec<ChatTyping> = self
+            .typing
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(friend_id, until)| ChatTyping {
+                friend_id: *friend_id,
+                until_unix: *until,
+            })
+            .collect();
         FriendsSnapshot {
             friends,
+            typing,
             threads,
             open_friend: self.open_friend,
             unread_total,

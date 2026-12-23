@@ -110,6 +110,8 @@ pub struct Game {
     pub cover_path: Option<String>,
     /// Local wide hero image, when the backend downloaded it.
     pub hero_path: Option<String>,
+    /// Extra arguments passed to the game when it starts.
+    pub launch_options: String,
     pub status: InstallStatus,
 }
 
@@ -181,6 +183,8 @@ impl SpeedLimit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibrarySnapshot {
     pub games: Vec<Game>,
+    /// Queued downloads in the order they will start.
+    pub queue: Vec<AppId>,
     pub completed: Vec<CompletedItem>,
     pub install_dir: String,
     /// Real disk space of the drive that holds the install folder (0 when
@@ -296,11 +300,21 @@ pub struct ChatThread {
     pub loaded: bool,
 }
 
+/// A friend who is typing a chat message right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTyping {
+    pub friend_id: u64,
+    /// Unix time when the typing indicator goes away (Unix seconds).
+    pub until_unix: u32,
+}
+
 /// The whole friends and chat view as the backend sees it at one moment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FriendsSnapshot {
     /// All friends, online ones first, then by name.
     pub friends: Vec<Friend>,
+    /// Friends who are typing a message right now.
+    pub typing: Vec<ChatTyping>,
     /// Threads with loaded messages, one per conversation opened so far.
     pub threads: Vec<ChatThread>,
     /// The friend whose conversation is open (0 when none).
@@ -350,11 +364,24 @@ impl CloudFileState {
     }
 }
 
-/// One save file as shown on the Cloud saves screen.
+/// What to do with one cloud save file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudFileAction {
+    /// Send the local copy to Steam Cloud.
+    Upload,
+    /// Write the cloud copy to the local save folder.
+    Download,
+    /// Remove the copy in Steam Cloud.
+    DeleteRemote,
+}
+
+/// One save file in the per-game Cloud saves settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CloudFile {
     /// Name relative to the game's save folder, with `/` separators.
     pub name: String,
+    /// The name Steam Cloud uses (with `%Root%` prefix), needed for sync actions.
+    pub raw_name: String,
     pub local_size: u64,
     pub remote_size: u64,
     /// Local modification time (Unix seconds), 0 when no local file.

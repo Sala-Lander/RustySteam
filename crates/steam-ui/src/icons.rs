@@ -49,6 +49,15 @@ svg_icon!(
        <path d="M8 8V6a1.5 1.5 0 0 1 1.5-1.5H18A1.5 1.5 0 0 1 19.5 6v8.5A1.5 1.5 0 0 1 18 16h-2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#
 );
 
+svg_icon!(
+    ARROW_UP,
+    r#"<path d="M6 14.5l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    ARROW_DOWN,
+    r#"<path d="M6 9.5l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+
 // Navigation rail -------------------------------------------------------------
 
 svg_icon!(
