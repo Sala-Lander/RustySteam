@@ -1,6 +1,7 @@
 //! Cloud saves screen: pick an installed game on the left, see what Steam
 //! Cloud holds for it on the right, resolve conflicts and sync.
 
+use iced::widget::text::Wrapping;
 use iced::widget::{column, container, row, scrollable, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
@@ -9,6 +10,7 @@ use crate::data::model::{
 };
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
+use crate::widgets::flow::FlowRow;
 use crate::widgets::m3button::AnimatedButton;
 
 #[derive(Debug, Clone)]
@@ -162,7 +164,9 @@ fn game_list<'a>(state: &State, games: &[Game], tokens: Tokens) -> Element<'a, M
                     column![
                         text(game.name.clone())
                             .size(13)
-                            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                            .wrapping(Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
                         text("Installed")
                             .size(11)
                             .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
@@ -258,28 +262,35 @@ fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     // width; the header uses the same column so the title, buttons and cards
     // line up. 24 px side margins, 16 px card padding, 8 px grid.
     const CONTENT_W: f32 = 640.0;
-    let head = container(
-        container(
-            row![
-                column![
-                    text(snapshot.app_name.clone())
-                        .size(20)
-                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                    text(folders)
-                        .size(12)
-                        .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                refresh_button(busy, tokens),
-                sync_button(can_sync, tokens),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
+    // Title and buttons share one row; the save folder gets its own full-width
+    // line below it, so a long path can never run under the buttons.
+    let title_row = row![
+        text(snapshot.app_name.clone())
+            .size(20)
+            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+            .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .max_width(CONTENT_W),
+        refresh_button(busy, tokens),
+        sync_button(can_sync, tokens),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    let mut head_parts: Vec<Element<'a, Message>> = vec![title_row.into()];
+    if !folders.is_empty() {
+        head_parts.push(
+            text(folders)
+                .size(12)
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .into(),
+        );
+    }
+    let head = container(
+        container(column(head_parts).spacing(6).width(Length::Fill))
+            .width(Length::Fill)
+            .max_width(CONTENT_W),
     )
     .width(Length::Fill)
     .align_x(Alignment::Center)
@@ -338,7 +349,8 @@ fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
                 text("These files changed on this PC and in Steam Cloud. Pick which copy wins when you sync.")
                     .size(12)
                     .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-                container(row(chips).spacing(8)).padding(theme::padding4(12.0, 0.0, 0.0, 0.0)),
+                container(FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill))
+                    .padding(theme::padding4(12.0, 0.0, 0.0, 0.0)),
             ]
             .spacing(4),
         )
@@ -354,7 +366,9 @@ fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
             .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
             .into()
     } else {
-        column(file_rows).spacing(0).into()
+        // Clear gaps between the file tiles so their rounded edges never
+        // touch or look stacked on top of each other.
+        column(file_rows).spacing(8).into()
     };
     let files_card = card(
         column![
@@ -473,10 +487,14 @@ fn file_row<'a>(file: &CloudFile, tokens: Tokens) -> Element<'a, Message> {
             column![
                 text(file.name.clone())
                     .size(13)
-                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
                 text(detail)
                     .size(11)
-                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -487,8 +505,14 @@ fn file_row<'a>(file: &CloudFile, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(9.0, 0.0, 9.0, 0.0))
-    .style(theme::surface::row)
+    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
+    // Flat inset tile: no outline, so tiles cannot stack their borders.
+    .style(|_t: &Theme| container::Style {
+        background: Some(Background::Color(theme::SURFACE_LOW)),
+        text_color: Some(theme::ON_SURFACE),
+        border: Border { radius: 12.0.into(), ..Border::default() },
+        ..container::Style::default()
+    })
     .into()
 }
 
