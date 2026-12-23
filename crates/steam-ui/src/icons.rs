@@ -64,6 +64,28 @@ svg_icon!(
        <rect x="4" y="19" width="16" height="2.2" rx="1.1"/>"#
 );
 svg_icon!(
+    FRIENDS,
+    r#"<circle cx="9" cy="8.5" r="3.2"/>
+       <path d="M2.8 19.5c0-3.8 2.8-6 6.2-6s6.2 2.2 6.2 6z"/>
+       <circle cx="17" cy="9.5" r="2.4" fill="none" stroke="currentColor" stroke-width="2"/>
+       <path d="M15.5 14.2c2.9.2 5.2 2 5.2 5.3h-4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+svg_icon!(
+    CLOUD,
+    r#"<path d="M7.2 18.5h9.6a4 4 0 0 0 .7-7.9 5.6 5.6 0 0 0-10.8-1.2A4.6 4.6 0 0 0 7.2 18.5z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>
+       <path d="M12 15.5V9.5m0 0l-2.4 2.4M12 9.5l2.4 2.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    SYNC,
+    r#"<path d="M19.5 12a7.5 7.5 0 0 1-13 5.1M4.5 12a7.5 7.5 0 0 1 13-5.1" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+       <path d="M17.8 3.2v4h-4M6.2 20.8v-4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    SEND,
+    r#"<path d="M4 11.5L20 4l-6.5 16-2.9-6.6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M10.6 13.4L20 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+svg_icon!(
     SETTINGS,
     r#"<rect x="3.5" y="5.6" width="17" height="1.8" rx="0.9"/>
        <circle cx="15" cy="6.5" r="2.6"/>

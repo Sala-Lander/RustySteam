@@ -183,3 +183,240 @@ pub struct LibrarySnapshot {
     /// Drive label, e.g. "C:" on Windows or "/" elsewhere.
     pub disk_label: String,
 }
+
+// -- friends and chat --------------------------------------------------------
+
+/// The SteamID64 base every individual account id (the low 32 bits) sits on.
+pub const STEAM_ID_BASE: u64 = 76_561_197_960_265_728;
+
+/// The 64-bit SteamID of an account from its 32-bit account id.
+pub fn steam_id_from_account(account_id: u32) -> u64 {
+    STEAM_ID_BASE + account_id as u64
+}
+
+/// The 32-bit account id part of a 64-bit SteamID.
+pub fn account_id_from_steam_id(steam_id: u64) -> u32 {
+    (steam_id & 0xFFFF_FFFF) as u32
+}
+
+/// How a friend shows up right now (Steam `EPersonaState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendPresence {
+    Offline,
+    Online,
+    Busy,
+    Away,
+    Snooze,
+    LookingToTrade,
+    LookingToPlay,
+}
+
+impl FriendPresence {
+    /// Map Steam's numeric persona state (0..6) to a presence value.
+    pub fn from_steam(state: u32) -> Self {
+        match state {
+            1 => FriendPresence::Online,
+            2 => FriendPresence::Busy,
+            3 => FriendPresence::Away,
+            4 => FriendPresence::Snooze,
+            5 => FriendPresence::LookingToTrade,
+            6 => FriendPresence::LookingToPlay,
+            _ => FriendPresence::Offline,
+        }
+    }
+
+    pub fn is_online(self) -> bool {
+        self != FriendPresence::Offline
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FriendPresence::Offline => "Offline",
+            FriendPresence::Online => "Online",
+            FriendPresence::Busy => "Busy",
+            FriendPresence::Away => "Away",
+            FriendPresence::Snooze => "Snooze",
+            FriendPresence::LookingToTrade => "Looking to trade",
+            FriendPresence::LookingToPlay => "Looking to play",
+        }
+    }
+}
+
+/// One friend on the account's friends list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Friend {
+    pub steam_id: u64,
+    pub account_id: u32,
+    pub name: String,
+    pub presence: FriendPresence,
+    /// Name of the game the friend is playing, when Steam sent one.
+    pub game_name: String,
+    /// App id of the game the friend is playing, when known.
+    pub playing_app: Option<AppId>,
+    /// Last time the friend was seen online (Unix seconds), 0 when unknown.
+    pub last_seen_unix: u32,
+}
+
+impl Friend {
+    pub fn initial(&self) -> String {
+        self.name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string())
+    }
+}
+
+/// One chat message in a conversation with a friend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessage {
+    pub from_me: bool,
+    /// Server time (Unix seconds).
+    pub timestamp: u32,
+    /// Server ordinal within the conversation (0 when unknown).
+    pub ordinal: u32,
+    pub text: String,
+}
+
+/// A conversation with one friend.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChatThread {
+    pub friend_id: u64,
+    pub messages: Vec<ChatMessage>,
+    pub unread: u32,
+    /// True once the recent history was loaded from Steam.
+    pub loaded: bool,
+}
+
+/// The whole friends and chat view as the backend sees it at one moment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FriendsSnapshot {
+    /// All friends, online ones first, then by name.
+    pub friends: Vec<Friend>,
+    /// Threads with loaded messages, one per conversation opened so far.
+    pub threads: Vec<ChatThread>,
+    /// The friend whose conversation is open (0 when none).
+    pub open_friend: u64,
+    /// Total unread messages over all conversations.
+    pub unread_total: u32,
+    /// True once Steam sent the friends list.
+    pub loaded: bool,
+}
+
+// -- cloud saves -------------------------------------------------------------
+
+/// How one save file stands against Steam Cloud.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloudFileState {
+    /// Local and cloud are the same.
+    Synced,
+    /// Local file is newer or new: it goes up on sync.
+    Upload,
+    /// Cloud file is newer or new: it comes down on sync.
+    Download,
+    /// The local file was deleted: the cloud copy goes away on sync.
+    DeleteRemote,
+    /// The cloud file was deleted: the local copy goes away on sync.
+    DeleteLocal,
+    /// Both sides changed: the user picks which copy wins.
+    Conflict,
+    /// The last sync of this file failed.
+    Failed(String),
+}
+
+impl CloudFileState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CloudFileState::Synced => "Synced",
+            CloudFileState::Upload => "Upload",
+            CloudFileState::Download => "Download",
+            CloudFileState::DeleteRemote => "Delete in cloud",
+            CloudFileState::DeleteLocal => "Delete locally",
+            CloudFileState::Conflict => "Conflict",
+            CloudFileState::Failed(_) => "Failed",
+        }
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, CloudFileState::Conflict)
+    }
+}
+
+/// One save file as shown on the Cloud saves screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudFile {
+    /// Name relative to the game's save folder, with `/` separators.
+    pub name: String,
+    pub local_size: u64,
+    pub remote_size: u64,
+    /// Local modification time (Unix seconds), 0 when no local file.
+    pub local_modified: u64,
+    /// Cloud modification time (Unix seconds), 0 when no cloud file.
+    pub remote_modified: u64,
+    pub state: CloudFileState,
+}
+
+/// What the cloud sync of one game is doing right now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloudPhase {
+    Loading,
+    Ready,
+    Syncing,
+    Done { uploaded: u32, downloaded: u32, deleted: u32 },
+    Failed(String),
+}
+
+impl CloudPhase {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, CloudPhase::Loading | CloudPhase::Syncing)
+    }
+}
+
+/// Which copy wins when a save file changed on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictChoice {
+    /// Keep the file with the newer modification time.
+    #[default]
+    KeepNewest,
+    /// Overwrite the cloud copy with the local one.
+    KeepLocal,
+    /// Overwrite the local copy with the cloud one.
+    KeepRemote,
+}
+
+impl ConflictChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictChoice::KeepNewest => "Keep newest",
+            ConflictChoice::KeepLocal => "Keep local files",
+            ConflictChoice::KeepRemote => "Keep cloud files",
+        }
+    }
+}
+
+/// The Cloud saves screen state for the one game currently inspected.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudSnapshot {
+    pub app_id: AppId,
+    pub app_name: String,
+    /// True when the game has Steam Cloud saves configured.
+    pub enabled: bool,
+    /// Short explanation shown when there is nothing to sync (or a hint).
+    pub note: String,
+    /// Folders the save files live in, for the details line.
+    pub folders: Vec<String>,
+    pub files: Vec<CloudFile>,
+    pub phase: CloudPhase,
+    /// Last sync time (Unix seconds), 0 when never synced.
+    pub last_sync_unix: u64,
+}
+
+impl CloudSnapshot {
+    pub fn conflicts(&self) -> usize {
+        self.files.iter().filter(|file| file.state.is_conflict()).count()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.files.iter().filter(|file| !matches!(file.state, CloudFileState::Synced)).count()
+    }
+}

@@ -21,7 +21,7 @@ use crate::motion::{
     self, Curve, DIALOG_IN, DIALOG_MORPH, DIALOG_OUT, SNACK_IN, SNACK_OUT, VIEW_DELAY, VIEW_IN, VIEW_NAV, VIEW_OUT,
 };
 use crate::screens::settings::SpeedLimit;
-use crate::screens::{downloads, library, login, settings};
+use crate::screens::{cloud, downloads, friends, library, login, settings};
 use crate::theme::{self, Accent, Tokens};
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::game_tile;
@@ -35,16 +35,26 @@ pub const VIEW_TOTAL: Duration = Duration::from_millis(390);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDestination {
     Library,
+    Friends,
+    CloudSaves,
     Downloads,
     Settings,
 }
 
 impl NavDestination {
-    const ALL: [NavDestination; 3] = [NavDestination::Library, NavDestination::Downloads, NavDestination::Settings];
+    const ALL: [NavDestination; 5] = [
+        NavDestination::Library,
+        NavDestination::Friends,
+        NavDestination::CloudSaves,
+        NavDestination::Downloads,
+        NavDestination::Settings,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             NavDestination::Library => "Library",
+            NavDestination::Friends => "Friends",
+            NavDestination::CloudSaves => "Cloud saves",
             NavDestination::Downloads => "Downloads",
             NavDestination::Settings => "Settings",
         }
@@ -53,6 +63,8 @@ impl NavDestination {
     fn icon(self) -> &'static [u8] {
         match self {
             NavDestination::Library => icons::LIBRARY,
+            NavDestination::Friends => icons::FRIENDS,
+            NavDestination::CloudSaves => icons::CLOUD,
             NavDestination::Downloads => icons::DOWNLOADS,
             NavDestination::Settings => icons::SETTINGS,
         }
@@ -123,6 +135,8 @@ pub struct App {
     transition: Option<Transition>,
     login: Option<Box<login::State>>,
     library: library::State,
+    friends: friends::State,
+    cloud: cloud::State,
     account: Option<Account>,
     remember_me: bool,
     accent: Accent,
@@ -148,6 +162,8 @@ pub enum Message {
     NavSelected(NavDestination),
     Login(login::Message),
     Library(library::Message),
+    Friends(friends::Message),
+    Cloud(cloud::Message),
     Downloads(downloads::Message),
     Settings(settings::Message),
     // Dialogs
@@ -181,6 +197,8 @@ impl App {
             transition: None,
             login: None,
             library: library::State::new(),
+            friends: friends::State::new(),
+            cloud: cloud::State::new(),
             account: None,
             remember_me: false,
             accent: Accent::default(),
@@ -289,6 +307,14 @@ impl App {
             }
             Message::Library(msg) => {
                 self.handle_library(msg);
+                Task::none()
+            }
+            Message::Friends(msg) => {
+                self.handle_friends(msg);
+                Task::none()
+            }
+            Message::Cloud(msg) => {
+                self.handle_cloud(msg);
                 Task::none()
             }
             Message::Downloads(msg) => {
@@ -438,6 +464,8 @@ impl App {
         self.details_for = None;
         let persona = account.persona_name.clone();
         self.account = Some(account);
+        self.friends.reset();
+        self.cloud.reset();
         self.nav = NavDestination::Library;
         self.view_transition = None;
         self.profile = None;
@@ -546,6 +574,22 @@ impl App {
             backend::Event::InstallDirChanged => {
                 self.show_snack("Install folder updated", None);
             }
+            backend::Event::Friends(snapshot) => self.friends.apply(snapshot),
+            backend::Event::ChatFailed { friend_id, message } => {
+                let name = self
+                    .friends
+                    .snapshot
+                    .friends
+                    .iter()
+                    .find(|friend| friend.steam_id == friend_id)
+                    .map(|friend| friend.name.clone());
+                let text = match name {
+                    Some(name) => format!("Message to {name} failed: {message}"),
+                    None => message,
+                };
+                self.show_snack(text, None);
+            }
+            backend::Event::Cloud(snapshot) => self.cloud.apply(snapshot),
             backend::Event::SignedOut => self.apply_signed_out(),
         }
     }
@@ -575,6 +619,8 @@ impl App {
         self.remember_me = false;
         self.details_for = None;
         self.account = None;
+        self.friends.reset();
+        self.cloud.reset();
         self.presence = Presence::Online;
         self.dialog = None;
         self.snack = None;
@@ -615,6 +661,50 @@ impl App {
             }
             InstallStatus::Installed { .. } => self.backend.send(Command::Launch { app_id: id }),
             InstallStatus::Launching => {}
+        }
+    }
+
+    fn handle_friends(&mut self, msg: friends::Message) {
+        match msg {
+            friends::Message::FriendSelected(id) => {
+                if self.friends.selected != Some(id) {
+                    self.friends.select(id);
+                    self.backend.send(Command::ChatOpen { friend_id: id });
+                }
+            }
+            friends::Message::DraftChanged(text) => self.friends.draft = text,
+            friends::Message::Send => {
+                if let Some((friend_id, text)) = self.friends.take_draft() {
+                    self.backend.send(Command::ChatSend { friend_id, text });
+                }
+            }
+        }
+    }
+
+    fn handle_cloud(&mut self, msg: cloud::Message) {
+        match msg {
+            cloud::Message::GameSelected(app_id) => {
+                if self.cloud.selected != Some(app_id) {
+                    self.cloud.select_game(app_id);
+                    self.backend.send(Command::CloudInspect { app_id });
+                }
+            }
+            cloud::Message::Refresh => {
+                if let Some(app_id) = self.cloud.selected {
+                    self.cloud.snapshot = None;
+                    self.backend.send(Command::CloudInspect { app_id });
+                }
+            }
+            cloud::Message::SyncNow => {
+                if let Some(snapshot) = self.cloud.current() {
+                    if snapshot.enabled && !snapshot.phase.is_busy() && snapshot.pending() > 0 {
+                        let app_id = snapshot.app_id;
+                        let conflicts = self.cloud.choice;
+                        self.backend.send(Command::CloudSync { app_id, conflicts });
+                    }
+                }
+            }
+            cloud::Message::ChoiceChanged(choice) => self.cloud.choice = choice,
         }
     }
 
@@ -874,6 +964,8 @@ impl App {
     fn nav_content(&self, account: &Account, nav: NavDestination, tokens: Tokens, now: Instant) -> Element<'_, Message> {
         match nav {
             NavDestination::Library => self.library.view(tokens, now).map(Message::Library),
+            NavDestination::Friends => friends::view(&self.friends, tokens).map(Message::Friends),
+            NavDestination::CloudSaves => cloud::view(&self.cloud, self.library.games(), tokens).map(Message::Cloud),
             NavDestination::Downloads => downloads::view(&self.library, tokens).map(Message::Downloads),
             NavDestination::Settings => {
                 settings::view(account, self.remember_me, self.accent, self.speed_limit, &self.install_dir, tokens)
@@ -895,9 +987,14 @@ impl App {
                     .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
                     .into(),
             ];
-            if dest == NavDestination::Downloads && download_count > 0 {
+            let count = match dest {
+                NavDestination::Downloads => download_count,
+                NavDestination::Friends => self.friends.snapshot.unread_total as usize,
+                _ => 0,
+            };
+            if count > 0 {
                 content.push(theme::space(Length::Fill, Length::Shrink).into());
-                content.push(badge(download_count, tokens));
+                content.push(badge(count, tokens));
             }
             nav_items.push(
                 AnimatedButton::new(row(content).spacing(14).align_y(Alignment::Center).width(Length::Fill))

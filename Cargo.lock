@@ -4686,9 +4686,12 @@ dependencies = [
 name = "steam-backend"
 version = "0.1.0"
 dependencies = [
+ "hex",
+ "prost",
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "steam-auth",
  "steam-cm",
  "steam-content",

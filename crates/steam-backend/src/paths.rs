@@ -45,3 +45,12 @@ pub fn details_cache_dir() -> PathBuf {
         .map(|parent| parent.join("details"))
         .unwrap_or_else(|| art_cache_dir().join("details"))
 }
+
+/// Folder with the cloud-save sync state (last synced file hashes), one
+/// JSON file per account and game: `%LOCALAPPDATA%\RustySteam\cloud`.
+pub fn cloud_state_dir() -> PathBuf {
+    art_cache_dir()
+        .parent()
+        .map(|parent| parent.join("cloud"))
+        .unwrap_or_else(|| art_cache_dir().join("cloud"))
+}

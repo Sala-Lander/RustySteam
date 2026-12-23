@@ -15,6 +15,7 @@ use crate::data::model::{AppId, CompletedItem, Game, InstallStatus, LibrarySnaps
 use crate::icons::{self, icon};
 use crate::motion::{self, Curve, DETAIL_FADE};
 use crate::theme::{self, Tokens};
+use crate::widgets::clip::Clip;
 use crate::widgets::flow::FlowRow;
 use crate::widgets::game_tile::{install_progress, library_row, status_chip_hero};
 use crate::widgets::m3button::AnimatedButton;
@@ -161,6 +162,10 @@ impl State {
 
     pub fn art(&self) -> &art::ArtCache {
         &self.art
+    }
+
+    pub fn games(&self) -> &[Game] {
+        &self.games
     }
 
     pub fn game(&self, id: AppId) -> Option<&Game> {
@@ -454,10 +459,11 @@ impl State {
             .clip(true)
             .into()
         } else {
-            // Draw only the rows that fall inside the viewport, with a spacer
-            // for the partial scroll offset. This keeps the list clipped without
-            // a renderer translation, so thumbnails never draw over the text
-            // above the list while scrolling.
+            // Draw every row that touches the viewport, clipped to the
+            // visible part. The partly scrolled-out top row is shifted up
+            // and clipped, so rows slide away like a normal scroll instead
+            // of popping in or out. No renderer translation is used, so
+            // cover images stay clipped to the list area on every renderer.
             responsive(move |size| {
                 let view_h = size.height.max(1.0);
                 self.list_view_h.set(view_h);
@@ -466,17 +472,27 @@ impl State {
                 let offset = self.list_offset.clamp(0.0, max_off);
                 let pitch = ROW_H + ROW_GAP;
                 let first = ((offset / pitch).floor() as usize).min(count.saturating_sub(1));
-                let frac = (offset - first as f32 * pitch).max(0.0);
-                let visible = (((view_h - frac).max(0.0) / pitch).ceil() as usize) + 1;
-                let end = (first + visible).min(count);
 
-                let mut body: Vec<Element<'_, Message>> = Vec::with_capacity(end - first + 1);
-                let spacer = (frac - ROW_GAP).max(0.0);
-                if spacer > 0.0 {
-                    body.push(theme::space(Length::Fill, Length::Fixed(spacer)).into());
-                }
-                for game in filtered[first..end].iter() {
-                    body.push(library_row(
+                let mut body: Vec<Element<'_, Message>> = Vec::new();
+                let mut cursor_y = 0.0_f32;
+                for index in first..count {
+                    let top = index as f32 * pitch - offset;
+                    if top >= view_h - 0.01 {
+                        break;
+                    }
+                    let hidden_top = (-top).max(0.0);
+                    let visible_top = top.max(0.0);
+                    let visible_h = (ROW_H - hidden_top).min(view_h - visible_top);
+                    if visible_h <= 0.01 {
+                        continue;
+                    }
+                    // Exact gap (or the small space left when a row just
+                    // scrolled completely out of view).
+                    if visible_top > cursor_y + 0.01 {
+                        body.push(theme::space(Length::Fill, Length::Fixed(visible_top - cursor_y)).into());
+                    }
+                    let game = &filtered[index];
+                    let row = library_row(
                         &self.art,
                         game,
                         self.selected == game.app_id,
@@ -484,9 +500,16 @@ impl State {
                         now_secs,
                         tokens,
                         Message::GameSelected(game.app_id),
-                    ));
+                    );
+                    let element: Element<'_, Message> = if visible_h < ROW_H - 0.01 {
+                        Clip::new(row).offset(hidden_top).height(visible_h).into()
+                    } else {
+                        row
+                    };
+                    body.push(element);
+                    cursor_y = visible_top + visible_h;
                 }
-                let rows = column(body).spacing(ROW_GAP).width(Length::Fill);
+                let rows = column(body).spacing(0).width(Length::Fill);
                 let clipped = container(rows)
                     .width(Length::Fill)
                     .height(Length::Fill)

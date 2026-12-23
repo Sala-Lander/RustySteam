@@ -18,9 +18,12 @@ steam-vdf = { path = "../steam-vdf" }
 steam-protos = { path = "../steam-protos" }
 steam-crypto = { path = "../steam-crypto" }
 reqwest = { workspace = true }
+prost = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = "0.10"
+hex = { workspace = true }
 thiserror = { workspace = true }
 
 # Windows-only: DPAPI encryption for the saved login (see session_store.rs).

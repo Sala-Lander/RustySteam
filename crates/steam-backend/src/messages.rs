@@ -1,7 +1,7 @@
 //! The protocol between the UI and the backend: what the UI can ask for
 //! ([`Command`]) and what the backend reports back ([`Event`]).
 
-use crate::model::{Account, AppId, LibrarySnapshot, SpeedLimit};
+use crate::model::{Account, AppId, ConflictChoice, LibrarySnapshot, SpeedLimit};
 
 /// A request from the UI. The backend answers with zero or more [`Event`]s.
 #[derive(Debug, Clone)]
@@ -31,6 +31,19 @@ pub enum Command {
     Stop { app_id: AppId },
     SetSpeedLimit(SpeedLimit),
     SetInstallDir(String),
+    // -- friends and chat --
+    /// Open the conversation with a friend: loads the recent messages from
+    /// Steam and marks them as read.
+    ChatOpen { friend_id: u64 },
+    /// Send a chat message to a friend.
+    ChatSend { friend_id: u64, text: String },
+    // -- cloud saves --
+    /// Look at the Steam Cloud saves of one game (config, local files, cloud
+    /// files) and report what a sync would do.
+    CloudInspect { app_id: AppId },
+    /// Sync the Steam Cloud saves of one game. `conflicts` decides which
+    /// copy wins when a file changed on both sides.
+    CloudSync { app_id: AppId, conflicts: ConflictChoice },
 }
 
 /// Whether the backend has a working connection to Steam.
@@ -116,4 +129,10 @@ pub enum Event {
     Stopped { app_id: AppId },
     InstallDirChanged,
     SignedOut,
+    /// The friends list, presence and chat threads changed.
+    Friends(crate::model::FriendsSnapshot),
+    /// A chat action failed (`message` is ready to show to the user).
+    ChatFailed { friend_id: u64, message: String },
+    /// The cloud-save state of the inspected game changed.
+    Cloud(crate::model::CloudSnapshot),
 }

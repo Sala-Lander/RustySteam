@@ -29,9 +29,11 @@
 //!   the real drive.
 
 mod art;
+mod cloud;
 mod connect;
 mod details;
 mod disk;
+mod friends;
 mod install;
 mod installed;
 mod library;
@@ -45,7 +47,7 @@ pub use messages::*;
 pub use model::*;
 pub use paths::default_install_dir;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -58,11 +60,13 @@ use steam_auth::{AuthSession, GuardKind as AuthGuardKind};
 use steam_cm::CmConnection;
 use steam_content::get_app_info;
 use steam_launch::{plan_launch, Target};
-use steam_session::LoggedOnSession;
+use steam_session::{LoggedOnSession, RawMessage, SessionError};
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 
 use crate::details::GameDetails;
+use crate::friends::ActiveSession;
+use crate::friends::SocialState;
 use crate::install::{DownloadProgress, PrepareEnd};
 use crate::library::OwnedGame;
 use crate::login::{LoginEnd, LoginFuture, Relogin};
@@ -78,6 +82,10 @@ const SESSION_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long to wait before trying to sign in again after a lost connection.
 const RELOGIN_RETRY: Duration = Duration::from_secs(5);
+
+/// How often the backend asks Steam for chat sessions, unread counts and
+/// any friends/presence pushes while signed in.
+const SOCIAL_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Friendly text shown when Steam cannot be reached.
 pub const OFFLINE_MESSAGE: &str = "No connection to Steam. Check your internet and try again.";
@@ -100,6 +108,71 @@ struct RefreshEnd {
     session: LoggedOnSession,
     owned: Option<Vec<OwnedGame>>,
     /// True when the CM connection was closed and must be opened again.
+    dead: bool,
+}
+
+type SocialFuture = Pin<Box<dyn Future<Output = SocialEnd> + Send>>;
+type ChatFuture = Pin<Box<dyn Future<Output = ChatEnd> + Send>>;
+type CloudFuture = Pin<Box<dyn Future<Output = CloudEnd> + Send>>;
+
+/// The end of one social poll (chat sessions + pending pushes).
+struct SocialEnd {
+    session: Option<LoggedOnSession>,
+    result: Result<Vec<ActiveSession>, SessionError>,
+    pushes: Vec<RawMessage>,
+    want_status: bool,
+    want_persona: bool,
+    status_sent: bool,
+    persona_sent: bool,
+}
+
+/// One chat job: open a conversation (load history) or send a message.
+enum ChatJob {
+    Open(u64),
+    Send(u64, String),
+}
+
+impl ChatJob {
+    fn friend_id(&self) -> u64 {
+        match self {
+            ChatJob::Open(friend_id) | ChatJob::Send(friend_id, _) => *friend_id,
+        }
+    }
+}
+
+enum ChatOutcome {
+    Opened { friend_id: u64, messages: Vec<ChatMessage> },
+    Sent { friend_id: u64, message: ChatMessage },
+    Failed { friend_id: u64, message: String },
+}
+
+/// The end of one chat job.
+struct ChatEnd {
+    session: Option<LoggedOnSession>,
+    outcome: ChatOutcome,
+    pushes: Vec<RawMessage>,
+    dead: bool,
+}
+
+/// One cloud job: inspect a game's saves or sync them.
+enum CloudJob {
+    Inspect(AppId),
+    Sync(AppId, ConflictChoice),
+}
+
+impl CloudJob {
+    fn app_id(&self) -> AppId {
+        match self {
+            CloudJob::Inspect(app_id) | CloudJob::Sync(app_id, _) => *app_id,
+        }
+    }
+}
+
+/// The end of one cloud job.
+struct CloudEnd {
+    session: Option<LoggedOnSession>,
+    outcome: cloud::CloudOutcome,
+    pushes: Vec<RawMessage>,
     dead: bool,
 }
 
@@ -131,6 +204,9 @@ enum Step {
     Details(Option<DetailsMsg>),
     DetailsJob,
     Refresh(RefreshEnd),
+    Social(SocialEnd),
+    Chat(ChatEnd),
+    Cloud(CloudEnd),
 }
 
 /// A sign-in that is waiting for the user to type a Steam Guard code. The
@@ -222,6 +298,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let details_rx = &mut actor.details_rx;
             let details_task = &mut actor.details_task;
             let refresh_task = &mut actor.refresh_task;
+            let social_task = &mut actor.social_task;
+            let chat_task = &mut actor.chat_task;
+            let cloud_task = &mut actor.cloud_task;
             let progress_rx = &mut actor.progress_rx;
             let commands = &mut commands;
             async move {
@@ -279,6 +358,24 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<RefreshEnd>().await,
                     }
                 };
+                let social = async {
+                    match social_task.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<SocialEnd>().await,
+                    }
+                };
+                let chat = async {
+                    match chat_task.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<ChatEnd>().await,
+                    }
+                };
+                let cloud = async {
+                    match cloud_task.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<CloudEnd>().await,
+                    }
+                };
                 let progress = progress_rx.recv();
                 let timer = async {
                     match next {
@@ -296,6 +393,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     message = details_message => Step::Details(message),
                     _ = details_job => Step::DetailsJob,
                     end = refresh => Step::Refresh(end),
+                    end = social => Step::Social(end),
+                    end = chat => Step::Chat(end),
+                    end = cloud => Step::Cloud(end),
                     message = progress => Step::Progress(message),
                     _ = timer => Step::Timer(Instant::now()),
                     command = commands.recv() => Step::Command(command),
@@ -317,6 +417,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                 actor.details_task = None;
             }
             Step::Refresh(end) => actor.on_refresh(end).await,
+            Step::Social(end) => actor.on_social_end(end).await,
+            Step::Chat(end) => actor.on_chat_end(end).await,
+            Step::Cloud(end) => actor.on_cloud_end(end).await,
             Step::Progress(Some(progress)) => actor.on_progress(progress).await,
             Step::Progress(None) => {}
             Step::Timer(now) => actor.on_timer(now).await,
@@ -380,6 +483,23 @@ struct Actor {
     details_requested: Vec<AppId>,
     /// Background refresh of playtime and last played from Steam.
     refresh_task: Option<RefreshFuture>,
+    /// Friends list, presence and chat state of the signed-in account.
+    social: SocialState,
+    /// The social poll that holds the session for a moment (every few seconds).
+    social_task: Option<SocialFuture>,
+    /// Last time a social poll started.
+    last_social_poll: Instant,
+    /// The chat job that holds the session right now, and the queue behind it.
+    chat_task: Option<ChatFuture>,
+    pending_chat: VecDeque<ChatJob>,
+    /// The cloud job that holds the session right now, plus the next one.
+    cloud_task: Option<CloudFuture>,
+    pending_cloud: Option<CloudJob>,
+    /// The cloud snapshot of the game the Cloud saves screen shows.
+    cloud_snapshot: Option<CloudSnapshot>,
+    /// The game the Cloud saves screen is looking at now (results for another
+    /// game are dropped).
+    cloud_wanted: Option<AppId>,
     /// A launch that is still starting (asking Steam for the game info and
     /// spawning the process).
     launching: Option<(AppId, GameSession, LaunchFuture)>,
@@ -435,6 +555,15 @@ impl Actor {
             details_rx: None,
             details_requested: Vec::new(),
             refresh_task: None,
+            social: SocialState::new(),
+            social_task: None,
+            last_social_poll: Instant::now(),
+            chat_task: None,
+            pending_chat: VecDeque::new(),
+            cloud_task: None,
+            pending_cloud: None,
+            cloud_snapshot: None,
+            cloud_wanted: None,
             launching: None,
             running: None,
             silent_relogin: false,
@@ -465,6 +594,287 @@ impl Actor {
             disk_label: space.map(|s| s.label).unwrap_or_default(),
         }))
         .await;
+    }
+
+    async fn emit_friends(&mut self) {
+        let snapshot = self.social.snapshot();
+        self.emit(Event::Friends(snapshot)).await;
+    }
+
+    // -- friends & chat -----------------------------------------------------
+
+    fn apply_pushes(&mut self, pushes: Vec<RawMessage>) -> bool {
+        let mut changed = false;
+        for message in pushes {
+            if self.social.apply(&message) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Apply friend/chat pushes that arrived while the session was held by
+    /// a request.
+    fn drain_session_pushes(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let pushes = session.take_unsolicited();
+        self.apply_pushes(pushes)
+    }
+
+    /// True when a background task holds the session right now.
+    fn session_busy(&self) -> bool {
+        self.refresh_task.is_some()
+            || self.social_task.is_some()
+            || self.chat_task.is_some()
+            || self.cloud_task.is_some()
+    }
+
+    /// True when a background task or an install/launch holds the session.
+    fn session_held(&self) -> bool {
+        self.session_busy() || self.install_run.is_some() || self.launching.is_some()
+    }
+
+    /// Sign in again after the CM connection died during a background task.
+    fn on_dead_connection(&mut self) {
+        self.session = None;
+        if self.relogin.is_some()
+            && self.login.is_none()
+            && self.await_code.is_none()
+            && self.after_relogin.is_none()
+        {
+            self.after_relogin = Some(AfterRelogin::KeepAlive);
+            if let Some(connection) = self.connection.take() {
+                self.start_silent_relogin(connection);
+            } else if self.connecting.is_none() {
+                self.connection_state = ConnectionState::Connecting;
+                self.connecting = Some(Box::pin(connect::connect()));
+            }
+        }
+    }
+
+    /// After a session comes back: drain pushes, tell the UI, then continue
+    /// with anything that was waiting.
+    async fn session_step_done(&mut self) {
+        let friends_changed = self.drain_session_pushes();
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        self.resume_pending().await;
+    }
+
+    /// Run commands that waited while a background task held the session.
+    async fn resume_pending(&mut self) {
+        if self.session.is_none() || self.session_held() {
+            return;
+        }
+        if let Some(id) = self.pending_install.take() {
+            if matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installing { .. })) {
+                Box::pin(self.start_install(id)).await;
+            }
+        }
+        if self.session.is_none() || self.session_held() {
+            return;
+        }
+        if let Some(id) = self.pending_launch.take() {
+            if matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installed { .. })) {
+                Box::pin(self.on_launch(id)).await;
+            }
+        }
+        self.start_next_chat();
+        self.start_cloud_job();
+    }
+
+    fn start_next_chat(&mut self) {
+        if self.chat_task.is_some() || self.pending_chat.is_empty() || self.session_held() {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let Some(job) = self.pending_chat.pop_front() else {
+            self.session = Some(session);
+            return;
+        };
+        let my_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        self.chat_task = Some(Box::pin(run_chat_job(session, my_id, job)));
+    }
+
+    async fn on_chat_open(&mut self, friend_id: u64) {
+        let mut changed = self.social.open(friend_id);
+        if self.pending_chat.iter().any(|job| matches!(job, ChatJob::Open(id) if *id == friend_id)) {
+            changed = false;
+        } else {
+            if self.pending_chat.len() < 64 {
+                self.pending_chat.push_back(ChatJob::Open(friend_id));
+            }
+        }
+        if changed {
+            self.emit_friends().await;
+        }
+        self.start_next_chat();
+    }
+
+    async fn on_chat_send(&mut self, friend_id: u64, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() || self.pending_chat.len() >= 64 {
+            return;
+        }
+        self.pending_chat.push_back(ChatJob::Send(friend_id, text));
+        self.start_next_chat();
+    }
+
+    async fn on_chat_end(&mut self, end: ChatEnd) {
+        self.chat_task = None;
+        self.apply_pushes(end.pushes);
+        if end.dead || end.session.is_none() {
+            self.session = None;
+            self.on_dead_connection();
+        } else if let Some(session) = end.session {
+            self.session = Some(session);
+        }
+        match end.outcome {
+            ChatOutcome::Opened { friend_id, messages } => self.social.set_history(friend_id, messages),
+            ChatOutcome::Sent { friend_id, message } => self.social.add_outgoing(friend_id, message),
+            ChatOutcome::Failed { friend_id, message } => {
+                self.emit(Event::ChatFailed { friend_id, message }).await;
+            }
+        }
+        self.emit_friends().await;
+        self.resume_pending().await;
+    }
+
+    /// Ask Steam for chat sessions, unread counts and pending pushes.
+    fn start_social_poll(&mut self) {
+        if self.social_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.last_social_poll = Instant::now();
+        let name = self.account.as_ref().map(|account| account.persona_name.clone()).unwrap_or_default();
+        let want_status = self.social.want_status;
+        let want_persona = self.social.want_persona;
+        let friend_ids = self.social.friend_ids();
+        self.social.want_status = false;
+        self.social.want_persona = false;
+        self.social_task = Some(Box::pin(run_social_poll(session, name, want_status, want_persona, friend_ids)));
+    }
+
+    async fn on_social_end(&mut self, end: SocialEnd) {
+        self.social_task = None;
+        self.last_social_poll = Instant::now();
+        let mut changed = self.apply_pushes(end.pushes);
+        if let Ok(sessions) = &end.result {
+            if self.social.apply_active_sessions(sessions) {
+                changed = true;
+            }
+        }
+        if end.want_status && !end.status_sent {
+            self.social.want_status = true;
+        }
+        if end.want_persona && !end.persona_sent {
+            self.social.want_persona = true;
+        }
+        match end.session {
+            Some(session) => self.session = Some(session),
+            None => self.on_dead_connection(),
+        }
+        if changed {
+            self.emit_friends().await;
+        }
+        self.resume_pending().await;
+    }
+
+    // -- cloud saves --------------------------------------------------------
+
+    fn game_name(&self, app_id: AppId) -> String {
+        self.game(app_id)
+            .map(|game| game.name.clone())
+            .unwrap_or_else(|| format!("App {}", app_id.0))
+    }
+
+    /// Local install folder of a game, if it is fully installed.
+    fn installed_dir(&self, app_id: AppId) -> Option<std::path::PathBuf> {
+        match self.game(app_id).map(|game| &game.status) {
+            Some(InstallStatus::Installed { install_dir, .. }) => Some(install_dir.clone()),
+            _ => None,
+        }
+    }
+
+    fn loading_cloud_snapshot(&self, app_id: AppId) -> CloudSnapshot {
+        CloudSnapshot {
+            app_id,
+            app_name: self.game_name(app_id),
+            enabled: false,
+            note: String::new(),
+            folders: Vec::new(),
+            files: Vec::new(),
+            phase: CloudPhase::Loading,
+            last_sync_unix: 0,
+        }
+    }
+
+    async fn on_cloud_inspect(&mut self, app_id: AppId) {
+        self.cloud_wanted = Some(app_id);
+        let snapshot = self.loading_cloud_snapshot(app_id);
+        self.cloud_snapshot = Some(snapshot.clone());
+        self.emit(Event::Cloud(snapshot)).await;
+        self.pending_cloud = Some(CloudJob::Inspect(app_id));
+        self.start_cloud_job();
+    }
+
+    async fn on_cloud_sync(&mut self, app_id: AppId, conflicts: ConflictChoice) {
+        self.cloud_wanted = Some(app_id);
+        let mut snapshot = match self.cloud_snapshot.take() {
+            Some(snapshot) if snapshot.app_id == app_id => snapshot,
+            _ => self.loading_cloud_snapshot(app_id),
+        };
+        snapshot.phase = CloudPhase::Syncing;
+        self.cloud_snapshot = Some(snapshot.clone());
+        self.emit(Event::Cloud(snapshot)).await;
+        self.pending_cloud = Some(CloudJob::Sync(app_id, conflicts));
+        self.start_cloud_job();
+    }
+
+    fn start_cloud_job(&mut self) {
+        if self.cloud_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(job) = self.pending_cloud.take() else {
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            self.pending_cloud = Some(job);
+            return;
+        };
+        let app_id = job.app_id();
+        let name = self.game_name(app_id);
+        let install_dir = self.installed_dir(app_id);
+        let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        self.cloud_task = Some(Box::pin(run_cloud_job(session, steam_id, app_id, name, install_dir, job)));
+    }
+
+    async fn on_cloud_end(&mut self, end: CloudEnd) {
+        self.cloud_task = None;
+        let friends_changed = self.apply_pushes(end.pushes);
+        if end.dead || end.session.is_none() {
+            self.session = None;
+            self.on_dead_connection();
+        } else if let Some(session) = end.session {
+            self.session = Some(session);
+        }
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        let snapshot = end.outcome.snapshot;
+        if self.cloud_wanted == Some(snapshot.app_id) {
+            self.cloud_snapshot = Some(snapshot.clone());
+            self.emit(Event::Cloud(snapshot)).await;
+        }
+        self.resume_pending().await;
     }
 
     // -- connection ---------------------------------------------------------
@@ -533,6 +943,10 @@ impl Actor {
                 self.speed_limit_bytes.store(limit.bytes_per_sec().unwrap_or(0), Ordering::Relaxed);
             }
             Command::SetInstallDir(dir) => self.on_set_install_dir(dir).await,
+            Command::ChatOpen { friend_id } => self.on_chat_open(friend_id).await,
+            Command::ChatSend { friend_id, text } => self.on_chat_send(friend_id, text).await,
+            Command::CloudInspect { app_id } => self.on_cloud_inspect(app_id).await,
+            Command::CloudSync { app_id, conflicts } => self.on_cloud_sync(app_id, conflicts).await,
         }
     }
 
@@ -742,9 +1156,15 @@ impl Actor {
                     self.relogin = Some(relogin);
                     self.account = Some(account);
                     self.last_session_ping = Instant::now();
+                    self.social.want_persona = true;
+                    self.social.want_status = true;
                     let _ = self.merge_playtime(&owned);
+                    let friends_changed = self.drain_session_pushes();
                     let after = self.after_relogin.take();
                     self.emit_library().await;
+                    if friends_changed {
+                        self.emit_friends().await;
+                    }
                     match after {
                         Some(AfterRelogin::Install(id)) => {
                             let wanted = matches!(
@@ -770,6 +1190,7 @@ impl Actor {
                             self.on_launch(id).await;
                         }
                     }
+                    self.resume_pending().await;
                     return;
                 }
                 self.last_session_ping = Instant::now();
@@ -781,6 +1202,13 @@ impl Actor {
                 self.relogin = Some(relogin);
                 self.account = Some(account.clone());
                 self.build_library(&owned);
+                self.social.reset(account.steam_id, &account.persona_name);
+                self.pending_chat.clear();
+                self.pending_cloud = None;
+                self.cloud_snapshot = None;
+                self.cloud_wanted = None;
+                self.last_social_poll = Instant::now();
+                let _ = self.drain_session_pushes();
                 self.launching = None;
                 self.kill_running();
                 self.completed.clear();
@@ -793,6 +1221,7 @@ impl Actor {
                     let _ = self.save_session(false);
                 }
                 self.emit_library().await;
+                self.emit_friends().await;
                 self.emit(Event::LoggedIn { account, remember }).await;
                 self.start_art_job();
             }
@@ -1023,42 +1452,24 @@ impl Actor {
         if end.dead {
             // The CM connection was closed (for example while idle). Sign in
             // again with the refresh token so the next action still works.
-            self.session = None;
-            if self.relogin.is_some()
-                && self.login.is_none()
-                && self.await_code.is_none()
-                && self.after_relogin.is_none()
-            {
-                self.after_relogin = Some(AfterRelogin::KeepAlive);
-                if let Some(connection) = self.connection.take() {
-                    self.start_silent_relogin(connection);
-                } else if self.connecting.is_none() {
-                    self.connection_state = ConnectionState::Connecting;
-                    self.connecting = Some(Box::pin(connect::connect()));
-                }
-            }
+            self.on_dead_connection();
             return;
         }
         self.session = Some(end.session);
         self.last_session_ping = Instant::now();
-        let changed = match end.owned.as_deref() {
+        let library_changed = match end.owned.as_deref() {
             Some(owned) => self.merge_playtime(owned),
             None => false,
         };
-        // A command that arrived while the refresh held the session.
-        if let Some(id) = self.pending_install.take() {
-            if matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installing { .. })) {
-                self.start_install(id).await;
-            }
-        }
-        if let Some(id) = self.pending_launch.take() {
-            if matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installed { .. })) {
-                self.on_launch(id).await;
-            }
-        }
-        if changed {
+        let friends_changed = self.drain_session_pushes();
+        if library_changed {
             self.emit_library().await;
         }
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        // Commands that arrived while the refresh held the session.
+        self.resume_pending().await;
     }
 
     async fn on_sign_out(&mut self) {
@@ -1082,6 +1493,14 @@ impl Actor {
         self.details_rx = None;
         self.details_requested.clear();
         self.refresh_task = None;
+        self.social_task = None;
+        self.chat_task = None;
+        self.pending_chat.clear();
+        self.cloud_task = None;
+        self.pending_cloud = None;
+        self.cloud_snapshot = None;
+        self.cloud_wanted = None;
+        self.social.clear();
         // Stop the real game process that is still running, if any.
         self.kill_running();
         self.launching = None;
@@ -1147,9 +1566,10 @@ impl Actor {
             }
         }
         let Some(session) = self.session.take() else {
-            if self.refresh_task.is_some() && self.account.is_some() {
-                // A background refresh holds the session for a moment:
-                // start the install as soon as it comes back.
+            if self.session_busy() && self.account.is_some() {
+                // A background task (refresh, social poll, chat or cloud)
+                // holds the session for a moment: start the install as soon
+                // as it comes back.
                 self.pending_install = Some(id);
                 self.emit_library().await;
                 return true;
@@ -1200,6 +1620,7 @@ impl Actor {
                             self.cancel_after_prepare = None;
                             self.pause_after_prepare = None;
                             self.remove_partial(app_id, Some(&game_dir)).await;
+                            self.session_step_done().await;
                             return;
                         }
                         self.emit_library().await;
@@ -1213,6 +1634,7 @@ impl Actor {
                                 }
                             }
                             self.emit_library().await;
+                            self.session_step_done().await;
                             return;
                         }
                         let download = install::download(plan, self.progress_tx.clone(), self.speed_limit_bytes.clone());
@@ -1233,6 +1655,7 @@ impl Actor {
                             let base = PathBuf::from(&self.install_dir);
                             let game_dir = self.game(app_id).map(|game| base.join(installed::game_dir_name(&game.name, app_id.0)));
                             self.remove_partial(app_id, game_dir.as_deref()).await;
+                            self.session_step_done().await;
                             return;
                         }
                         // The connection dropped while Steam was asked for the
@@ -1260,6 +1683,7 @@ impl Actor {
                 }
             }
         }
+        self.session_step_done().await;
     }
 
     async fn on_progress(&mut self, progress: DownloadProgress) {
@@ -1506,9 +1930,9 @@ impl Actor {
             size_bytes: *size_on_disk_bytes,
         };
         let Some(mut session) = self.session.take() else {
-            if self.refresh_task.is_some() && self.account.is_some() {
-                // A background refresh holds the session for a moment:
-                // launch as soon as it comes back.
+            if self.session_busy() && self.account.is_some() {
+                // A background task holds the session for a moment: launch
+                // as soon as it comes back.
                 self.pending_launch = Some(id);
                 return;
             }
@@ -1618,6 +2042,7 @@ impl Actor {
                 self.emit(Event::LaunchFailed { app_id, message }).await;
             }
         }
+        self.session_step_done().await;
     }
 
     async fn on_stop(&mut self, id: AppId) {
@@ -1716,6 +2141,9 @@ impl Actor {
         }
         if self.session.is_some() && self.refresh_task.is_none() {
             consider(self.last_session_ping + SESSION_PING_INTERVAL);
+            if self.social_task.is_none() {
+                consider(self.last_social_poll + SOCIAL_POLL_INTERVAL);
+            }
         }
         if self.after_relogin.is_some()
             && self.session.is_none()
@@ -1752,6 +2180,13 @@ impl Actor {
             self.last_session_ping = Instant::now();
             self.start_refresh();
         }
+        // Friends and chat: poll for pushes, unread counts and our status.
+        if self.session.is_some()
+            && !self.session_held()
+            && Instant::now().saturating_duration_since(self.last_social_poll) >= SOCIAL_POLL_INTERVAL
+        {
+            self.start_social_poll();
+        }
     }
 
     /// The game closed by itself: put it back to Installed and tell the UI.
@@ -1781,5 +2216,127 @@ impl Actor {
 
     fn game_mut(&mut self, id: AppId) -> Option<&mut Game> {
         self.games.iter_mut().find(|game| game.app_id == id)
+    }
+}
+
+// -- background jobs --------------------------------------------------------
+
+/// One social poll: set our status, fetch chat sessions and (when the
+/// friends list just changed) ask for fresh presence. Pushes that arrive in
+/// the meantime are handed back to the actor.
+async fn run_social_poll(
+    mut session: LoggedOnSession,
+    name: String,
+    want_status: bool,
+    want_persona: bool,
+    friend_ids: Vec<u64>,
+) -> SocialEnd {
+    let mut result: Result<Vec<ActiveSession>, SessionError> = Ok(Vec::new());
+    let mut status_sent = false;
+    let mut persona_sent = false;
+    if want_status {
+        match friends::set_online(&mut session, &name).await {
+            Ok(()) => status_sent = true,
+            Err(error) => result = Err(error),
+        }
+    }
+    if result.is_ok() {
+        match friends::fetch_active_sessions(&mut session).await {
+            Ok(sessions) => result = Ok(sessions),
+            Err(error) => result = Err(error),
+        }
+    }
+    if result.is_ok() && want_persona {
+        match friends::request_friend_data(&mut session, &friend_ids).await {
+            Ok(()) => persona_sent = true,
+            Err(error) => result = Err(error),
+        }
+    }
+    let dead = matches!(&result, Err(error) if library::session_dead(error));
+    let pushes = session.take_unsolicited();
+    SocialEnd {
+        session: if dead { None } else { Some(session) },
+        result,
+        pushes,
+        want_status,
+        want_persona,
+        status_sent,
+        persona_sent,
+    }
+}
+
+/// One chat job: load recent messages for a friend, or send a message.
+async fn run_chat_job(mut session: LoggedOnSession, my_id: u64, job: ChatJob) -> ChatEnd {
+    let friend_id = job.friend_id();
+    let result = match &job {
+        ChatJob::Open(friend_id) => friends::load_recent_messages(&mut session, my_id, *friend_id)
+            .await
+            .map(|messages| ChatOutcome::Opened {
+                friend_id: *friend_id,
+                messages,
+            }),
+        ChatJob::Send(friend_id, text) => friends::send_message(&mut session, *friend_id, text)
+            .await
+            .map(|message| ChatOutcome::Sent {
+                friend_id: *friend_id,
+                message,
+            }),
+    };
+    let pushes = session.take_unsolicited();
+    match result {
+        Ok(outcome) => ChatEnd {
+            session: Some(session),
+            outcome,
+            pushes,
+            dead: false,
+        },
+        Err(error) => {
+            let dead = library::session_dead(&error);
+            let message = chat_error(&error);
+            ChatEnd {
+                session: if dead { None } else { Some(session) },
+                outcome: ChatOutcome::Failed { friend_id, message },
+                pushes,
+                dead,
+            }
+        }
+    }
+}
+
+fn chat_error(error: &SessionError) -> String {
+    match error {
+        SessionError::ServiceMethodFailed { eresult, .. } => match eresult {
+            15 | 21 => "Steam blocked this message. The friend may only accept messages from friends.".to_string(),
+            _ => format!("Steam could not handle this chat message (error {eresult})."),
+        },
+        _ => "Lost the connection to Steam. Check your internet.".to_string(),
+    }
+}
+
+/// One cloud job: inspect a game's cloud saves, or sync them.
+async fn run_cloud_job(
+    mut session: LoggedOnSession,
+    steam_id: u64,
+    app_id: AppId,
+    name: String,
+    install_dir: Option<std::path::PathBuf>,
+    job: CloudJob,
+) -> CloudEnd {
+    let http = reqwest::Client::new();
+    let outcome = match job {
+        CloudJob::Inspect(_) => {
+            cloud::inspect(&mut session, &http, steam_id, app_id, &name, install_dir.as_deref()).await
+        }
+        CloudJob::Sync(_, choice) => {
+            cloud::sync(&mut session, &http, steam_id, app_id, &name, install_dir.as_deref(), choice).await
+        }
+    };
+    let dead = outcome.dead;
+    let pushes = session.take_unsolicited();
+    CloudEnd {
+        session: if dead { None } else { Some(session) },
+        outcome,
+        pushes,
+        dead,
     }
 }
