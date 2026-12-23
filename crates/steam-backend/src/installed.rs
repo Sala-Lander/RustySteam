@@ -76,7 +76,7 @@ pub fn scan(base_dir: &Path) -> HashMap<u32, InstalledOnDisk> {
 
 /// The Steam root folders on this machine: the registry / default path on
 /// Windows, the usual home folders elsewhere.
-fn steam_roots() -> Vec<PathBuf> {
+pub(crate) fn steam_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
         if path.is_dir() && !roots.iter().any(|existing| existing == &path) {

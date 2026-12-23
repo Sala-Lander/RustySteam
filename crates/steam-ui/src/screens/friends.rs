@@ -44,6 +44,8 @@ pub enum Message {
     Send,
     /// The sort order of the friend list changed.
     SortChanged(FriendSort),
+    /// The sort menu button was clicked.
+    ToggleSortMenu,
 }
 
 /// State of the Friends screen while the app runs.
@@ -54,6 +56,7 @@ pub struct State {
     /// Text in the message box.
     pub draft: String,
     sort: FriendSort,
+    sort_open: bool,
 }
 
 impl State {
@@ -63,11 +66,17 @@ impl State {
             selected: None,
             draft: String::new(),
             sort: FriendSort::Status,
+            sort_open: false,
         }
     }
 
     pub fn set_sort(&mut self, sort: FriendSort) {
         self.sort = sort;
+        self.sort_open = false;
+    }
+
+    pub fn toggle_sort_menu(&mut self) {
+        self.sort_open = !self.sort_open;
     }
 
     pub fn reset(&mut self) {
@@ -235,7 +244,7 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(theme::surface::divider);
 
-    // Sort chips for the friend list.
+    // The sort options sit in a menu under a compact "Sort" button.
     let sort_chips: Vec<Element<'a, Message>> = FriendSort::ALL
         .iter()
         .map(|sort| {
@@ -245,14 +254,29 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
                 .size(12)
                 .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) });
             AnimatedButton::new(content)
-                .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+                .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
                 .clip_radius(8.0)
                 .on_press(Message::SortChanged(*sort))
                 .style(theme::button_style::filter_chip(selected, tokens))
                 .into()
         })
         .collect();
-    let sort_bar = container(FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+    let sort_button = AnimatedButton::new(text(format!("Sort: {}", state.sort.label())).size(12))
+        .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+        .clip_radius(8.0)
+        .on_press(Message::ToggleSortMenu)
+        .style(theme::button_style::filter_chip(state.sort_open || state.sort != FriendSort::Status, tokens));
+    let mut sort_controls: Vec<Element<'a, Message>> = vec![sort_button.into()];
+    if state.sort_open {
+        sort_controls.push(
+            container(FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+                .width(Length::Fill)
+                .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
+                .style(theme::surface::low)
+                .into(),
+        );
+    }
+    let sort_bar = container(column(sort_controls).spacing(6).width(Length::Fill))
         .width(Length::Fill)
         .padding(theme::padding4(8.0, 10.0, 8.0, 10.0));
 

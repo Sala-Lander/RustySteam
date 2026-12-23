@@ -85,6 +85,10 @@ pub enum Message {
     FilterChanged(Filter),
     /// The sort order of the list changed.
     SortChanged(Sort),
+    /// The filter menu button was clicked.
+    ToggleFilterPanel,
+    /// The sort menu button was clicked.
+    ToggleSortPanel,
     GameSelected(AppId),
     PrimaryAction(AppId),
     PauseToggled(AppId),
@@ -141,6 +145,9 @@ pub struct State {
     search: String,
     filter: Filter,
     sort: Sort,
+    /// Filter / sort menus under their buttons are open.
+    filter_open: bool,
+    sort_open: bool,
     completed: Vec<CompletedItem>,
     install_dir: String,
     disk_free_bytes: u64,
@@ -170,6 +177,8 @@ impl State {
             search: String::new(),
             filter: Filter::All,
             sort: Sort::Name,
+            filter_open: false,
+            sort_open: false,
             completed: Vec::new(),
             install_dir: String::new(),
             disk_free_bytes: 0,
@@ -307,15 +316,27 @@ impl State {
             Message::ResetFilters => {
                 self.search.clear();
                 self.filter = Filter::All;
+                self.filter_open = false;
+                self.sort_open = false;
                 self.list_offset = 0.0;
             }
             Message::FilterChanged(filter) => {
                 self.filter = filter;
+                self.filter_open = false;
                 self.list_offset = 0.0;
             }
             Message::SortChanged(sort) => {
                 self.sort = sort;
+                self.sort_open = false;
                 self.list_offset = 0.0;
+            }
+            Message::ToggleFilterPanel => {
+                self.filter_open = !self.filter_open;
+                self.sort_open = false;
+            }
+            Message::ToggleSortPanel => {
+                self.sort_open = !self.sort_open;
+                self.filter_open = false;
             }
             Message::ListScrolled(delta) => {
                 let max = (list_content_height(self.filtered().len()) - self.list_view_h.get()).max(0.0);
@@ -460,8 +481,9 @@ impl State {
         }
         let search = stack(search_layers).width(Length::Fill);
 
-        // Filter chips in a wrapping row so "Niet geïnstalleerd" never clips.
-        let chips: Vec<Element<'_, Message>> = Filter::ALL
+        // Filter chips live in a menu under a compact "Filter" button so
+        // they do not take a lot of room above the list.
+        let filter_chips: Vec<Element<'_, Message>> = Filter::ALL
             .iter()
             .map(|filter| {
                 let selected = self.filter == *filter;
@@ -469,30 +491,33 @@ impl State {
                 // The check always exists in the tree so it really pops in
                 // (via the spatial spring) when the chip becomes selected.
                 let check: Element<'_, Message> =
-                    Pop::new(icon(icons::CHECK, 15.0, move |_t| label_color), selected).into();
+                    Pop::new(icon(icons::CHECK, 14.0, move |_t| label_color), selected).into();
                 let slot = container(check)
-                    .width(if selected { Length::Fixed(15.0) } else { Length::Fixed(0.0) })
+                    .width(if selected { Length::Fixed(14.0) } else { Length::Fixed(0.0) })
                     .clip(true);
                 let content = row![
                     slot,
                     text(filter.label())
-                        .size(13)
+                        .size(12)
                         .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) }),
                 ]
-                .spacing(if selected { 6.0 } else { 0.0 })
+                .spacing(if selected { 5.0 } else { 0.0 })
                 .align_y(Alignment::Center);
                 AnimatedButton::new(content)
-                    .padding(theme::padding4(7.0, 12.0, 7.0, 12.0))
+                    .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
                     .clip_radius(8.0)
                     .on_press(Message::FilterChanged(*filter))
                     .style(theme::button_style::filter_chip(selected, tokens))
                     .into()
             })
             .collect();
-        let chip_row = FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill);
+        let filter_panel = container(FlowRow::new(filter_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
+            .style(theme::surface::low);
 
         // Sort chips: the order of the list (name, last played, playtime,
-        // installed date).
+        // installed date), also in a menu under a compact button.
         let sort_chips: Vec<Element<'_, Message>> = Sort::ALL
             .iter()
             .map(|sort| {
@@ -502,20 +527,41 @@ impl State {
                     .size(12)
                     .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) });
                 AnimatedButton::new(content)
-                    .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+                    .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
                     .clip_radius(8.0)
                     .on_press(Message::SortChanged(*sort))
                     .style(theme::button_style::filter_chip(selected, tokens))
                     .into()
             })
             .collect();
-        let sort_row = column![
-            text("Sort")
-                .size(11)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-            FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill),
-        ]
-        .spacing(5);
+        let sort_panel = container(FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
+            .style(theme::surface::low);
+
+        let filter_button = AnimatedButton::new(text(format!("Filter: {}", self.filter.label())).size(12))
+            .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+            .clip_radius(8.0)
+            .on_press(Message::ToggleFilterPanel)
+            .style(theme::button_style::filter_chip(self.filter_open || self.filter != Filter::All, tokens));
+        let sort_button = AnimatedButton::new(text(format!("Sort: {}", self.sort.label())).size(12))
+            .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+            .clip_radius(8.0)
+            .on_press(Message::ToggleSortPanel)
+            .style(theme::button_style::filter_chip(self.sort_open || self.sort != Sort::Name, tokens));
+
+        let mut controls: Vec<Element<'_, Message>> = vec![
+            row![filter_button, sort_button]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+        ];
+        if self.filter_open {
+            controls.push(filter_panel.into());
+        } else if self.sort_open {
+            controls.push(sort_panel.into());
+        }
+        let controls = column(controls).spacing(6).width(Length::Fill);
 
         let list_area: Element<'_, Message> = if filtered.is_empty() {
             let reset = AnimatedButton::new(text("Clear filters").size(13))
@@ -643,7 +689,7 @@ impl State {
             .into()
         };
 
-        column![head, container(search).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)), container(chip_row).padding(theme::padding4(0.0, 0.0, 0.0, 0.0)), container(sort_row).padding(theme::padding4(0.0, 0.0, 0.0, 0.0)), container(list_area).height(Length::Fill).padding(theme::padding4(4.0, 0.0, 0.0, 0.0))]
+        column![head, container(search).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)), controls, container(list_area).height(Length::Fill).padding(theme::padding4(2.0, 0.0, 0.0, 0.0))]
             .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill)

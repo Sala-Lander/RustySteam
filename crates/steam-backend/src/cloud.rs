@@ -114,9 +114,13 @@ pub struct SaveFileRule {
     pub recursive: bool,
 }
 
-/// What a game's `cloud` section in PICS says.
+/// What a game's cloud config in PICS says. `ufs` is Steam's name for it;
+/// an empty `savefiles` list with a quota means the game uses the Steam
+/// Cloud API itself and keeps its files in `Steam/userdata/<account>/<app>/remote`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CloudConfig {
+    /// A cloud section (`ufs`/`cloud`) exists at all.
+    pub configured: bool,
     pub enabled: bool,
     pub savefiles: Vec<SaveFileRule>,
 }
@@ -149,14 +153,20 @@ pub fn parse_cloud_vdf(vdf: &Vdf) -> CloudConfig {
             savefiles.push(rule);
         }
     }
-    // A game with save file rules but no explicit `enabled` key still uses
-    // cloud saves; an explicit 0 turns it off.
+    // A cloud section with a quota (or save file rules) means the game uses
+    // Steam Cloud, also when it has no Auto-Cloud savefiles and writes via
+    // the Steam Cloud API. An explicit `enabled 0` turns it off.
+    let has_quota = section.get("quota").is_some() || section.get("maxnumfiles").is_some();
     let enabled = if enabled_value.trim().is_empty() {
-        !savefiles.is_empty()
+        !savefiles.is_empty() || has_quota || section.get("savefiles").is_some()
     } else {
         flag
     };
-    CloudConfig { enabled, savefiles }
+    CloudConfig {
+        configured: true,
+        enabled,
+        savefiles,
+    }
 }
 
 fn rule_for_windows(entry: &Vdf) -> bool {
@@ -465,6 +475,54 @@ pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
         }
     }
     found
+}
+
+/// The save folder of a game that uses the Steam Cloud API itself:
+/// `<Steam>/userdata/<account id>/<app id>/remote`. Picks the Steam root
+/// that holds this account (the install folder's Steam root first, then
+/// every Steam root found on this machine).
+fn userdata_targets(install_dir: Option<&Path>, steam_id: u64, app_id: u32) -> Vec<CloudTarget> {
+    let account = crate::model::account_id_from_steam_id(steam_id).to_string();
+    let derived = install_dir.and_then(|dir| {
+        dir.ancestors()
+            .find(|ancestor| {
+                ancestor
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
+            })
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    });
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(root) = &derived {
+        candidates.push(root.clone());
+    }
+    for root in crate::installed::steam_roots() {
+        if !candidates.contains(&root) {
+            candidates.push(root);
+        }
+    }
+    let with_account = candidates
+        .iter()
+        .find(|root| root.join("userdata").join(&account).is_dir())
+        .cloned();
+    let root = with_account
+        .or_else(|| derived.filter(|root| root.join("steamapps").is_dir()))
+        .or_else(|| candidates.into_iter().next());
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let base_dir = root
+        .join("userdata")
+        .join(account)
+        .join(app_id.to_string())
+        .join("remote");
+    vec![CloudTarget {
+        base_dir,
+        patterns: vec!["*".to_string()],
+        recursive: false,
+        cloud_prefix: String::new(),
+    }]
 }
 
 /// Where a cloud file with this name belongs on disk, based on the game's
@@ -1047,15 +1105,28 @@ async fn collect(
         base: BTreeMap::new(),
         last_sync: 0,
     };
-    if config.savefiles.is_empty() {
-        collected.note = "This game does not use Steam Cloud.".to_string();
-        return Ok(collected);
-    }
-    if !config.enabled {
+    let mut prefetched_remote = None;
+    let targets = if config.enabled && !config.savefiles.is_empty() {
+        resolve_targets(&config, install_dir, steam_id)
+    } else if config.configured && !config.enabled {
         collected.note = "Steam Cloud is turned off for this game.".to_string();
         return Ok(collected);
-    }
-    let targets = resolve_targets(&config, install_dir, steam_id);
+    } else if config.enabled {
+        // A cloud section with a quota but no save files: the game uses the
+        // Steam Cloud API and stores its files under Steam/userdata.
+        userdata_targets(install_dir, steam_id, app_id.0)
+    } else {
+        // No Auto-Cloud config at all. The game may still use the Steam
+        // Cloud API; check whether it has files locally or in the cloud.
+        let candidate = userdata_targets(install_dir, steam_id, app_id.0);
+        let remote = list_remote(session, app_id.0).await?;
+        if remote.is_empty() && scan_local(&candidate).is_empty() {
+            collected.note = "This game does not use Steam Cloud.".to_string();
+            return Ok(collected);
+        }
+        prefetched_remote = Some(remote);
+        candidate
+    };
     if targets.is_empty() {
         collected.enabled = true;
         collected.note = "RustySteam does not know where this game keeps its save files on this PC.".to_string();
@@ -1071,7 +1142,10 @@ async fn collect(
         seen.into_iter().collect()
     };
     collected.local = scan_local(&targets);
-    collected.remote = list_remote(session, app_id.0).await?;
+    collected.remote = match prefetched_remote {
+        Some(remote) => remote,
+        None => list_remote(session, app_id.0).await?,
+    };
     let state = load_state(steam_id, app_id.0);
     collected.base = state.files;
     collected.last_sync = state.last_sync;
@@ -1424,6 +1498,29 @@ mod tests {
         );
         assert_eq!(local_path_for(&targets, "%GameInstall%Other/0.celeste"), None);
         assert_eq!(display_cloud_name("%GameInstall%Saves/0.celeste"), "Saves/0.celeste");
+    }
+
+    #[test]
+    fn ufs_with_quota_only_is_cloud_api_game() {
+        let (_, vdf) = steam_vdf::parse(
+            r#"
+            "appinfo" {
+                "ufs" {
+                    "quota" "10485760"
+                    "maxnumfiles" "100"
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let config = parse_cloud_vdf(&vdf);
+        assert!(config.configured);
+        assert!(config.enabled);
+        assert!(config.savefiles.is_empty());
+        let (_, none) = steam_vdf::parse(r#""appinfo" { "common" { "name" "No Cloud" } }"#).unwrap();
+        let config = parse_cloud_vdf(&none);
+        assert!(!config.configured);
+        assert!(!config.enabled);
     }
 
     #[test]

@@ -679,6 +679,7 @@ impl App {
                 }
             }
             friends::Message::SortChanged(sort) => self.friends.set_sort(sort),
+            friends::Message::ToggleSortMenu => self.friends.toggle_sort_menu(),
         }
     }
 
