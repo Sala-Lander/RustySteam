@@ -325,7 +325,14 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                 }
             }
 
-            renderer.with_layer(bounds, |renderer| {
+            // iced does not intersect a nested layer's bounds with its parent
+            // layer, so clip the content layer to the visible viewport too.
+            // Without this the content escapes an outer `Clip` / clipped
+            // container (for example a partly scrolled library row).
+            let layer_bounds = bounds
+                .intersection(viewport)
+                .unwrap_or(Rectangle::new(Point::new(0.0, 0.0), Size::ZERO));
+            renderer.with_layer(layer_bounds, |renderer| {
                 self.content.as_widget().draw(
                     &tree.children[0],
                     renderer,

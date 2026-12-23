@@ -20,5 +20,9 @@ serde_json = { workspace = true }
 # events; the screens never call a Steam crate directly.
 steam-backend = { path = "../steam-backend" }
 
+# Windows-only: the notification-area icon (see src/tray.rs).
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+
 [dev-dependencies]
 tempfile = "3"

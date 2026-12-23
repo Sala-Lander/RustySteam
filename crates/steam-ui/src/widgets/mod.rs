@@ -1,4 +1,5 @@
 pub mod avatar;
+pub mod clip;
 pub mod flow;
 pub mod game_tile;
 pub mod m3button;

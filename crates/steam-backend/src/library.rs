@@ -117,6 +117,28 @@ pub fn format_last_played(unix: u32, now_unix: u64) -> String {
     }
 }
 
+/// When a game folder was created on this PC (Unix seconds), from the
+/// install state file or the folder itself. 0 when it cannot be read.
+fn metadata_time(meta: &std::fs::Metadata) -> u64 {
+    meta.created()
+        .or_else(|_| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn install_time(dir: &std::path::Path) -> u64 {
+    let state = dir.join(".rustysteam-state.json");
+    if let Ok(meta) = std::fs::metadata(&state) {
+        let time = metadata_time(&meta);
+        if time != 0 {
+            return time;
+        }
+    }
+    std::fs::metadata(dir).map(|meta| metadata_time(&meta)).unwrap_or(0)
+}
+
 /// Turn the owned list into the games the UI shows: installed games come
 /// from the files on disk, cached art paths attach the cover and hero.
 pub fn build_games(
@@ -128,15 +150,16 @@ pub fn build_games(
     let mut games: Vec<Game> = owned
         .iter()
         .map(|game| {
-            let (status, label) = match installed.get(&game.app_id) {
+            let (status, label, installed_unix) = match installed.get(&game.app_id) {
                 Some(on_disk) => (
                     InstallStatus::Installed {
                         install_dir: on_disk.install_dir.clone(),
                         size_on_disk_bytes: on_disk.size_bytes,
                     },
                     size_label(on_disk.size_bytes),
+                    install_time(&on_disk.install_dir),
                 ),
-                None => (InstallStatus::NotInstalled, "—".to_string()),
+                None => (InstallStatus::NotInstalled, "—".to_string(), 0),
             };
             let (cover_path, hero_path) = match art.get(&game.app_id) {
                 Some((cover, hero)) => (Some(cover.clone()), Some(hero.clone())),
@@ -153,10 +176,14 @@ pub fn build_games(
                 size_label: label,
                 playtime: format_playtime(game.playtime_minutes),
                 last_played: format_last_played(game.last_played_unix, now_unix),
+                last_played_unix: game.last_played_unix as u64,
+                playtime_minutes: game.playtime_minutes,
+                installed_unix,
                 depots: Vec::new(),
                 depots_intro: None,
                 cover_path,
                 hero_path,
+                launch_options: String::new(),
                 status,
             }
         })
@@ -189,10 +216,14 @@ pub fn build_games(
             size_label: size_label(on_disk.size_bytes),
             playtime: "—".to_string(),
             last_played: "—".to_string(),
+            last_played_unix: 0,
+            playtime_minutes: 0,
+            installed_unix: install_time(&on_disk.install_dir),
             depots: Vec::new(),
             depots_intro: None,
             cover_path,
             hero_path,
+            launch_options: String::new(),
             status: InstallStatus::Installed {
                 install_dir: on_disk.install_dir.clone(),
                 size_on_disk_bytes: on_disk.size_bytes,

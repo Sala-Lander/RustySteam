@@ -1,7 +1,7 @@
 //! The protocol between the UI and the backend: what the UI can ask for
 //! ([`Command`]) and what the backend reports back ([`Event`]).
 
-use crate::model::{Account, AppId, LibrarySnapshot, SpeedLimit};
+use crate::model::{Account, AppId, CloudFileAction, ConflictChoice, LibrarySnapshot, SpeedLimit};
 
 /// A request from the UI. The backend answers with zero or more [`Event`]s.
 #[derive(Debug, Clone)]
@@ -27,10 +27,40 @@ pub enum Command {
     /// Cancel an active download or remove a queued game.
     CancelDownload { app_id: AppId },
     Uninstall { app_id: AppId },
+    /// Check the files of an installed game and download broken or
+    /// missing files again.
+    Verify { app_id: AppId },
+    /// Save the extra launch arguments of one game.
+    SetLaunchOptions { app_id: AppId, text: String },
     Launch { app_id: AppId },
     Stop { app_id: AppId },
+    /// Move a queued download one place up or down in the queue.
+    QueueMoveUp { app_id: AppId },
+    QueueMoveDown { app_id: AppId },
     SetSpeedLimit(SpeedLimit),
     SetInstallDir(String),
+    /// Hide the window to the tray instead of closing it.
+    SetMinimizeToTray { enabled: bool },
+    /// Open RustySteam automatically when the user signs in to Windows.
+    SetAutostart { enabled: bool },
+    /// Remove downloaded cover art and store details from the cache.
+    ClearCache,
+    // -- friends and chat --
+    /// Open the conversation with a friend: loads the recent messages from
+    /// Steam and marks them as read.
+    ChatOpen { friend_id: u64 },
+    /// Send a chat message to a friend.
+    ChatSend { friend_id: u64, text: String },
+    // -- cloud saves --
+    /// Look at the Steam Cloud saves of one game (config, local files, cloud
+    /// files) and report what a sync would do.
+    CloudInspect { app_id: AppId },
+    /// Sync the Steam Cloud saves of one game. `conflicts` decides which
+    /// copy wins when a file changed on both sides.
+    CloudSync { app_id: AppId, conflicts: ConflictChoice },
+    /// Sync only one save file: upload it, download it, or delete the
+    /// cloud copy. `name` is the raw cloud name (`CloudFile::raw_name`).
+    CloudSyncFile { app_id: AppId, name: String, action: CloudFileAction },
 }
 
 /// Whether the backend has a working connection to Steam.
@@ -108,6 +138,13 @@ pub enum Event {
     /// removed from the queue.
     DownloadCancelled { app_id: AppId, was_active: bool },
     Uninstalled { app_id: AppId },
+    /// A file check finished. `failed` is set when it stopped with an
+    /// error or was cancelled.
+    Verified { app_id: AppId, failed: Option<String> },
+    /// The downloaded cover art and store details were removed.
+    CacheCleared { bytes: u64 },
+    /// The autostart entry in the Windows registry could not be changed.
+    AutostartFailed { message: String },
     /// A launch finished starting: the game is now running.
     Launched { app_id: AppId },
     /// The game could not start; `message` is ready to show to the user.
@@ -116,4 +153,10 @@ pub enum Event {
     Stopped { app_id: AppId },
     InstallDirChanged,
     SignedOut,
+    /// The friends list, presence and chat threads changed.
+    Friends(crate::model::FriendsSnapshot),
+    /// A chat action failed (`message` is ready to show to the user).
+    ChatFailed { friend_id: u64, message: String },
+    /// The cloud-save state of the inspected game changed.
+    Cloud(crate::model::CloudSnapshot),
 }

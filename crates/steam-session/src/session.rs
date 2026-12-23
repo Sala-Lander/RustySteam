@@ -131,7 +131,16 @@ pub struct LoggedOnSession {
     /// Messages already pulled off the wire and decoded (including ones
     /// unwrapped out of a `CMsgMulti`) but not yet handed to a caller.
     pending: VecDeque<RawMessage>,
+    /// Unsolicited server pushes (friends list, persona state, incoming chat
+    /// messages, service notifications) that arrived while a request was
+    /// waiting for its own reply. They are kept here for the caller to drain
+    /// with [`LoggedOnSession::take_unsolicited`].
+    unsolicited: VecDeque<RawMessage>,
 }
+
+/// Upper bound on stashed pushes between two drains, so a long download
+/// cannot make the queue grow without end.
+const MAX_UNSOLICITED: usize = 2048;
 
 impl LoggedOnSession {
     /// Send `CMsgClientLogon` on an already-handshaken [`CmConnection`] and
@@ -186,6 +195,7 @@ impl LoggedOnSession {
             steam_id: 0,
             session_id: 0,
             pending: VecDeque::new(),
+            unsolicited: VecDeque::new(),
         };
 
         let mut licenses = Vec::new();
@@ -215,6 +225,8 @@ impl LoggedOnSession {
                             {
                                 licenses = list.licenses;
                             }
+                        } else {
+                            session.stash(extra);
                         }
                     }
                     return Ok((session, licenses));
@@ -269,6 +281,41 @@ impl LoggedOnSession {
         Ok(())
     }
 
+    /// Keep an unsolicited push for the caller, with a bound on how many
+    /// are held between two drains.
+    fn stash(&mut self, message: RawMessage) {
+        if self.unsolicited.len() >= MAX_UNSOLICITED {
+            self.unsolicited.pop_front();
+        }
+        self.unsolicited.push_back(message);
+    }
+
+    /// Take every unsolicited push collected since the last call (friends
+    /// list, persona state, incoming chat messages, ...).
+    pub fn take_unsolicited(&mut self) -> Vec<RawMessage> {
+        self.unsolicited.drain(..).collect()
+    }
+
+    /// Send a plain protobuf message one-way (no reply expected), e.g.
+    /// `CMsgClientRequestFriendData` or `CMsgClientChangeStatus`. The server
+    /// answers with unsolicited pushes, collected by [`Self::take_unsolicited`].
+    pub async fn send_message<Req>(&mut self, emsg: u32, request: &Req) -> Result<(), SessionError>
+    where
+        Req: Message,
+    {
+        let job_id = self.connection.next_job_id();
+        let header = CMsgProtoBufHeader {
+            jobid_source: Some(job_id),
+            steamid: Some(self.steam_id),
+            client_sessionid: Some(self.session_id),
+            realm: Some(1),
+            ..Default::default()
+        };
+        let packet = proto_envelope::encode(emsg, &header, &request.encode_to_vec());
+        self.connection.send_encrypted(&packet).await?;
+        Ok(())
+    }
+
     /// Send a plain (non-service-method) protobuf message that expects a
     /// single job-correlated reply - the pattern `ClientGetDepotDecryptionKey`
     /// and the PICS product-info request/response both use.
@@ -296,6 +343,7 @@ impl LoggedOnSession {
         loop {
             let msg = self.recv_message().await?;
             if msg.header.jobid_target != Some(job_id) {
+                self.stash(msg);
                 continue;
             }
             if msg.emsg != response_emsg {
@@ -343,6 +391,7 @@ impl LoggedOnSession {
         loop {
             let msg = self.recv_message().await?;
             if msg.header.jobid_target != Some(job_id) {
+                self.stash(msg);
                 continue;
             }
             if msg.emsg != response_emsg {
@@ -429,6 +478,7 @@ impl LoggedOnSession {
         loop {
             let msg = self.recv_message().await?;
             if msg.header.jobid_target != Some(job_id) {
+                self.stash(msg);
                 continue;
             }
             if msg.emsg != K_EMSG_SERVICE_METHOD_RESPONSE {

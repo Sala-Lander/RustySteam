@@ -15,6 +15,7 @@ use crate::data::model::{AppId, CompletedItem, Game, InstallStatus, LibrarySnaps
 use crate::icons::{self, icon};
 use crate::motion::{self, Curve, DETAIL_FADE};
 use crate::theme::{self, Tokens};
+use crate::widgets::clip::Clip;
 use crate::widgets::flow::FlowRow;
 use crate::widgets::game_tile::{install_progress, library_row, status_chip_hero};
 use crate::widgets::m3button::AnimatedButton;
@@ -27,6 +28,28 @@ pub enum Filter {
     Installed,
     Downloading,
     NotInstalled,
+}
+
+/// How the filtered game list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Name,
+    LastPlayed,
+    Playtime,
+    Installed,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Name, Sort::LastPlayed, Sort::Playtime, Sort::Installed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::LastPlayed => "Last played",
+            Sort::Playtime => "Playtime",
+            Sort::Installed => "Installed",
+        }
+    }
 }
 
 impl Filter {
@@ -60,6 +83,12 @@ pub enum Message {
     SearchCleared,
     ResetFilters,
     FilterChanged(Filter),
+    /// The sort order of the list changed.
+    SortChanged(Sort),
+    /// The filter menu button was clicked.
+    ToggleFilterPanel,
+    /// The sort menu button was clicked.
+    ToggleSortPanel,
     GameSelected(AppId),
     PrimaryAction(AppId),
     PauseToggled(AppId),
@@ -115,6 +144,12 @@ pub struct State {
     selected: AppId,
     search: String,
     filter: Filter,
+    sort: Sort,
+    /// Filter / sort menus under their buttons are open.
+    filter_open: bool,
+    sort_open: bool,
+    /// Queued downloads in the order the backend starts them.
+    queue: Vec<AppId>,
     completed: Vec<CompletedItem>,
     install_dir: String,
     disk_free_bytes: u64,
@@ -143,6 +178,10 @@ impl State {
             selected: AppId(0),
             search: String::new(),
             filter: Filter::All,
+            sort: Sort::Name,
+            filter_open: false,
+            sort_open: false,
+            queue: Vec::new(),
             completed: Vec::new(),
             install_dir: String::new(),
             disk_free_bytes: 0,
@@ -161,6 +200,10 @@ impl State {
 
     pub fn art(&self) -> &art::ArtCache {
         &self.art
+    }
+
+    pub fn games(&self) -> &[Game] {
+        &self.games
     }
 
     pub fn game(&self, id: AppId) -> Option<&Game> {
@@ -200,6 +243,7 @@ impl State {
         let now = Instant::now();
         let was_paused = self.paused_any();
         self.games = snapshot.games;
+        self.queue = snapshot.queue;
         self.completed = snapshot.completed;
         self.install_dir = snapshot.install_dir;
         self.disk_free_bytes = snapshot.disk_free_bytes;
@@ -236,7 +280,19 @@ impl State {
     }
 
     pub fn queued(&self) -> Vec<&Game> {
-        self.games.iter().filter(|g| g.status == InstallStatus::Queued).collect()
+        let mut ordered: Vec<&Game> = self
+            .queue
+            .iter()
+            .filter_map(|id| self.game(*id))
+            .filter(|game| game.status == InstallStatus::Queued)
+            .collect();
+        // Games queued before the backend sent their queue position go last.
+        for game in self.games.iter().filter(|game| game.status == InstallStatus::Queued) {
+            if !ordered.iter().any(|found| found.app_id == game.app_id) {
+                ordered.push(game);
+            }
+        }
+        ordered
     }
 
     pub fn playing(&self) -> Option<&Game> {
@@ -276,11 +332,27 @@ impl State {
             Message::ResetFilters => {
                 self.search.clear();
                 self.filter = Filter::All;
+                self.filter_open = false;
+                self.sort_open = false;
                 self.list_offset = 0.0;
             }
             Message::FilterChanged(filter) => {
                 self.filter = filter;
+                self.filter_open = false;
                 self.list_offset = 0.0;
+            }
+            Message::SortChanged(sort) => {
+                self.sort = sort;
+                self.sort_open = false;
+                self.list_offset = 0.0;
+            }
+            Message::ToggleFilterPanel => {
+                self.filter_open = !self.filter_open;
+                self.sort_open = false;
+            }
+            Message::ToggleSortPanel => {
+                self.sort_open = !self.sort_open;
+                self.filter_open = false;
             }
             Message::ListScrolled(delta) => {
                 let max = (list_content_height(self.filtered().len()) - self.list_view_h.get()).max(0.0);
@@ -326,7 +398,8 @@ impl State {
 
     fn filtered(&self) -> Vec<&Game> {
         let query = self.search.trim().to_lowercase();
-        self.games
+        let mut list: Vec<&Game> = self
+            .games
             .iter()
             .filter(|game| {
                 if !query.is_empty() && !game.name.to_lowercase().contains(&query) {
@@ -334,7 +407,32 @@ impl State {
                 }
                 self.filter.matches(game)
             })
-            .collect()
+            .collect();
+        let by_name = |a: &Game, b: &Game| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.app_id.0.cmp(&b.app_id.0))
+        };
+        match self.sort {
+            Sort::Name => list.sort_by(|a, b| by_name(a, b)),
+            Sort::LastPlayed => list.sort_by(|a, b| {
+                b.last_played_unix
+                    .cmp(&a.last_played_unix)
+                    .then_with(|| by_name(a, b))
+            }),
+            Sort::Playtime => list.sort_by(|a, b| {
+                b.playtime_minutes
+                    .cmp(&a.playtime_minutes)
+                    .then_with(|| by_name(a, b))
+            }),
+            Sort::Installed => list.sort_by(|a, b| {
+                b.installed_unix
+                    .cmp(&a.installed_unix)
+                    .then_with(|| by_name(a, b))
+            }),
+        }
+        list
     }
 
     // -- view -------------------------------------------------------------
@@ -399,8 +497,9 @@ impl State {
         }
         let search = stack(search_layers).width(Length::Fill);
 
-        // Filter chips in a wrapping row so "Niet geïnstalleerd" never clips.
-        let chips: Vec<Element<'_, Message>> = Filter::ALL
+        // Filter chips live in a menu under a compact "Filter" button so
+        // they do not take a lot of room above the list.
+        let filter_chips: Vec<Element<'_, Message>> = Filter::ALL
             .iter()
             .map(|filter| {
                 let selected = self.filter == *filter;
@@ -408,27 +507,77 @@ impl State {
                 // The check always exists in the tree so it really pops in
                 // (via the spatial spring) when the chip becomes selected.
                 let check: Element<'_, Message> =
-                    Pop::new(icon(icons::CHECK, 15.0, move |_t| label_color), selected).into();
+                    Pop::new(icon(icons::CHECK, 14.0, move |_t| label_color), selected).into();
                 let slot = container(check)
-                    .width(if selected { Length::Fixed(15.0) } else { Length::Fixed(0.0) })
+                    .width(if selected { Length::Fixed(14.0) } else { Length::Fixed(0.0) })
                     .clip(true);
                 let content = row![
                     slot,
                     text(filter.label())
-                        .size(13)
+                        .size(12)
                         .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) }),
                 ]
-                .spacing(if selected { 6.0 } else { 0.0 })
+                .spacing(if selected { 5.0 } else { 0.0 })
                 .align_y(Alignment::Center);
                 AnimatedButton::new(content)
-                    .padding(theme::padding4(7.0, 12.0, 7.0, 12.0))
+                    .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
                     .clip_radius(8.0)
                     .on_press(Message::FilterChanged(*filter))
                     .style(theme::button_style::filter_chip(selected, tokens))
                     .into()
             })
             .collect();
-        let chip_row = FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill);
+        let filter_panel = container(FlowRow::new(filter_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
+            .style(theme::surface::low);
+
+        // Sort chips: the order of the list (name, last played, playtime,
+        // installed date), also in a menu under a compact button.
+        let sort_chips: Vec<Element<'_, Message>> = Sort::ALL
+            .iter()
+            .map(|sort| {
+                let selected = self.sort == *sort;
+                let label_color = if selected { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
+                let content = text(sort.label())
+                    .size(12)
+                    .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) });
+                AnimatedButton::new(content)
+                    .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+                    .clip_radius(8.0)
+                    .on_press(Message::SortChanged(*sort))
+                    .style(theme::button_style::filter_chip(selected, tokens))
+                    .into()
+            })
+            .collect();
+        let sort_panel = container(FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
+            .style(theme::surface::low);
+
+        let filter_button = AnimatedButton::new(text(format!("Filter: {}", self.filter.label())).size(12))
+            .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+            .clip_radius(8.0)
+            .on_press(Message::ToggleFilterPanel)
+            .style(theme::button_style::filter_chip(self.filter_open || self.filter != Filter::All, tokens));
+        let sort_button = AnimatedButton::new(text(format!("Sort: {}", self.sort.label())).size(12))
+            .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+            .clip_radius(8.0)
+            .on_press(Message::ToggleSortPanel)
+            .style(theme::button_style::filter_chip(self.sort_open || self.sort != Sort::Name, tokens));
+
+        let mut controls: Vec<Element<'_, Message>> = vec![
+            row![filter_button, sort_button]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+        ];
+        if self.filter_open {
+            controls.push(filter_panel.into());
+        } else if self.sort_open {
+            controls.push(sort_panel.into());
+        }
+        let controls = column(controls).spacing(6).width(Length::Fill);
 
         let list_area: Element<'_, Message> = if filtered.is_empty() {
             let reset = AnimatedButton::new(text("Clear filters").size(13))
@@ -454,10 +603,11 @@ impl State {
             .clip(true)
             .into()
         } else {
-            // Draw only the rows that fall inside the viewport, with a spacer
-            // for the partial scroll offset. This keeps the list clipped without
-            // a renderer translation, so thumbnails never draw over the text
-            // above the list while scrolling.
+            // Draw every row that touches the viewport, clipped to the
+            // visible part. The partly scrolled-out top row is shifted up
+            // and clipped, so rows slide away like a normal scroll instead
+            // of popping in or out. No renderer translation is used, so
+            // cover images stay clipped to the list area on every renderer.
             responsive(move |size| {
                 let view_h = size.height.max(1.0);
                 self.list_view_h.set(view_h);
@@ -466,17 +616,27 @@ impl State {
                 let offset = self.list_offset.clamp(0.0, max_off);
                 let pitch = ROW_H + ROW_GAP;
                 let first = ((offset / pitch).floor() as usize).min(count.saturating_sub(1));
-                let frac = (offset - first as f32 * pitch).max(0.0);
-                let visible = (((view_h - frac).max(0.0) / pitch).ceil() as usize) + 1;
-                let end = (first + visible).min(count);
 
-                let mut body: Vec<Element<'_, Message>> = Vec::with_capacity(end - first + 1);
-                let spacer = (frac - ROW_GAP).max(0.0);
-                if spacer > 0.0 {
-                    body.push(theme::space(Length::Fill, Length::Fixed(spacer)).into());
-                }
-                for game in filtered[first..end].iter() {
-                    body.push(library_row(
+                let mut body: Vec<Element<'_, Message>> = Vec::new();
+                let mut cursor_y = 0.0_f32;
+                for index in first..count {
+                    let top = index as f32 * pitch - offset;
+                    if top >= view_h - 0.01 {
+                        break;
+                    }
+                    let hidden_top = (-top).max(0.0);
+                    let visible_top = top.max(0.0);
+                    let visible_h = (ROW_H - hidden_top).min(view_h - visible_top);
+                    if visible_h <= 0.01 {
+                        continue;
+                    }
+                    // Exact gap (or the small space left when a row just
+                    // scrolled completely out of view).
+                    if visible_top > cursor_y + 0.01 {
+                        body.push(theme::space(Length::Fill, Length::Fixed(visible_top - cursor_y)).into());
+                    }
+                    let game = &filtered[index];
+                    let row = library_row(
                         &self.art,
                         game,
                         self.selected == game.app_id,
@@ -484,9 +644,16 @@ impl State {
                         now_secs,
                         tokens,
                         Message::GameSelected(game.app_id),
-                    ));
+                    );
+                    let element: Element<'_, Message> = if visible_h < ROW_H - 0.01 {
+                        Clip::new(row).offset(hidden_top).height(visible_h).into()
+                    } else {
+                        row
+                    };
+                    body.push(element);
+                    cursor_y = visible_top + visible_h;
                 }
-                let rows = column(body).spacing(ROW_GAP).width(Length::Fill);
+                let rows = column(body).spacing(0).width(Length::Fill);
                 let clipped = container(rows)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -538,8 +705,8 @@ impl State {
             .into()
         };
 
-        column![head, container(search).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)), container(chip_row).padding(theme::padding4(0.0, 0.0, 0.0, 0.0)), container(list_area).height(Length::Fill).padding(theme::padding4(4.0, 0.0, 0.0, 0.0))]
-            .spacing(12)
+        column![head, container(search).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)), controls, container(list_area).height(Length::Fill).padding(theme::padding4(2.0, 0.0, 0.0, 0.0))]
+            .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(theme::padding4(22.0, 14.0, 10.0, 22.0))
