@@ -144,7 +144,7 @@ struct AwaitCode {
 
 /// The end of one install step (preparing or downloading).
 enum InstallEnd {
-    Prepared { app_id: AppId, result: PrepareEnd },
+    Prepared { app_id: AppId, result: Box<PrepareEnd> },
     Downloaded { app_id: AppId, result: install::DownloadEnd },
 }
 
@@ -1168,7 +1168,7 @@ impl Actor {
         let future: InstallFuture = Box::pin(async move {
             InstallEnd::Prepared {
                 app_id: id,
-                result: prepare.await,
+                result: Box::new(prepare.await),
             }
         });
         self.install_run = Some(InstallRun::Preparing { app_id: id, future });
@@ -1179,7 +1179,7 @@ impl Actor {
         match end {
             InstallEnd::Prepared { app_id, result } => {
                 self.install_run = None;
-                match result {
+                match *result {
                     PrepareEnd::Ready { session, plan } => {
                         self.session = Some(session);
                         self.install_retry = None;

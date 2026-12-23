@@ -214,6 +214,11 @@ async fn log_on(
             } else {
                 auth_steam_id
             };
+            // Tell Steam the account is online - without this, friends/the
+            // Steam app keep showing it as Offline even though the CM
+            // session is fully logged on. Non-fatal: the rest of the app
+            // still works if this one fire-and-forget send fails.
+            let _ = session.set_online().await;
             // The real library: the games this account owns. A failure here
             // still leaves a signed-in session, just with an empty library.
             let owned = library::fetch_owned(&mut session, steam_id).await.unwrap_or_default();
@@ -264,6 +269,7 @@ pub fn resume_login(
                 } else {
                     login.steam_id
                 };
+                let _ = session.set_online().await;
                 emit(&events, Event::LoginStep(LoginStep::LoadingLibrary)).await;
                 let owned = library::fetch_owned(&mut session, steam_id).await.unwrap_or_default();
                 let account_name = login.account_name.clone();

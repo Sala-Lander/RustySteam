@@ -15,13 +15,16 @@ use std::collections::VecDeque;
 use prost::Message;
 use steam_cm::{
     emsg::{
-        K_EMSG_CLIENT_LICENSE_LIST, K_EMSG_CLIENT_LOG_OFF, K_EMSG_CLIENT_LOGON, K_EMSG_CLIENT_LOGON_RESPONSE,
-        K_EMSG_MULTI, K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, K_EMSG_SERVICE_METHOD_RESPONSE,
-        K_ERESULT_OK,
+        K_EMSG_CLIENT_CHANGE_STATUS, K_EMSG_CLIENT_LICENSE_LIST, K_EMSG_CLIENT_LOG_OFF, K_EMSG_CLIENT_LOGON,
+        K_EMSG_CLIENT_LOGON_RESPONSE, K_EMSG_MULTI, K_EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+        K_EMSG_SERVICE_METHOD_RESPONSE, K_ERESULT_OK,
     },
     proto_envelope, CmConnection, RecvError,
 };
-use steam_protos::{CMsgClientLogOff, CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti, CMsgProtoBufHeader};
+use steam_protos::{
+    CMsgClientChangeStatus, CMsgClientLogOff, CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti,
+    CMsgProtoBufHeader,
+};
 use thiserror::Error;
 
 use steam_cm::multi::{self, MultiError};
@@ -35,6 +38,12 @@ pub const OS_TYPE_WINDOWS: i32 = 16;
 /// (SteamKit's `MsgClientLogon.CurrentProtocol`), not something that varies
 /// per client build.
 const PROTOCOL_VERSION: u32 = 65580;
+
+/// `EPersonaState::Online` (SteamKit's `EPersonaState` enum) - the value
+/// [`LoggedOnSession::set_online`] sends so the account actually shows as
+/// online to friends/the Steam app, which a bare `CMsgClientLogon` alone
+/// does not do.
+const PERSONA_STATE_ONLINE: u32 = 1;
 
 /// One decoded, not-yet-consumed message pulled off the wire (after any
 /// `CMsgMulti` batching has been unwrapped).
@@ -364,6 +373,27 @@ impl LoggedOnSession {
             ..Default::default()
         };
         let packet = proto_envelope::encode(K_EMSG_CLIENT_LOG_OFF, &header, &CMsgClientLogOff {}.encode_to_vec());
+        self.connection.send_encrypted(&packet).await?;
+        Ok(())
+    }
+
+    /// Tell Steam the account is online. A bare `CMsgClientLogon` only
+    /// opens the session - friends/the Steam app still see the account as
+    /// Offline until this is sent, exactly as the real client does right
+    /// after logon. Fire-and-forget: Steam does not reply to this message.
+    pub async fn set_online(&mut self) -> Result<(), SessionError> {
+        let header = CMsgProtoBufHeader {
+            steamid: Some(self.steam_id),
+            client_sessionid: Some(self.session_id),
+            realm: Some(1),
+            ..Default::default()
+        };
+        let body = CMsgClientChangeStatus {
+            persona_state: Some(PERSONA_STATE_ONLINE),
+            persona_set_by_user: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_envelope::encode(K_EMSG_CLIENT_CHANGE_STATUS, &header, &body.encode_to_vec());
         self.connection.send_encrypted(&packet).await?;
         Ok(())
     }

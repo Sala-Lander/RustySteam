@@ -48,6 +48,11 @@ pub const K_EMSG_CLIENT_PICS_PRODUCT_INFO_RESPONSE: u32 = 8904;
 pub const K_EMSG_CLIENT_LOG_OFF: u32 = 706;
 /// The server's reply to [`K_EMSG_CLIENT_LOG_OFF`].
 pub const K_EMSG_CLIENT_LOGGED_OFF: u32 = 757;
+/// Tells Steam the client's online/away/busy state (`persona_state`) -
+/// without this, the account never shows as Online to friends/the Steam
+/// app even though the CM session itself is fully logged on. Confirmed
+/// against `enums_clientserver.proto`'s `k_EMsgClientChangeStatus = 716`.
+pub const K_EMSG_CLIENT_CHANGE_STATUS: u32 = 716;
 
 /// High bit of the message-type field: set on every message once the
 /// channel is encrypted, to mark it as using the protobuf header.

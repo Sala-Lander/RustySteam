@@ -39,10 +39,18 @@ pub async fn fetch_owned(session: &mut LoggedOnSession, steam_id: u64) -> Result
     let request = CPlayerGetOwnedGamesRequest {
         steamid: Some(steam_id),
         include_appinfo: Some(true),
+        // `include_played_free_games` alone only returns free games the
+        // account has actually launched before - a free game that was
+        // claimed but never played (for example Helltaker) is missing
+        // without `include_all_free_games` too (confirmed against the
+        // proto's own field doc order: these are two separate gates, not
+        // aliases of each other).
         include_played_free_games: Some(true),
-        // Free games that were added to the account (for example Helltaker)
-        // only come back when free subscriptions are included.
+        include_all_free_games: Some(true),
         include_free_sub: Some(true),
+        // Games available through Family Library Sharing weren't being
+        // requested at all before this - they'd silently never appear.
+        include_family_licenses: Some(true),
         skip_unvetted_apps: Some(false),
         language: Some("english".to_string()),
         include_extended_appinfo: Some(true),
