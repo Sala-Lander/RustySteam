@@ -145,10 +145,17 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Clip<'a, M> {
         let Some(child_layout) = layout.children().next() else {
             return;
         };
-        renderer.with_layer(bounds, |renderer| {
+        // Clip to the visible band and pass that band down as the viewport.
+        // Nested widgets that open their own layer (buttons, motion) intersect
+        // their layer with the viewport, so they stay inside this clip too -
+        // iced does not intersect nested layer bounds with the parent layer.
+        let Some(clipped) = bounds.intersection(viewport) else {
+            return;
+        };
+        renderer.with_layer(clipped, |renderer| {
             self.content
                 .as_widget()
-                .draw(&tree.children[0], renderer, theme, style, child_layout, cursor, viewport);
+                .draw(&tree.children[0], renderer, theme, style, child_layout, cursor, &clipped);
         });
     }
 

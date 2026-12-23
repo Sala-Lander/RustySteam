@@ -542,7 +542,6 @@ pub async fn send_message(session: &mut LoggedOnSession, friend_id: u64, text: &
         contains_bbcode: Some(false),
         echo_to_sender: Some(false),
         low_priority: Some(false),
-        client_message_id: Some(format!("{}-{}", now, friend_id)),
         ..Default::default()
     };
     let response: CFriendMessagesSendMessageResponse = session

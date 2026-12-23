@@ -649,7 +649,10 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Pop<'a, M> {
         let transformation = Transformation::translate(center.x, center.y)
             * Transformation::scale(scale)
             * Transformation::translate(-center.x, -center.y);
-        renderer.with_layer(Rectangle { x: bounds.x - 8.0, y: bounds.y - 8.0, width: bounds.width + 16.0, height: bounds.height + 16.0 }, |renderer| {
+        let clip = Rectangle { x: bounds.x - 8.0, y: bounds.y - 8.0, width: bounds.width + 16.0, height: bounds.height + 16.0 }
+            .intersection(viewport)
+            .unwrap_or(Rectangle::new(Point::new(0.0, 0.0), Size::ZERO));
+        renderer.with_layer(clip, |renderer| {
             renderer.with_transformation(transformation, |renderer| {
                 self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
             });
