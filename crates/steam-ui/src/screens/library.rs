@@ -30,6 +30,28 @@ pub enum Filter {
     NotInstalled,
 }
 
+/// How the filtered game list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Name,
+    LastPlayed,
+    Playtime,
+    Installed,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Name, Sort::LastPlayed, Sort::Playtime, Sort::Installed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::LastPlayed => "Last played",
+            Sort::Playtime => "Playtime",
+            Sort::Installed => "Installed",
+        }
+    }
+}
+
 impl Filter {
     pub const ALL: [Filter; 4] = [Filter::All, Filter::Installed, Filter::Downloading, Filter::NotInstalled];
 
@@ -61,6 +83,8 @@ pub enum Message {
     SearchCleared,
     ResetFilters,
     FilterChanged(Filter),
+    /// The sort order of the list changed.
+    SortChanged(Sort),
     GameSelected(AppId),
     PrimaryAction(AppId),
     PauseToggled(AppId),
@@ -116,6 +140,7 @@ pub struct State {
     selected: AppId,
     search: String,
     filter: Filter,
+    sort: Sort,
     completed: Vec<CompletedItem>,
     install_dir: String,
     disk_free_bytes: u64,
@@ -144,6 +169,7 @@ impl State {
             selected: AppId(0),
             search: String::new(),
             filter: Filter::All,
+            sort: Sort::Name,
             completed: Vec::new(),
             install_dir: String::new(),
             disk_free_bytes: 0,
@@ -287,6 +313,10 @@ impl State {
                 self.filter = filter;
                 self.list_offset = 0.0;
             }
+            Message::SortChanged(sort) => {
+                self.sort = sort;
+                self.list_offset = 0.0;
+            }
             Message::ListScrolled(delta) => {
                 let max = (list_content_height(self.filtered().len()) - self.list_view_h.get()).max(0.0);
                 self.list_offset = (self.list_offset + delta).clamp(0.0, max);
@@ -331,7 +361,8 @@ impl State {
 
     fn filtered(&self) -> Vec<&Game> {
         let query = self.search.trim().to_lowercase();
-        self.games
+        let mut list: Vec<&Game> = self
+            .games
             .iter()
             .filter(|game| {
                 if !query.is_empty() && !game.name.to_lowercase().contains(&query) {
@@ -339,7 +370,32 @@ impl State {
                 }
                 self.filter.matches(game)
             })
-            .collect()
+            .collect();
+        let by_name = |a: &Game, b: &Game| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.app_id.0.cmp(&b.app_id.0))
+        };
+        match self.sort {
+            Sort::Name => list.sort_by(|a, b| by_name(a, b)),
+            Sort::LastPlayed => list.sort_by(|a, b| {
+                b.last_played_unix
+                    .cmp(&a.last_played_unix)
+                    .then_with(|| by_name(a, b))
+            }),
+            Sort::Playtime => list.sort_by(|a, b| {
+                b.playtime_minutes
+                    .cmp(&a.playtime_minutes)
+                    .then_with(|| by_name(a, b))
+            }),
+            Sort::Installed => list.sort_by(|a, b| {
+                b.installed_unix
+                    .cmp(&a.installed_unix)
+                    .then_with(|| by_name(a, b))
+            }),
+        }
+        list
     }
 
     // -- view -------------------------------------------------------------
@@ -434,6 +490,32 @@ impl State {
             })
             .collect();
         let chip_row = FlowRow::new(chips, 8.0).line_spacing(8.0).width(Length::Fill);
+
+        // Sort chips: the order of the list (name, last played, playtime,
+        // installed date).
+        let sort_chips: Vec<Element<'_, Message>> = Sort::ALL
+            .iter()
+            .map(|sort| {
+                let selected = self.sort == *sort;
+                let label_color = if selected { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
+                let content = text(sort.label())
+                    .size(12)
+                    .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) });
+                AnimatedButton::new(content)
+                    .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+                    .clip_radius(8.0)
+                    .on_press(Message::SortChanged(*sort))
+                    .style(theme::button_style::filter_chip(selected, tokens))
+                    .into()
+            })
+            .collect();
+        let sort_row = column![
+            text("Sort")
+                .size(11)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill),
+        ]
+        .spacing(5);
 
         let list_area: Element<'_, Message> = if filtered.is_empty() {
             let reset = AnimatedButton::new(text("Clear filters").size(13))
@@ -561,8 +643,8 @@ impl State {
             .into()
         };
 
-        column![head, container(search).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)), container(chip_row).padding(theme::padding4(0.0, 0.0, 0.0, 0.0)), container(list_area).height(Length::Fill).padding(theme::padding4(4.0, 0.0, 0.0, 0.0))]
-            .spacing(12)
+        column![head, container(search).padding(theme::padding4(4.0, 0.0, 0.0, 0.0)), container(chip_row).padding(theme::padding4(0.0, 0.0, 0.0, 0.0)), container(sort_row).padding(theme::padding4(0.0, 0.0, 0.0, 0.0)), container(list_area).height(Length::Fill).padding(theme::padding4(4.0, 0.0, 0.0, 0.0))]
+            .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(theme::padding4(22.0, 14.0, 10.0, 22.0))

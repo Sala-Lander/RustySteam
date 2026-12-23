@@ -95,6 +95,14 @@ pub struct Game {
     pub playtime: String,
     /// "Today", "Yesterday", "3 days ago", or "—".
     pub last_played: String,
+    /// Raw last-played time (Unix seconds), 0 when never played. Used for
+    /// sorting the list.
+    pub last_played_unix: u64,
+    /// Raw playtime in minutes, 0 when never played. Used for sorting.
+    pub playtime_minutes: i32,
+    /// When the game was installed on this PC (Unix seconds), 0 when it is
+    /// not installed or the time is unknown. Used for sorting.
+    pub installed_unix: u64,
     pub depots: Vec<DepotInfo>,
     /// Extra explanation above the depot table.
     pub depots_intro: Option<String>,

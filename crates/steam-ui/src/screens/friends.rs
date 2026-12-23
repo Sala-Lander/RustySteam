@@ -11,7 +11,28 @@ use crate::data::model::{ChatMessage, Friend, FriendPresence, FriendsSnapshot};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
 use crate::widgets::avatar::{self, Presence};
+use crate::widgets::flow::FlowRow;
 use crate::widgets::m3button::AnimatedButton;
+
+/// How the friend list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendSort {
+    Status,
+    Name,
+    LastSeen,
+}
+
+impl FriendSort {
+    pub const ALL: [FriendSort; 3] = [FriendSort::Status, FriendSort::Name, FriendSort::LastSeen];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FriendSort::Status => "Online first",
+            FriendSort::Name => "Name",
+            FriendSort::LastSeen => "Last seen",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -21,6 +42,8 @@ pub enum Message {
     DraftChanged(String),
     /// The message box was submitted (Enter or the send button).
     Send,
+    /// The sort order of the friend list changed.
+    SortChanged(FriendSort),
 }
 
 /// State of the Friends screen while the app runs.
@@ -30,6 +53,7 @@ pub struct State {
     pub selected: Option<u64>,
     /// Text in the message box.
     pub draft: String,
+    sort: FriendSort,
 }
 
 impl State {
@@ -38,7 +62,12 @@ impl State {
             snapshot: FriendsSnapshot::default(),
             selected: None,
             draft: String::new(),
+            sort: FriendSort::Status,
         }
+    }
+
+    pub fn set_sort(&mut self, sort: FriendSort) {
+        self.sort = sort;
     }
 
     pub fn reset(&mut self) {
@@ -158,6 +187,28 @@ pub fn view<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     row![list, chat].width(Length::Fill).height(Length::Fill).into()
 }
 
+/// The friend list in the chosen order.
+fn ordered_friends(state: &State) -> Vec<&Friend> {
+    let mut friends: Vec<&Friend> = state.snapshot.friends.iter().collect();
+    let by_name = |a: &&Friend, b: &&Friend| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.steam_id.cmp(&b.steam_id))
+    };
+    match state.sort {
+        // The backend already sends online friends first, then by name.
+        FriendSort::Status => {}
+        FriendSort::Name => friends.sort_by(by_name),
+        FriendSort::LastSeen => friends.sort_by(|a, b| {
+            b.last_seen_unix
+                .cmp(&a.last_seen_unix)
+                .then_with(|| by_name(a, b))
+        }),
+    }
+    friends
+}
+
 fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     let online = state.snapshot.friends.iter().filter(|friend| friend.presence.is_online()).count();
     let total = state.snapshot.friends.len();
@@ -184,16 +235,35 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(theme::surface::divider);
 
+    // Sort chips for the friend list.
+    let sort_chips: Vec<Element<'a, Message>> = FriendSort::ALL
+        .iter()
+        .map(|sort| {
+            let selected = state.sort == *sort;
+            let label_color = if selected { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
+            let content = text(sort.label())
+                .size(12)
+                .style(move |_t: &Theme| iced::widget::text::Style { color: Some(label_color) });
+            AnimatedButton::new(content)
+                .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+                .clip_radius(8.0)
+                .on_press(Message::SortChanged(*sort))
+                .style(theme::button_style::filter_chip(selected, tokens))
+                .into()
+        })
+        .collect();
+    let sort_bar = container(FlowRow::new(sort_chips, 6.0).line_spacing(6.0).width(Length::Fill))
+        .width(Length::Fill)
+        .padding(theme::padding4(8.0, 10.0, 8.0, 10.0));
+
     let body: Element<'a, Message> = if !state.snapshot.loaded {
         empty_note("Loading friends…", "The list comes from your Steam account.")
     } else if total == 0 {
         empty_note("No friends yet", "Friends on your Steam account show up here.")
     } else {
         let unread = state.unread_map();
-        let rows: Vec<Element<'a, Message>> = state
-            .snapshot
-            .friends
-            .iter()
+        let rows: Vec<Element<'a, Message>> = ordered_friends(state)
+            .into_iter()
             .map(|friend| {
                 let picked = state.selected == Some(friend.steam_id);
                 let (activity, activity_color) = activity(friend);
@@ -231,7 +301,7 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         container(list).width(Length::Fill).height(Length::Fill).into()
     };
 
-    container(column![head, head_divider, body].height(Length::Fill).width(Length::Fill))
+    container(column![head, head_divider, sort_bar, body].height(Length::Fill).width(Length::Fill))
         .width(Length::Fixed(296.0))
         .height(Length::Fill)
         .style(|_t: &Theme| container::Style {

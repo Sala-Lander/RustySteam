@@ -678,6 +678,7 @@ impl App {
                     self.backend.send(Command::ChatSend { friend_id, text });
                 }
             }
+            friends::Message::SortChanged(sort) => self.friends.set_sort(sort),
         }
     }
 

@@ -254,27 +254,36 @@ fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     } else {
         format!("Save folder: {}", snapshot.folders.join(", "))
     };
+    // Material layout: one centred content column with a readable maximum
+    // width; the header uses the same column so the title, buttons and cards
+    // line up. 24 px side margins, 16 px card padding, 8 px grid.
+    const CONTENT_W: f32 = 640.0;
     let head = container(
-        row![
-            column![
-                text(snapshot.app_name.clone())
-                    .size(20)
-                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                text(folders)
-                    .size(12)
-                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        container(
+            row![
+                column![
+                    text(snapshot.app_name.clone())
+                        .size(20)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text(folders)
+                        .size(12)
+                        .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                refresh_button(busy, tokens),
+                sync_button(can_sync, tokens),
             ]
-            .spacing(2)
+            .spacing(8)
+            .align_y(Alignment::Center)
             .width(Length::Fill),
-            refresh_button(busy, tokens),
-            sync_button(can_sync, tokens),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .max_width(CONTENT_W),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(22.0, 28.0, 12.0, 28.0));
+    .align_x(Alignment::Center)
+    .padding(theme::padding4(20.0, 24.0, 12.0, 24.0));
 
     // -- phase banner ---------------------------------------------------------
     let phase_banner: Element<'a, Message> = match &snapshot.phase {
@@ -377,11 +386,16 @@ fn detail_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     let content = column![phase_banner, conflicts, files_card, last_sync]
         .spacing(12)
         .width(Length::Fill)
-        .max_width(760.0);
-    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 28.0, 28.0, 28.0)))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::scrollable_style);
+        .max_width(CONTENT_W);
+    let scroll = scrollable(
+        container(content)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .padding(theme::padding4(8.0, 24.0, 24.0, 24.0)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::scrollable_style);
 
     column![head, scroll].width(Length::Fill).height(Length::Fill).into()
 }
@@ -546,7 +560,7 @@ fn error_banner<'a>(message: &str) -> Element<'a, Message> {
 fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
         .width(Length::Fill)
-        .padding(theme::padding4(18.0, 22.0, 16.0, 22.0))
+        .padding(theme::padding4(16.0, 16.0, 12.0, 16.0))
         .style(theme::surface::card)
         .into()
 }

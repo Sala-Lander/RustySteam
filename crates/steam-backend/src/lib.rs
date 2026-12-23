@@ -1437,9 +1437,15 @@ impl Actor {
             if let Some(game) = self.game_mut(AppId(item.app_id)) {
                 let playtime = library::format_playtime(item.playtime_minutes);
                 let last_played = library::format_last_played(item.last_played_unix, now);
-                if game.playtime != playtime || game.last_played != last_played {
+                if game.playtime != playtime
+                    || game.last_played != last_played
+                    || game.playtime_minutes != item.playtime_minutes
+                    || game.last_played_unix != item.last_played_unix as u64
+                {
                     game.playtime = playtime;
                     game.last_played = last_played;
+                    game.playtime_minutes = item.playtime_minutes;
+                    game.last_played_unix = item.last_played_unix as u64;
                     changed = true;
                 }
             }
@@ -1723,13 +1729,16 @@ impl Actor {
         let label = size_label(size_bytes);
         let mut completed = None;
         if let Some(game) = self.game_mut(app_id) {
+            let installed_unix = library::install_time(&install_dir);
             game.status = InstallStatus::Installed {
                 install_dir,
                 size_on_disk_bytes: size_bytes,
             };
+            game.installed_unix = installed_unix;
             game.size_mb = bytes_as_mb(size_bytes);
             game.size_label = label.clone();
             game.last_played = "Today".to_string();
+            game.last_played_unix = library::unix_now();
             completed = Some(CompletedItem {
                 title: game.name.clone(),
                 size_label: label,
@@ -2011,6 +2020,7 @@ impl Actor {
                 if let Some(entry) = self.game_mut(id) {
                     entry.status = InstallStatus::Running;
                     entry.last_played = "Today".to_string();
+                    entry.last_played_unix = library::unix_now();
                     if entry.playtime == "—" {
                         entry.playtime = "0 min".to_string();
                     }
@@ -2082,11 +2092,14 @@ impl Actor {
 
     fn restore_installed(&mut self, session: GameSession) {
         if let Some(game) = self.game_mut(session.app_id) {
+            let installed_unix = library::install_time(&session.install_dir);
             game.status = InstallStatus::Installed {
                 install_dir: session.install_dir,
                 size_on_disk_bytes: session.size_bytes,
             };
+            game.installed_unix = installed_unix;
             game.last_played = "Today".to_string();
+            game.last_played_unix = library::unix_now();
             if game.playtime == "—" {
                 game.playtime = "0 min".to_string();
             }
@@ -2110,11 +2123,13 @@ impl Actor {
                             install_dir: on_disk.install_dir.clone(),
                             size_on_disk_bytes: on_disk.size_bytes,
                         };
+                        game.installed_unix = library::install_time(&on_disk.install_dir);
                         game.size_label = size_label(on_disk.size_bytes);
                         game.size_mb = bytes_as_mb(on_disk.size_bytes);
                     }
                     None => {
                         game.status = InstallStatus::NotInstalled;
+                        game.installed_unix = 0;
                         game.size_label = "—".to_string();
                         game.size_mb = 0.0;
                     }
