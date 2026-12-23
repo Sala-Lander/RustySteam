@@ -127,14 +127,22 @@ pub fn parse_cloud_config(info: &AppInfo) -> CloudConfig {
 }
 
 pub fn parse_cloud_vdf(vdf: &Vdf) -> CloudConfig {
-    let Some(cloud) = vdf.get("cloud") else {
+    // PICS app info carries the Auto-Cloud config in the `ufs` section
+    // (`savefiles`, `quota`, ...). Some older dumps call the same section
+    // `cloud`; accept both.
+    let Some(section) = vdf.get("ufs").or_else(|| vdf.get("cloud")) else {
         return CloudConfig::default();
     };
-    let enabled_value = cloud.get("enabled").and_then(Vdf::as_str).unwrap_or("");
+    let enabled_value = section.get("enabled").and_then(Vdf::as_str).unwrap_or("");
     let flag = !matches!(enabled_value.trim(), "0" | "false" | "");
     let mut savefiles = Vec::new();
-    if let Some(list) = cloud.get("savefiles").and_then(Vdf::as_obj) {
+    if let Some(list) = section.get("savefiles").and_then(Vdf::as_obj) {
         for (_key, entry) in list {
+            // A rule may name the platforms it applies to (MacOS, Linux, ...).
+            // Only Windows rules matter here; no list means every platform.
+            if !rule_for_windows(entry) {
+                continue;
+            }
             let Some(rule) = parse_rule(entry) else {
                 continue;
             };
@@ -149,6 +157,45 @@ pub fn parse_cloud_vdf(vdf: &Vdf) -> CloudConfig {
         flag
     };
     CloudConfig { enabled, savefiles }
+}
+
+fn rule_for_windows(entry: &Vdf) -> bool {
+    let Some(platforms) = entry.get("platforms") else {
+        return true;
+    };
+    let values: Vec<String> = match platforms {
+        Vdf::Str(value) => vec![value.clone()],
+        Vdf::Obj(pairs) => pairs.iter().filter_map(|(_, value)| value.as_str().map(str::to_string)).collect(),
+    };
+    values.is_empty()
+        || values
+            .iter()
+            .any(|value| value.trim().eq_ignore_ascii_case("windows") || value.trim().eq_ignore_ascii_case("all"))
+}
+
+/// Steam's spelling of a save root, as it appears in cloud file names
+/// (`%GameInstall%`, `%WinAppDataLocal%`, ...).
+fn canonical_root(root: &str) -> String {
+    let name = root.trim();
+    let canonical = match name.to_ascii_lowercase().as_str() {
+        "gameinstall" | "gameinstallonly" => "GameInstall",
+        "winmydocuments" | "windocuments" => "WinMyDocuments",
+        "winappdatalocal" => "WinAppDataLocal",
+        "winappdatalocallow" => "WinAppDataLocalLow",
+        "winappdataroaming" | "winroamingappdata" => "WinAppDataRoaming",
+        "winsavedgames" => "WinSavedGames",
+        "winprogramdata" => "WinProgramData",
+        "winpublic" => "WinPublic",
+        "winuserprofile" => "WinUserProfile",
+        _ => return name.to_string(),
+    };
+    canonical.to_string()
+}
+
+/// Expand Steam path tokens such as `{64BitSteamID}`.
+fn expand_tokens(text: &str, steam_id: u64) -> String {
+    text.replace("{64BitSteamID}", &steam_id.to_string())
+        .replace("{64bitsteamid}", &steam_id.to_string())
 }
 
 fn parse_rule(entry: &Vdf) -> Option<SaveFileRule> {
@@ -184,6 +231,9 @@ pub struct CloudTarget {
     pub base_dir: PathBuf,
     pub patterns: Vec<String>,
     pub recursive: bool,
+    /// Prefix Steam puts in front of the cloud file name for this rule, for
+    /// example `%GameInstall%Saves/`.
+    pub cloud_prefix: String,
 }
 
 /// One local save file found on disk.
@@ -219,6 +269,7 @@ fn root_dir(root: &str) -> Option<PathBuf> {
         "winappdatalocal" => env_dir("LOCALAPPDATA").or_else(|| home().map(|h| h.join(".local/share"))),
         "winappdatalocallow" => home().map(|h| h.join("AppData").join("LocalLow")),
         "windocuments" | "winmydocuments" => home().map(|h| h.join("Documents")),
+        "winsavedgames" => home().map(|h| h.join("Saved Games")),
         "winprogramdata" => env_dir("PROGRAMDATA").or_else(home),
         "winpublic" => env_dir("PUBLIC").or_else(home),
         "winuserprofile" => home(),
@@ -227,8 +278,9 @@ fn root_dir(root: &str) -> Option<PathBuf> {
 }
 
 /// Resolve the configured save rules to real folders. `install_dir` is the
-/// game's install folder (for `gameinstall` roots).
-pub fn resolve_targets(config: &CloudConfig, install_dir: Option<&Path>) -> Vec<CloudTarget> {
+/// game's install folder (for `gameinstall` roots); `steam_id` fills tokens
+/// such as `{64BitSteamID}` in the configured path and pattern.
+pub fn resolve_targets(config: &CloudConfig, install_dir: Option<&Path>, steam_id: u64) -> Vec<CloudTarget> {
     let mut targets = Vec::new();
     for rule in &config.savefiles {
         let base_root = if rule.root.eq_ignore_ascii_case("gameinstall") || rule.root.eq_ignore_ascii_case("gameinstallonly") {
@@ -239,11 +291,13 @@ pub fn resolve_targets(config: &CloudConfig, install_dir: Option<&Path>) -> Vec<
         let Some(root) = base_root else {
             continue;
         };
+        let configured_path = expand_tokens(&rule.path, steam_id);
         // Sub-folders in the config use Windows separators; reject any
         // that try to walk out of the root.
         let mut base = root.clone();
         let mut safe = true;
-        for part in rule.path.split(['\\', '/']) {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in configured_path.split(['\\', '/']) {
             if part.is_empty() || part == "." {
                 continue;
             }
@@ -253,12 +307,12 @@ pub fn resolve_targets(config: &CloudConfig, install_dir: Option<&Path>) -> Vec<
                 break;
             }
             base.push(part);
+            parts.push(part);
         }
         if !safe {
             continue;
         }
-        let patterns: Vec<String> = rule
-            .pattern
+        let patterns: Vec<String> = expand_tokens(&rule.pattern, steam_id)
             .split(',')
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
@@ -266,10 +320,17 @@ pub fn resolve_targets(config: &CloudConfig, install_dir: Option<&Path>) -> Vec<
         if patterns.is_empty() {
             continue;
         }
+        let root_token = canonical_root(&rule.root);
+        let cloud_prefix = if parts.is_empty() {
+            format!("%{root_token}%")
+        } else {
+            format!("%{root_token}%{}/", parts.join("/"))
+        };
         targets.push(CloudTarget {
             base_dir: base,
             patterns,
             recursive: rule.recursive,
+            cloud_prefix,
         });
     }
     targets
@@ -332,9 +393,10 @@ fn timestamp_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Scan every target folder for save files. The name of a file is its path
-/// relative to the target folder with `/` separators - the same name Steam
-/// Cloud uses.
+/// Scan every target folder for save files. The key of a file is the name
+/// Steam Cloud uses for it: the rule's `%Root%` token and save path, then the
+/// path relative to the save folder with `/` separators (for example
+/// `%GameInstall%Saves/0.celeste`).
 pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
     let mut found = BTreeMap::new();
     for target in targets {
@@ -380,7 +442,8 @@ pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
                 if !matches_patterns(&target.patterns, &relative, &file_name) {
                     continue;
                 }
-                if found.contains_key(&relative) {
+                let cloud_name = format!("{}{relative}", target.cloud_prefix);
+                if found.contains_key(&cloud_name) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else {
@@ -390,7 +453,7 @@ pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
                     continue;
                 };
                 found.insert(
-                    relative,
+                    cloud_name,
                     LocalEntry {
                         path,
                         size: bytes.len() as u64,
@@ -405,30 +468,66 @@ pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
 }
 
 /// Where a cloud file with this name belongs on disk, based on the game's
-/// save rules (first target whose pattern matches the file name).
+/// save rules. Steam names Auto-Cloud files as `%Root%path/file`; a legacy
+/// file written through the Steam Cloud API has no root token and is stored
+/// under the rule's save folder as-is.
 fn local_path_for(targets: &[CloudTarget], name: &str) -> Option<PathBuf> {
+    let has_token = name.starts_with('%') && name[1..].contains('%');
+    for target in targets {
+        let Some(rest) = strip_prefix_ignore_case(name, &target.cloud_prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let rest_name = rest.rsplit('/').next().unwrap_or(rest);
+        if !matches_patterns(&target.patterns, rest, rest_name) {
+            continue;
+        }
+        if let Some(path) = join_under(&target.base_dir, rest) {
+            return Some(path);
+        }
+    }
+    if has_token {
+        return None;
+    }
     let file_name = name.rsplit('/').next().unwrap_or(name);
     for target in targets {
         if !matches_patterns(&target.patterns, name, file_name) {
             continue;
         }
-        let mut path = target.base_dir.clone();
-        let mut safe = true;
-        for part in name.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." {
-                safe = false;
-                break;
-            }
-            path.push(part);
-        }
-        if safe && path.starts_with(&target.base_dir) {
+        if let Some(path) = join_under(&target.base_dir, name) {
             return Some(path);
         }
     }
     None
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn join_under(base: &Path, relative: &str) -> Option<PathBuf> {
+    let mut path = base.to_path_buf();
+    for part in relative.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains('\\') {
+            return None;
+        }
+        path.push(part);
+    }
+    if path.starts_with(base) {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 // -- Steam Cloud service calls ------------------------------------------------
@@ -866,6 +965,19 @@ pub fn resolve(
     resolved
 }
 
+/// Drop the leading `%Root%` token from a cloud file name for the UI.
+fn display_cloud_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix('%') {
+        if let Some(end) = rest.find('%') {
+            let tail = rest[end + 1..].trim_start_matches('/');
+            if !tail.is_empty() {
+                return tail.to_string();
+            }
+        }
+    }
+    name.to_string()
+}
+
 fn state_of(action: Option<&FileAction>) -> CloudFileState {
     match action {
         Some(FileAction::Upload(_)) => CloudFileState::Upload,
@@ -892,7 +1004,7 @@ fn build_files(
             let l = local.get(name);
             let r = remote.get(name);
             CloudFile {
-                name: name.clone(),
+                name: display_cloud_name(name),
                 local_size: l.map(|entry| entry.size).unwrap_or(0),
                 remote_size: r.map(|entry| entry.size).unwrap_or(0),
                 local_modified: l.map(|entry| entry.modified).unwrap_or(0),
@@ -943,7 +1055,7 @@ async fn collect(
         collected.note = "Steam Cloud is turned off for this game.".to_string();
         return Ok(collected);
     }
-    let targets = resolve_targets(&config, install_dir);
+    let targets = resolve_targets(&config, install_dir, steam_id);
     if targets.is_empty() {
         collected.enabled = true;
         collected.note = "RustySteam does not know where this game keeps its save files on this PC.".to_string();
@@ -1279,6 +1391,39 @@ mod tests {
         assert!(config.savefiles[0].recursive);
         assert_eq!(config.savefiles[1].pattern, "*.dat,*.bak");
         assert!(!config.savefiles[1].recursive);
+    }
+
+    #[test]
+    fn parses_ufs_section_and_cloud_names() {
+        let (_, vdf) = steam_vdf::parse(
+            r#"
+            "appinfo" {
+                "ufs" {
+                    "quota" "1000000"
+                    "savefiles" {
+                        "0" { "root" "gameinstall" "path" "Saves" "pattern" "*.celeste" }
+                        "1" { "root" "WinAppDataLocal" "path" "Game/{64BitSteamID}" "pattern" "*.sav" "recursive" "1" }
+                        "2" { "root" "MacAppSupport" "path" "Game" "pattern" "*" "platforms" { "1" "MacOS" } }
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let config = parse_cloud_vdf(&vdf);
+        assert!(config.enabled);
+        assert_eq!(config.savefiles.len(), 2, "the MacOS-only rule is skipped");
+        let steam_id = 76_561_197_960_265_728;
+        let targets = resolve_targets(&config, Some(Path::new("/games/Celeste")), steam_id);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].cloud_prefix, "%GameInstall%Saves/");
+        assert_eq!(targets[1].cloud_prefix, "%WinAppDataLocal%Game/76561197960265728/");
+        assert_eq!(
+            local_path_for(&targets, "%GameInstall%Saves/0.celeste"),
+            Some(PathBuf::from("/games/Celeste/Saves/0.celeste"))
+        );
+        assert_eq!(local_path_for(&targets, "%GameInstall%Other/0.celeste"), None);
+        assert_eq!(display_cloud_name("%GameInstall%Saves/0.celeste"), "Saves/0.celeste");
     }
 
     #[test]
