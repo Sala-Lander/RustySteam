@@ -169,6 +169,12 @@ svg_icon!(
        <path d="M6.8 7l.8 11.3A1.8 1.8 0 0 0 9.4 20h5.2a1.8 1.8 0 0 0 1.8-1.7L17.2 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
 );
 svg_icon!(
+    TROPHY,
+    r#"<path d="M7.5 4.5h9v4.2a4.5 4.5 0 0 1-9 0z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M7.5 6.5H5a2 2 0 0 0 0 4h1.6M16.5 6.5H19a2 2 0 0 1 0 4h-1.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+       <path d="M12 13.2v3.3M8.5 19.5h7M10 19.5v-1.5a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+svg_icon!(
     CLOCK,
     r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/>
        <path d="M12 7.5V12l3.2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -181,4 +187,11 @@ svg_icon!(
 svg_icon!(
     BACK,
     r#"<path d="M19 12H5m0 0l5.5-5.5M5 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+// Open in another program: opens the official Steam client.
+svg_icon!(
+    EXTERNAL,
+    r#"<path d="M13.5 4.5h6v6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+       <path d="M19.5 4.5L11 13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+       <path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#
 );

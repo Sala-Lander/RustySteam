@@ -61,6 +61,18 @@ pub enum Command {
     /// Sync only one save file: upload it, download it, or delete the
     /// cloud copy. `name` is the raw cloud name (`CloudFile::raw_name`).
     CloudSyncFile { app_id: AppId, name: String, action: CloudFileAction },
+    // -- achievements --
+    /// Read the achievements of one game (and the account's unlocks) from
+    /// Steam.
+    AchievementsLoad { app_id: AppId },
+    /// Unlock or lock one achievement and save that change to Steam.
+    AchievementSet { app_id: AppId, internal_name: String, unlocked: bool },
+    // -- official Steam client --
+    /// Check whether an installed game ships the Steam client library
+    /// (`steam_api64.dll` / `steam_api.dll`); the answer is `Event::SteamLink`.
+    SteamLinkCheck { app_id: AppId },
+    /// Ask the official Steam client on this PC to start a game.
+    LaunchViaSteam { app_id: AppId },
 }
 
 /// Whether the backend has a working connection to Steam.
@@ -138,6 +150,9 @@ pub enum Event {
     /// removed from the queue.
     DownloadCancelled { app_id: AppId, was_active: bool },
     Uninstalled { app_id: AppId },
+    /// The game was not uninstalled; `message` says why and is ready to
+    /// show to the user.
+    UninstallFailed { app_id: AppId, message: String },
     /// A file check finished. `failed` is set when it stopped with an
     /// error or was cancelled.
     Verified { app_id: AppId, failed: Option<String> },
@@ -159,4 +174,18 @@ pub enum Event {
     ChatFailed { friend_id: u64, message: String },
     /// The cloud-save state of the inspected game changed.
     Cloud(crate::model::CloudSnapshot),
+    /// The achievements of a game were read (or a read started or failed).
+    Achievements(crate::model::AchievementsSnapshot),
+    /// One achievement change was saved to Steam, or failed with a message.
+    AchievementSet {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        failed: Option<String>,
+    },
+    /// Whether the installed game depends on the official Steam client.
+    SteamLink { app_id: AppId, steamworks: bool },
+    /// The official Steam client was asked to start the game, or that failed
+    /// with a message ready for the user.
+    SteamLaunch { app_id: AppId, failed: Option<String> },
 }

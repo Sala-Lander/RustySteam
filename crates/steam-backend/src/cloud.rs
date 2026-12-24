@@ -75,7 +75,8 @@ impl CloudError {
         match self {
             CloudError::Session(error) => format!("Steam Cloud did not answer: {error}"),
             CloudError::Http(message) => format!("Could not transfer the save file: {message}"),
-            CloudError::Pics(error) => format!("Could not read the game info from Steam: {error}"),
+            CloudError::Pics(PicsError::Session(_)) => "Steam did not answer while reading the game info.".to_string(),
+            CloudError::Pics(_) => "Could not read the game info from Steam.".to_string(),
             CloudError::Message(message) => message.clone(),
         }
     }
@@ -413,15 +414,13 @@ pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
         if !is_dir(&target.base_dir) {
             continue;
         }
-        // Each stack entry carries its own nesting depth, so a folder with
-        // many sibling subfolders is not mistaken for one nested 32 levels
-        // deep (a single counter popped once per visited directory would
-        // hit the cap after 32 *siblings*, silently truncating the scan).
-        let mut dirs = vec![(target.base_dir.clone(), 0u32)];
-        while let Some((dir, depth)) = dirs.pop() {
+        let mut dirs = vec![target.base_dir.clone()];
+        let mut depth = 0;
+        while let Some(dir) = dirs.pop() {
             if depth > 32 {
-                continue;
+                break;
             }
+            depth += 1;
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -432,7 +431,7 @@ pub fn scan_local(targets: &[CloudTarget]) -> BTreeMap<String, LocalEntry> {
                 };
                 if file_type.is_dir() {
                     if target.recursive {
-                        dirs.push((path, depth + 1));
+                        dirs.push(path);
                     }
                     continue;
                 }
@@ -693,7 +692,7 @@ pub async fn download_file(
         .map_err(|error| CloudError::Http(error.to_string()))?
         .to_vec();
     if let Some(expected) = response.sha_file.as_ref().filter(|sha| !sha.is_empty()) {
-        if Sha1::digest(&bytes)[..] != expected[..] {
+        if &Sha1::digest(&bytes)[..] != &expected[..] {
             return Err(CloudError::Http(format!("{name} arrived damaged (checksum mismatch).")));
         }
     }

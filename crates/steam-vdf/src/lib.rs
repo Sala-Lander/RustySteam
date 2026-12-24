@@ -66,6 +66,8 @@ impl Vdf {
 pub enum VdfError {
     #[error("unexpected end of input while {context}")]
     UnexpectedEof { context: &'static str },
+    #[error("invalid binary VDF at byte offset {offset}: {reason}")]
+    Binary { offset: usize, reason: &'static str },
     #[error("expected '{{' to open a block at byte offset {offset}, found {found:?}")]
     ExpectedOpenBrace { offset: usize, found: char },
     #[error("expected a key or '}}' at byte offset {offset}, found {found:?}")]
@@ -87,6 +89,134 @@ pub fn parse(input: &str) -> Result<(String, Vdf), VdfError> {
     p.skip_trivia();
     let value = p.parse_value()?;
     Ok((key, value))
+}
+
+/// Parse Valve's binary KeyValues format into the same [`Vdf`] tree that
+/// [`parse`] returns: nested blocks and strings. Scalar types (numbers,
+/// pointers, colors, wide strings) become their text form, because the
+/// binary KeyValues this workspace reads - Steam's user-stats achievement
+/// schema - keeps every field it needs in strings and nested blocks.
+///
+/// The document is one nested block (usually with an empty root key) that
+/// holds the top-level pairs; the returned object is that block's content.
+pub fn parse_binary(data: &[u8]) -> Result<Vdf, VdfError> {
+    let mut p = BinaryParser { data, pos: 0 };
+    let ty = p.byte()?;
+    if ty != 0x00 {
+        return Err(VdfError::Binary {
+            offset: p.pos.saturating_sub(1),
+            reason: "a binary VDF document must start with a nested block",
+        });
+    }
+    let root_key = p.cstring()?;
+    let pairs = p.object()?;
+    // A document that starts straight with `stats { ... }` has no outer root
+    // block: keep the key so lookups for `stats` still work.
+    if root_key.eq_ignore_ascii_case("stats") && !pairs.iter().any(|(key, _)| key.eq_ignore_ascii_case("stats")) {
+        return Ok(Vdf::Obj(vec![(root_key, Vdf::Obj(pairs))]));
+    }
+    Ok(Vdf::Obj(pairs))
+}
+
+struct BinaryParser<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinaryParser<'a> {
+    fn byte(&mut self) -> Result<u8, VdfError> {
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or(VdfError::UnexpectedEof { context: "reading binary VDF" })?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], VdfError> {
+        let end = self
+            .pos
+            .checked_add(count)
+            .filter(|end| *end <= self.data.len())
+            .ok_or(VdfError::UnexpectedEof { context: "reading binary VDF" })?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    /// A NUL-terminated UTF-8 string.
+    fn cstring(&mut self) -> Result<String, VdfError> {
+        let rest = &self.data[self.pos..];
+        let Some(end) = rest.iter().position(|byte| *byte == 0) else {
+            return Err(VdfError::UnexpectedEof { context: "reading a binary VDF string" });
+        };
+        let text = String::from_utf8_lossy(&rest[..end]).into_owned();
+        self.pos += end + 1;
+        Ok(text)
+    }
+
+    fn object(&mut self) -> Result<Vec<(String, Vdf)>, VdfError> {
+        let mut pairs = Vec::new();
+        loop {
+            let ty = self.byte()?;
+            if ty == 0x08 {
+                break;
+            }
+            let key = self.cstring()?;
+            let value = self.value(ty)?;
+            pairs.push((key, value));
+        }
+        Ok(pairs)
+    }
+
+    fn value(&mut self, ty: u8) -> Result<Vdf, VdfError> {
+        match ty {
+            0x00 => Ok(Vdf::Obj(self.object()?)),
+            0x01 => Ok(Vdf::Str(self.cstring()?)),
+            0x02 => {
+                let bytes = self.take(4)?;
+                Ok(Vdf::Str(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).to_string()))
+            }
+            0x03 => {
+                let bytes = self.take(4)?;
+                let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                Ok(Vdf::Str(value.to_string()))
+            }
+            0x04 => {
+                let bytes = self.take(4)?;
+                Ok(Vdf::Str(format!("0x{:08x}", u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))))
+            }
+            0x05 => {
+                // Wide string: NUL-terminated UTF-16LE.
+                let mut units = Vec::new();
+                loop {
+                    let bytes = self.take(2)?;
+                    let unit = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    if unit == 0 {
+                        break;
+                    }
+                    units.push(unit);
+                }
+                Ok(Vdf::Str(String::from_utf16_lossy(&units)))
+            }
+            0x06 => {
+                let bytes = self.take(4)?;
+                Ok(Vdf::Str(format!("{:08x}", u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))))
+            }
+            0x07 => {
+                let bytes = self.take(8)?;
+                Ok(Vdf::Str(u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])).to_string()))
+            }
+            0x0A => {
+                let bytes = self.take(8)?;
+                Ok(Vdf::Str(i64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])).to_string()))
+            }
+            _ => Err(VdfError::Binary {
+                offset: self.pos.saturating_sub(1),
+                reason: "unknown binary VDF value type",
+            }),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -342,6 +472,73 @@ impl fmt::Display for Vdf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a binary-KV schema blob: nested blocks are `0x00 key\0 ... 0x08`,
+    /// strings are `0x01 key\0 value\0`.
+    fn binary_schema() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.push(0x00); // root block, empty key
+        data.push(0x00);
+        data.push(0x00); // stats block
+        data.extend_from_slice(b"stats\0");
+        data.push(0x00); // stat "4"
+        data.extend_from_slice(b"4\0");
+        data.push(0x00); // bits
+        data.extend_from_slice(b"bits\0");
+        data.push(0x00); // bit "0"
+        data.extend_from_slice(b"0\0");
+        data.push(0x01);
+        data.extend_from_slice(b"name\0");
+        data.extend_from_slice(b"ACH_FIRST\0");
+        data.push(0x00); // display
+        data.extend_from_slice(b"display\0");
+        data.push(0x00); // name
+        data.extend_from_slice(b"name\0");
+        data.push(0x01);
+        data.extend_from_slice(b"english\0");
+        data.extend_from_slice(b"First!\0");
+        data.push(0x08); // end display/name
+        data.push(0x08); // end display
+        data.push(0x08); // end bit 0
+        data.push(0x08); // end bits
+        data.push(0x08); // end stat 4
+        data.push(0x08); // end stats
+        data.push(0x08); // end root
+        data
+    }
+
+    #[test]
+    fn parses_binary_kv_schema() {
+        let root = parse_binary(&binary_schema()).expect("binary schema should parse");
+        let name = root
+            .path("stats.4.bits.0.name")
+            .and_then(Vdf::as_str)
+            .unwrap_or("");
+        assert_eq!(name, "ACH_FIRST");
+        let display = root
+            .path("stats.4.bits.0.display.name.english")
+            .and_then(Vdf::as_str)
+            .unwrap_or("");
+        assert_eq!(display, "First!");
+    }
+
+    #[test]
+    fn parses_binary_kv_scalars() {
+        let mut data = Vec::new();
+        data.push(0x00);
+        data.push(0x00);
+        data.push(0x02);
+        data.extend_from_slice(b"hidden\0");
+        data.extend_from_slice(&1i32.to_le_bytes());
+        data.push(0x07);
+        data.extend_from_slice(b"big\0");
+        data.extend_from_slice(&42u64.to_le_bytes());
+        data.push(0x08);
+        data.push(0x08);
+        let root = parse_binary(&data).expect("scalar schema should parse");
+        assert_eq!(root.get("hidden").and_then(Vdf::as_str), Some("1"));
+        assert_eq!(root.get("big").and_then(Vdf::as_str), Some("42"));
+    }
 
     #[test]
     fn parses_flat_pairs() {

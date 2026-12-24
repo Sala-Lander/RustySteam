@@ -52,6 +52,7 @@ pub fn status_label(status: &InstallStatus) -> String {
         InstallStatus::NotInstalled => "Not installed".into(),
         InstallStatus::Queued => "Queued".into(),
         InstallStatus::Installing { progress } => format!("Downloading · {}%", progress.percent_floor()),
+        InstallStatus::Verifying { progress } => format!("Checking files · {}%", progress.percent_floor()),
         InstallStatus::Paused { progress } => format!("Paused · {}%", progress.percent_floor()),
         InstallStatus::Installed { .. } => "Installed".into(),
         InstallStatus::Launching => "Starting…".into(),
@@ -66,7 +67,7 @@ pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element
     let (role, dot_color, text_color): (theme::Role, Color, Option<Color>) = match status {
         InstallStatus::NotInstalled => (theme::Role::Neutral, theme::OUTLINE, None),
         InstallStatus::Queued => (theme::Role::Neutral, theme::WARNING, None),
-        InstallStatus::Installing { .. } => (theme::Role::Accent, tokens.primary(), None),
+        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } => (theme::Role::Accent, tokens.primary(), None),
         InstallStatus::Paused { .. } => (theme::Role::Warning, theme::WARNING, None),
         InstallStatus::Installed { .. } => (theme::Role::Neutral, theme::SUCCESS, None),
         InstallStatus::Launching => (theme::Role::Accent, tokens.primary(), None),
@@ -89,7 +90,9 @@ pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> El
     let (dot_color, fg) = match status {
         InstallStatus::Installed { .. } => (theme::SUCCESS, Color::from_rgb(1.0, 1.0, 1.0)),
         InstallStatus::Running => (theme::SUCCESS, theme::hex(0xb9f5c2)),
-        InstallStatus::Installing { .. } | InstallStatus::Launching => (tokens.primary(), theme::hex(0xcfe4ff)),
+        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Launching => {
+            (tokens.primary(), theme::hex(0xcfe4ff))
+        }
         InstallStatus::Paused { .. } => (theme::WARNING, theme::hex(0xffe0a8)),
         InstallStatus::Queued => (theme::WARNING, theme::hex(0xe2e2ea)),
         _ => (theme::OUTLINE, theme::hex(0xd8d8e0)),
@@ -127,6 +130,9 @@ pub fn library_row<'a, M: Clone + 'a>(
         InstallStatus::Installing { progress } => {
             (format!("Downloading · {}%", progress.percent_floor()), theme::OUTLINE, true)
         }
+        InstallStatus::Verifying { progress } => {
+            (format!("Checking files · {}%", progress.percent_floor()), theme::OUTLINE, true)
+        }
         InstallStatus::Paused { progress } => {
             (format!("Paused · {}%", progress.percent_floor()), theme::WARNING, false)
         }
@@ -143,7 +149,7 @@ pub fn library_row<'a, M: Clone + 'a>(
 
     let trailing: Element<'a, M> = match &game.status {
         InstallStatus::Running => icon(icons::PLAY, 15.0, |_| theme::SUCCESS).into(),
-        InstallStatus::Installing { progress } | InstallStatus::Paused { progress } => {
+        InstallStatus::Installing { progress } | InstallStatus::Verifying { progress } | InstallStatus::Paused { progress } => {
             WaveProgress::new(progress.fraction())
                 .mini()
                 .paused(paused)

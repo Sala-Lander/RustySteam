@@ -80,7 +80,7 @@ fn read_existing(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-async fn fetch(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     let response = http.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;

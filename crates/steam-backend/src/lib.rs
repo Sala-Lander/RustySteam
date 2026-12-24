@@ -28,6 +28,7 @@
 //!   game stops, the store details load on demand, and the disk meter reads
 //!   the real drive.
 
+mod achievements;
 mod art;
 mod cloud;
 mod connect;
@@ -115,6 +116,8 @@ struct RefreshEnd {
 type SocialFuture = Pin<Box<dyn Future<Output = SocialEnd> + Send>>;
 type ChatFuture = Pin<Box<dyn Future<Output = ChatEnd> + Send>>;
 type CloudFuture = Pin<Box<dyn Future<Output = CloudEnd> + Send>>;
+type AchFuture = Pin<Box<dyn Future<Output = AchEnd> + Send>>;
+type AchIconsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The end of one social poll (chat sessions + pending pushes).
 struct SocialEnd {
@@ -183,6 +186,52 @@ struct CloudEnd {
     dead: bool,
 }
 
+/// One achievement job: read a game's achievements, save one change, or
+/// tell Steam which game is being played.
+#[derive(Debug, Clone)]
+enum AchJob {
+    Load(AppId),
+    Set {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        running: Option<achievements::PlayingGame>,
+    },
+    Presence { game: Option<achievements::PlayingGame> },
+}
+
+/// The end of one achievement job.
+struct AchEnd {
+    session: Option<LoggedOnSession>,
+    outcome: AchOutcome,
+    pushes: Vec<RawMessage>,
+    dead: bool,
+}
+
+enum AchOutcome {
+    Loaded {
+        app_id: AppId,
+        result: Result<Vec<Achievement>, SessionError>,
+    },
+    Saved {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        unlock_time: u64,
+    },
+    SaveFailed {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        message: String,
+    },
+    /// A "playing" update was sent; there is nothing for the UI to show.
+    Presence,
+}
+
+/// One finished icon download: the cached paths of one achievement's icons.
+type AchIconMsg = (AppId, String, Option<String>, Option<String>);
+
 /// What to continue with after a silent re-login (the saved refresh token
 /// signs in again without asking the user for a password).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +263,9 @@ enum Step {
     Social(SocialEnd),
     Chat(ChatEnd),
     Cloud(CloudEnd),
+    Ach(AchEnd),
+    AchIcons(Option<AchIconMsg>),
+    AchIconsJob,
 }
 
 /// A sign-in that is waiting for the user to type a Steam Guard code. The
@@ -308,6 +360,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let social_task = &mut actor.social_task;
             let chat_task = &mut actor.chat_task;
             let cloud_task = &mut actor.cloud_task;
+            let ach_task = &mut actor.ach_task;
+            let ach_icons_task = &mut actor.ach_icons_task;
+            let ach_icons_rx = &mut actor.ach_icons_rx;
             let progress_rx = &mut actor.progress_rx;
             let commands = &mut commands;
             async move {
@@ -383,6 +438,24 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<CloudEnd>().await,
                     }
                 };
+                let ach = async {
+                    match ach_task.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<AchEnd>().await,
+                    }
+                };
+                let ach_icon_message = async {
+                    match ach_icons_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<AchIconMsg>>().await,
+                    }
+                };
+                let ach_icons_job = async {
+                    match ach_icons_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 let progress = progress_rx.recv();
                 let timer = async {
                     match next {
@@ -403,6 +476,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     end = social => Step::Social(end),
                     end = chat => Step::Chat(end),
                     end = cloud => Step::Cloud(end),
+                    end = ach => Step::Ach(end),
+                    message = ach_icon_message => Step::AchIcons(message),
+                    _ = ach_icons_job => Step::AchIconsJob,
                     message = progress => Step::Progress(message),
                     _ = timer => Step::Timer(Instant::now()),
                     command = commands.recv() => Step::Command(command),
@@ -427,6 +503,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             Step::Social(end) => actor.on_social_end(end).await,
             Step::Chat(end) => actor.on_chat_end(end).await,
             Step::Cloud(end) => actor.on_cloud_end(end).await,
+            Step::Ach(end) => actor.on_ach_end(end).await,
+            Step::AchIcons(message) => actor.on_ach_icons(message).await,
+            Step::AchIconsJob => actor.on_ach_icons_job().await,
             Step::Progress(Some(progress)) => actor.on_progress(progress).await,
             Step::Progress(None) => {}
             Step::Timer(now) => actor.on_timer(now).await,
@@ -514,6 +593,16 @@ struct Actor {
     pending_cloud: Option<CloudJob>,
     /// Silent cloud syncs that run when the session is free (after a game stops).
     pending_auto_cloud: VecDeque<CloudJob>,
+    /// The achievement job that holds the session right now, plus the queue.
+    ach_task: Option<AchFuture>,
+    ach_running: Option<AchJob>,
+    pending_ach: VecDeque<AchJob>,
+    /// Achievements of each game loaded this session.
+    ach_snapshots: HashMap<AppId, AchievementsSnapshot>,
+    /// Background achievement icon downloads.
+    ach_icons_task: Option<AchIconsFuture>,
+    ach_icons_rx: Option<mpsc::UnboundedReceiver<AchIconMsg>>,
+    ach_icons_wanted: Option<AppId>,
     /// The cloud snapshot of the game the Cloud saves screen shows.
     cloud_snapshot: Option<CloudSnapshot>,
     /// The game the Cloud saves screen is looking at now (results for another
@@ -587,6 +676,13 @@ impl Actor {
             chat_task: None,
             pending_chat: VecDeque::new(),
             cloud_task: None,
+            ach_task: None,
+            ach_running: None,
+            pending_ach: VecDeque::new(),
+            ach_snapshots: HashMap::new(),
+            ach_icons_task: None,
+            ach_icons_rx: None,
+            ach_icons_wanted: None,
             pending_cloud: None,
             pending_auto_cloud: VecDeque::new(),
             cloud_snapshot: None,
@@ -663,6 +759,7 @@ impl Actor {
             || self.social_task.is_some()
             || self.chat_task.is_some()
             || self.cloud_task.is_some()
+            || self.ach_task.is_some()
     }
 
     /// True when a background task or an install/launch holds the session.
@@ -704,7 +801,10 @@ impl Actor {
             return;
         }
         if let Some(id) = self.pending_install.take() {
-            if matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installing { .. })) {
+            if matches!(
+                self.game(id).map(|game| &game.status),
+                Some(InstallStatus::Installing { .. } | InstallStatus::Verifying { .. })
+            ) {
                 Box::pin(self.start_install(id)).await;
             }
         }
@@ -718,6 +818,7 @@ impl Actor {
         }
         self.start_next_chat();
         self.start_cloud_job();
+        self.start_ach_job();
     }
 
     fn start_next_chat(&mut self) {
@@ -924,6 +1025,290 @@ impl Actor {
         self.resume_pending().await;
     }
 
+    // -- achievements -------------------------------------------------------
+
+    async fn on_achievements_load(&mut self, app_id: AppId) {
+        let snapshot = match self.ach_snapshots.get(&app_id) {
+            Some(existing) => {
+                let mut copy = existing.clone();
+                copy.loading = true;
+                copy.error = None;
+                copy
+            }
+            None => AchievementsSnapshot {
+                app_id,
+                loading: true,
+                error: None,
+                achievements: Vec::new(),
+                updated_unix: 0,
+            },
+        };
+        self.ach_snapshots.insert(app_id, snapshot.clone());
+        self.emit(Event::Achievements(snapshot)).await;
+        let running_this = matches!(&self.ach_running, Some(AchJob::Load(id)) if *id == app_id);
+        // Only the newest game the user looked at still needs a queued load.
+        self.pending_ach.retain(|job| match job {
+            AchJob::Load(id) => *id == app_id,
+            AchJob::Set { .. } | AchJob::Presence { .. } => true,
+        });
+        let queued = self
+            .pending_ach
+            .iter()
+            .any(|job| matches!(job, AchJob::Load(id) if *id == app_id));
+        if !queued && !running_this {
+            self.pending_ach.push_back(AchJob::Load(app_id));
+            self.start_ach_job();
+        }
+    }
+
+    async fn on_achievement_set(&mut self, app_id: AppId, internal_name: String, unlocked: bool) {
+        if self.account.is_none() {
+            return;
+        }
+        if self.pending_ach.len() >= 64 {
+            self.emit(Event::AchievementSet {
+                app_id,
+                internal_name,
+                unlocked,
+                failed: Some("Too many changes are waiting. Try again in a moment.".to_string()),
+            })
+            .await;
+            return;
+        }
+        let running_same = matches!(
+            &self.ach_running,
+            Some(AchJob::Set { app_id: running_app, internal_name: running_name, .. })
+                if *running_app == app_id && running_name == &internal_name
+        );
+        let queued_same = self.pending_ach.iter().any(|job| {
+            matches!(
+                job,
+                AchJob::Set { app_id: id, internal_name: name, .. } if *id == app_id && name == &internal_name
+            )
+        });
+        if running_same || queued_same {
+            return;
+        }
+        let running = self.running_presence();
+        self.pending_ach.push_back(AchJob::Set { app_id, internal_name, unlocked, running });
+        self.start_ach_job();
+    }
+
+    /// What Steam should show as "playing" right now: the running game, if any.
+    fn running_presence(&self) -> Option<achievements::PlayingGame> {
+        let running = self.running.as_ref()?;
+        Some(achievements::PlayingGame {
+            game_id: running.session.app_id.0 as u64,
+            name: self.game_name(running.session.app_id),
+            process_id: Some(running.child.id()),
+        })
+    }
+
+    /// Queue a "playing" update for Steam. `None` tells Steam that no game
+    /// is being played any more.
+    fn enqueue_presence(&mut self, game: Option<achievements::PlayingGame>) {
+        if self.account.is_none() {
+            return;
+        }
+        self.pending_ach.push_back(AchJob::Presence { game });
+    }
+
+    fn queue_presence(&mut self, game: Option<achievements::PlayingGame>) {
+        self.enqueue_presence(game);
+        self.start_ach_job();
+    }
+
+    fn start_ach_job(&mut self) {
+        if self.ach_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(job) = self.pending_ach.pop_front() else {
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            self.pending_ach.push_front(job);
+            return;
+        };
+        let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        self.ach_running = Some(job.clone());
+        self.ach_task = Some(Box::pin(run_ach_job(session, steam_id, job)));
+    }
+
+    async fn on_ach_end(&mut self, end: AchEnd) {
+        self.ach_task = None;
+        self.ach_running = None;
+        let friends_changed = self.apply_pushes(end.pushes);
+        if end.dead || end.session.is_none() {
+            self.session = None;
+            self.on_dead_connection();
+        } else if let Some(session) = end.session {
+            self.session = Some(session);
+        }
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        match end.outcome {
+            AchOutcome::Loaded { app_id, result } => {
+                let mut start_icons = false;
+                let snapshot = self
+                    .ach_snapshots
+                    .entry(app_id)
+                    .or_insert_with(|| AchievementsSnapshot {
+                        app_id,
+                        loading: false,
+                        error: None,
+                        achievements: Vec::new(),
+                        updated_unix: 0,
+                    });
+                snapshot.loading = false;
+                match result {
+                    Ok(list) => {
+                        start_icons = !list.is_empty();
+                        snapshot.achievements = list;
+                        snapshot.error = None;
+                        snapshot.updated_unix = library::unix_now();
+                    }
+                    Err(error) => snapshot.error = Some(achievements::load_error(&error)),
+                }
+                let snapshot = snapshot.clone();
+                self.emit(Event::Achievements(snapshot)).await;
+                if start_icons {
+                    self.start_ach_icons(app_id);
+                }
+            }
+            AchOutcome::Saved { app_id, internal_name, unlocked, unlock_time } => {
+                let mut updated = None;
+                if let Some(snapshot) = self.ach_snapshots.get_mut(&app_id) {
+                    if let Some(achievement) = snapshot
+                        .achievements
+                        .iter_mut()
+                        .find(|achievement| achievement.internal_name == internal_name)
+                    {
+                        achievement.unlocked = unlocked;
+                        achievement.unlock_time = unlock_time;
+                        snapshot.updated_unix = library::unix_now();
+                    }
+                    updated = Some(snapshot.clone());
+                }
+                if let Some(snapshot) = updated {
+                    self.emit(Event::Achievements(snapshot)).await;
+                }
+                self.emit(Event::AchievementSet { app_id, internal_name, unlocked, failed: None })
+                    .await;
+            }
+            AchOutcome::SaveFailed { app_id, internal_name, unlocked, message } => {
+                self.emit(Event::AchievementSet {
+                    app_id,
+                    internal_name,
+                    unlocked,
+                    failed: Some(message),
+                })
+                .await;
+            }
+            AchOutcome::Presence => {}
+        }
+        self.resume_pending().await;
+    }
+
+    /// Start downloading the icons that are still missing for one game.
+    fn start_ach_icons(&mut self, app_id: AppId) {
+        if self.ach_icons_task.is_some() {
+            self.ach_icons_wanted = Some(app_id);
+            return;
+        }
+        let Some(snapshot) = self.ach_snapshots.get(&app_id) else {
+            return;
+        };
+        let tasks = achievements::plan_icons(&paths::achievement_icon_dir(), app_id, &snapshot.achievements);
+        if tasks.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.ach_icons_task = Some(Box::pin(async move {
+            let http = art::client();
+            for task in tasks {
+                let mut color = task.color_path;
+                if let Some((url, path)) = task.color_download {
+                    color = achievements::download_icon(&http, &url, &path).await;
+                }
+                let mut gray = task.gray_path;
+                if let Some((url, path)) = task.gray_download {
+                    gray = achievements::download_icon(&http, &url, &path).await;
+                }
+                if tx.send((app_id, task.internal_name, color, gray)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.ach_icons_rx = Some(rx);
+    }
+
+    async fn apply_ach_icon(&mut self, message: AchIconMsg) {
+        let (app_id, internal_name, icon_path, icon_gray_path) = message;
+        let mut updated = None;
+        if let Some(snapshot) = self.ach_snapshots.get_mut(&app_id) {
+            if let Some(achievement) = snapshot
+                .achievements
+                .iter_mut()
+                .find(|achievement| achievement.internal_name == internal_name)
+            {
+                achievement.icon_path = icon_path;
+                achievement.icon_gray_path = icon_gray_path;
+                updated = Some(snapshot.clone());
+            }
+        }
+        if let Some(snapshot) = updated {
+            self.emit(Event::Achievements(snapshot)).await;
+        }
+    }
+
+    async fn on_ach_icons(&mut self, message: Option<AchIconMsg>) {
+        match message {
+            Some(message) => self.apply_ach_icon(message).await,
+            None => {
+                self.ach_icons_task = None;
+                self.ach_icons_rx = None;
+                if let Some(next) = self.ach_icons_wanted.take() {
+                    self.start_ach_icons(next);
+                }
+            }
+        }
+    }
+
+    async fn on_ach_icons_job(&mut self) {
+        // Keep the updates that were still in the channel when the task ended.
+        let mut pending = Vec::new();
+        if let Some(rx) = self.ach_icons_rx.as_mut() {
+            while let Ok(message) = rx.try_recv() {
+                pending.push(message);
+            }
+        }
+        self.ach_icons_task = None;
+        self.ach_icons_rx = None;
+        for message in pending {
+            self.apply_ach_icon(message).await;
+        }
+        if let Some(next) = self.ach_icons_wanted.take() {
+            self.start_ach_icons(next);
+        }
+    }
+
+    /// Read the achievements of a game again after it stopped, so newly
+    /// unlocked ones show up in the library.
+    fn queue_achievements_refresh(&mut self, app_id: AppId) {
+        if self.account.is_none() || !self.ach_snapshots.contains_key(&app_id) {
+            return;
+        }
+        let queued = self
+            .pending_ach
+            .iter()
+            .any(|job| matches!(job, AchJob::Load(id) if *id == app_id));
+        if !queued {
+            self.pending_ach.push_back(AchJob::Load(app_id));
+        }
+        self.start_ach_job();
+    }
+
     // -- connection ---------------------------------------------------------
 
     /// Open a new connection attempt when none is running and none is open.
@@ -1005,7 +1390,37 @@ impl Actor {
             Command::CloudInspect { app_id } => self.on_cloud_inspect(app_id).await,
             Command::CloudSync { app_id, conflicts } => self.on_cloud_sync(app_id, conflicts).await,
             Command::CloudSyncFile { app_id, name, action } => self.on_cloud_sync_file(app_id, name, action).await,
+            Command::AchievementsLoad { app_id } => self.on_achievements_load(app_id).await,
+            Command::AchievementSet { app_id, internal_name, unlocked } => {
+                self.on_achievement_set(app_id, internal_name, unlocked).await
+            }
+            Command::SteamLinkCheck { app_id } => self.on_steam_link_check(app_id).await,
+            Command::LaunchViaSteam { app_id } => self.on_launch_via_steam(app_id).await,
         }
+    }
+
+    // -- official Steam client ----------------------------------------------
+
+    /// Report whether an installed game depends on the official Steam client
+    /// (it ships `steam_api64.dll` or `steam_api.dll`).
+    async fn on_steam_link_check(&mut self, app_id: AppId) {
+        let steamworks = match self.game(app_id).map(|game| &game.status) {
+            Some(InstallStatus::Installed { install_dir, .. }) => installed::uses_steam_api(install_dir),
+            _ => false,
+        };
+        self.emit(Event::SteamLink { app_id, steamworks }).await;
+    }
+
+    /// Ask the official Steam client on this PC to start the game. Online
+    /// play, invites and anti-cheat only work when the real Steam client runs
+    /// the game, so this hands the launch over to it.
+    async fn on_launch_via_steam(&mut self, app_id: AppId) {
+        let failed = match self.game(app_id).map(|game| &game.status) {
+            Some(InstallStatus::Installed { .. }) => installed::launch_via_steam(app_id.0).err(),
+            Some(InstallStatus::Running | InstallStatus::Launching) => Some("Stop the game first.".to_string()),
+            _ => Some("Install the game first.".to_string()),
+        };
+        self.emit(Event::SteamLaunch { app_id, failed }).await;
     }
 
     // -- sign-in (steam-auth + steam-session) -------------------------------
@@ -1216,6 +1631,10 @@ impl Actor {
                     self.last_session_ping = Instant::now();
                     self.social.want_persona = true;
                     self.social.want_status = true;
+                    // Steam forgot the played game when the connection dropped.
+                    if let Some(presence) = self.running_presence() {
+                        self.enqueue_presence(Some(presence));
+                    }
                     let _ = self.merge_playtime(&owned);
                     let friends_changed = self.drain_session_pushes();
                     let after = self.after_relogin.take();
@@ -1570,6 +1989,13 @@ impl Actor {
         self.pending_auto_cloud.clear();
         self.cloud_snapshot = None;
         self.cloud_wanted = None;
+        self.ach_task = None;
+        self.ach_running = None;
+        self.pending_ach.clear();
+        self.ach_snapshots.clear();
+        self.ach_icons_task = None;
+        self.ach_icons_rx = None;
+        self.ach_icons_wanted = None;
         self.verify_app = None;
         self.verify_restore = None;
         self.social.clear();
@@ -1605,10 +2031,14 @@ impl Actor {
         let Some(game) = self.game(id) else {
             return;
         };
-        if game.status.is_installed_or_better() || game.status.is_downloading() || game.status == InstallStatus::Queued {
+        if game.status.is_installed_or_better()
+            || game.status.is_downloading()
+            || game.status.is_verifying()
+            || game.status == InstallStatus::Queued
+        {
             return;
         }
-        let has_active = self.games.iter().any(|game| game.status.is_downloading());
+        let has_active = self.games.iter().any(|game| game.status.is_downloading() || game.status.is_verifying());
         if has_active {
             if let Some(game) = self.game_mut(id) {
                 game.status = InstallStatus::Queued;
@@ -1626,7 +2056,12 @@ impl Actor {
     /// Check the files of an installed game: broken or missing files are
     /// downloaded again, good files stay where they are.
     async fn on_verify(&mut self, id: AppId) {
-        if self.install_run.is_some() || self.games.iter().any(|game| game.status.is_downloading()) {
+        if self.install_run.is_some()
+            || self
+                .games
+                .iter()
+                .any(|game| game.status.is_downloading() || game.status.is_verifying())
+        {
             return;
         }
         if self.launching.is_some() || self.running.is_some() {
@@ -1638,9 +2073,31 @@ impl Actor {
         let InstallStatus::Installed { install_dir, size_on_disk_bytes } = &game.status else {
             return;
         };
-        let restore = (id, install_dir.clone(), *size_on_disk_bytes);
+        let install_dir = install_dir.clone();
+        let size_on_disk_bytes = *size_on_disk_bytes;
+        if installed::is_steam_client_install(id.0, &install_dir) {
+            // The files belong to the official Steam client. A check here
+            // would download a second copy into RustySteam's own folder.
+            self.emit(Event::Verified {
+                app_id: id,
+                failed: Some("This game is installed by the official Steam client. Check its files in Steam.".to_string()),
+            })
+            .await;
+            return;
+        }
+        let restore = (id, install_dir, size_on_disk_bytes);
         self.verify_app = Some(id);
         self.verify_restore = Some(restore);
+        // A file check has its own status and progress, separate from downloads.
+        if let Some(game) = self.game_mut(id) {
+            game.status = InstallStatus::Verifying {
+                progress: Progress {
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    bytes_per_sec: 0,
+                },
+            };
+        }
         Box::pin(self.start_install(id)).await;
     }
 
@@ -1693,9 +2150,23 @@ impl Actor {
     async fn on_clear_cache(&mut self) {
         let art_dir = paths::art_cache_dir();
         let details_dir = paths::details_cache_dir();
-        let bytes = settings::dir_size(&art_dir) + settings::dir_size(&details_dir);
+        let icons_dir = paths::achievement_icon_dir();
+        let bytes = settings::dir_size(&art_dir) + settings::dir_size(&details_dir) + settings::dir_size(&icons_dir);
         settings::remove_dir_contents(&art_dir);
         settings::remove_dir_contents(&details_dir);
+        settings::remove_dir_contents(&icons_dir);
+        // Forget the cached icon paths so the UI falls back cleanly.
+        let mut snapshots = Vec::new();
+        for snapshot in self.ach_snapshots.values_mut() {
+            for achievement in &mut snapshot.achievements {
+                achievement.icon_path = None;
+                achievement.icon_gray_path = None;
+            }
+            snapshots.push(snapshot.clone());
+        }
+        for snapshot in snapshots {
+            self.emit(Event::Achievements(snapshot)).await;
+        }
         self.emit(Event::CacheCleared { bytes }).await;
     }
 
@@ -1712,7 +2183,10 @@ impl Actor {
         let Some(name) = self.game(id).map(|game| game.name.clone()) else {
             return false;
         };
-        let fresh = !matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installing { .. }));
+        let fresh = !matches!(
+            self.game(id).map(|game| &game.status),
+            Some(InstallStatus::Installing { .. } | InstallStatus::Verifying { .. })
+        );
         if let Some(game) = self.game_mut(id) {
             if fresh {
                 game.status = InstallStatus::Installing {
@@ -1768,11 +2242,14 @@ impl Actor {
                             game.depots = plan.depots_info.clone();
                             game.size_label = size_label(total_bytes);
                             game.size_mb = bytes_as_mb(total_bytes);
-                            if let InstallStatus::Installing { progress } = &mut game.status {
-                                // Keep bytes_done so a resumed download continues
-                                // from the shown percentage instead of 0%.
-                                progress.bytes_total = total_bytes;
-                                progress.bytes_per_sec = 0;
+                            match &mut game.status {
+                                InstallStatus::Installing { progress } | InstallStatus::Verifying { progress } => {
+                                    // Keep bytes_done so a resumed download continues
+                                    // from the shown percentage instead of 0%.
+                                    progress.bytes_total = total_bytes;
+                                    progress.bytes_per_sec = 0;
+                                }
+                                _ => {}
                             }
                         }
                         if self.cancel_after_prepare == Some(app_id) {
@@ -1905,10 +2382,17 @@ impl Actor {
         };
         self.rate = Some((bytes, now, rate));
         if let Some(game) = self.game_mut(AppId(progress.app_id)) {
-            if let InstallStatus::Installing { progress: shown } = &mut game.status {
-                shown.bytes_total = progress.total.max(bytes);
-                shown.bytes_done = bytes;
-                shown.bytes_per_sec = rate.max(0.0) as u64;
+            match &mut game.status {
+                InstallStatus::Installing { progress: shown } => {
+                    shown.bytes_total = progress.total.max(bytes);
+                    shown.bytes_done = bytes;
+                    shown.bytes_per_sec = rate.max(0.0) as u64;
+                }
+                InstallStatus::Verifying { progress: shown } => {
+                    shown.bytes_total = progress.total.max(bytes);
+                    shown.bytes_done = bytes;
+                }
+                _ => {}
             }
         }
         if now.saturating_duration_since(self.last_progress_emit) >= Duration::from_millis(120) {
@@ -1995,7 +2479,12 @@ impl Actor {
 
     /// Start the first queued game when nothing is downloading.
     async fn promote_next(&mut self) {
-        if self.install_run.is_some() || self.games.iter().any(|game| game.status.is_downloading()) {
+        if self.install_run.is_some()
+            || self
+                .games
+                .iter()
+                .any(|game| game.status.is_downloading() || game.status.is_verifying())
+        {
             return;
         }
         let listed = self
@@ -2174,8 +2663,19 @@ impl Actor {
             InstallStatus::Installed { install_dir, .. } => Some(install_dir.clone()),
             _ => self.running.as_ref().map(|running| running.session.install_dir.clone()),
         };
+        // The copy in the official Steam client's library belongs to Steam:
+        // removing it here would break Steam's own installation.
+        if dir.as_deref().is_some_and(|dir| installed::is_steam_client_install(id.0, dir)) {
+            self.emit(Event::UninstallFailed {
+                app_id: id,
+                message: "This game is installed by the official Steam client. Uninstall it in Steam.".to_string(),
+            })
+            .await;
+            return;
+        }
         if self.running.as_ref().map(|running| running.session.app_id) == Some(id) {
             self.stop_running_process();
+            self.queue_presence(None);
         }
         let _ = installed::remove_install(&base, id.0, dir.as_deref());
         if let Some(game) = self.game_mut(id) {
@@ -2280,17 +2780,29 @@ impl Actor {
                 }
             };
             let mut command = plan.command.command;
-            if !launch_args.trim().is_empty() {
-                match shlex::split(&launch_args) {
-                    Some(extra) => {
-                        command.args(extra);
-                    }
-                    None => {
-                        return LaunchEnd::Failed {
-                            app_id: id,
-                            game: Some(info),
-                            session: Some(session),
-                            message: "The launch options have an unbalanced quote.".to_string(),
+            let extra_args = launch_args.trim();
+            if !extra_args.is_empty() {
+                // On Windows the game receives the options exactly as typed,
+                // like Steam passes them. On other systems the shell rules
+                // split the text into arguments.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.raw_arg(format!(" {extra_args}"));
+                }
+                #[cfg(not(windows))]
+                {
+                    match shlex::split(extra_args) {
+                        Some(extra) => {
+                            command.args(extra);
+                        }
+                        None => {
+                            return LaunchEnd::Failed {
+                                app_id: id,
+                                game: Some(info),
+                                session: Some(session),
+                                message: "The launch options have an unbalanced quote.".to_string(),
+                            }
                         }
                     }
                 }
@@ -2323,6 +2835,7 @@ impl Actor {
                 self.session = Some(steam_session);
                 self.launch_retry = None;
                 let id = game.app_id;
+                let pid = child.id();
                 if let Some(entry) = self.game_mut(id) {
                     entry.status = InstallStatus::Running;
                     entry.last_played = "Today".to_string();
@@ -2334,6 +2847,12 @@ impl Actor {
                 self.running = Some(RunningGame { session: game, child });
                 self.emit_library().await;
                 self.emit(Event::Launched { app_id: id }).await;
+                // Let Steam and friends see which game is being played.
+                self.queue_presence(Some(achievements::PlayingGame {
+                    game_id: id.0 as u64,
+                    name: self.game_name(id),
+                    process_id: Some(pid),
+                }));
             }
             LaunchEnd::Failed {
                 app_id,
@@ -2374,6 +2893,8 @@ impl Actor {
         self.emit_library().await;
         self.emit(Event::Stopped { app_id: id }).await;
         self.queue_auto_cloud_sync(id);
+        self.queue_presence(None);
+        self.queue_achievements_refresh(id);
         self.start_refresh();
     }
 
@@ -2528,6 +3049,8 @@ impl Actor {
         self.emit_library().await;
         self.emit(Event::Stopped { app_id: id }).await;
         self.queue_auto_cloud_sync(id);
+        self.queue_presence(None);
+        self.queue_achievements_refresh(id);
         self.start_refresh();
     }
 
@@ -2667,5 +3190,56 @@ async fn run_cloud_job(
         outcome,
         pushes,
         dead,
+    }
+}
+
+/// One achievement job: read a game's achievements, or save one change.
+async fn run_ach_job(mut session: LoggedOnSession, steam_id: u64, job: AchJob) -> AchEnd {
+    match job {
+        AchJob::Load(app_id) => {
+            let result = achievements::fetch(&mut session, steam_id, app_id).await;
+            let dead = matches!(&result, Err(error) if library::session_dead(error));
+            let pushes = session.take_unsolicited();
+            AchEnd {
+                session: if dead { None } else { Some(session) },
+                outcome: AchOutcome::Loaded { app_id, result },
+                pushes,
+                dead,
+            }
+        }
+        AchJob::Set { app_id, internal_name, unlocked, running } => {
+            let result = achievements::set_unlocked(
+                &mut session,
+                steam_id,
+                app_id,
+                &internal_name,
+                unlocked,
+                running.as_ref(),
+            )
+            .await;
+            let dead = matches!(&result, Err(error) if error.dead());
+            let pushes = session.take_unsolicited();
+            let outcome = match result {
+                Ok(unlock_time) => AchOutcome::Saved { app_id, internal_name, unlocked, unlock_time },
+                Err(error) => AchOutcome::SaveFailed { app_id, internal_name, unlocked, message: error.message() },
+            };
+            AchEnd {
+                session: if dead { None } else { Some(session) },
+                outcome,
+                pushes,
+                dead,
+            }
+        }
+        AchJob::Presence { game } => {
+            let result = achievements::send_presence(&mut session, game.as_ref()).await;
+            let dead = matches!(&result, Err(error) if library::session_dead(error));
+            let pushes = session.take_unsolicited();
+            AchEnd {
+                session: if dead { None } else { Some(session) },
+                outcome: AchOutcome::Presence,
+                pushes,
+                dead,
+            }
+        }
     }
 }

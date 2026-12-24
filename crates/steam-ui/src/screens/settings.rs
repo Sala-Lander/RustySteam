@@ -313,9 +313,9 @@ pub fn view<'a>(
 
     // -- About -------------------------------------------------------------
     let about_rows: Vec<Element<'a, Message>> = vec![
-        over_row("Version", "0.1.0 · phase 6 (UI)"),
+        over_row("Version", "0.1.0 · work in progress"),
         over_row("UI toolkit", "iced 0.14 · Material 3 Dark"),
-        over_row("Steam backend", "Real connection, sign-in, library and installs"),
+        over_row("Steam backend", "Real connection, sign-in, library, installs, cloud and achievements"),
         over_row("This app", "Native app with real Steam data"),
     ];
     let about_card = card(

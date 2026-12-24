@@ -11,17 +11,17 @@
 
 use std::time::{Duration, Instant};
 
-use iced::widget::{column, container, mouse_area, row, scrollable, stack, text, text_input};
+use iced::widget::{column, container, mouse_area, progress_bar, row, scrollable, stack, text, text_input};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
 use crate::backend::{self, Bridge};
-use crate::data::model::{fmt_disk_bytes, Account, AppId, Game, InstallStatus};
+use crate::data::model::{fmt_bytes_mb, fmt_disk_bytes, Account, AppId, Game, InstallStatus};
 use crate::icons::{self, icon};
 use crate::motion::{
     self, Curve, DIALOG_IN, DIALOG_MORPH, DIALOG_OUT, SNACK_IN, SNACK_OUT, VIEW_DELAY, VIEW_IN, VIEW_NAV, VIEW_OUT,
 };
 use crate::screens::settings::SpeedLimit;
-use crate::screens::{cloud, downloads, friends, library, login, settings};
+use crate::screens::{achievements, cloud, downloads, friends, library, login, settings};
 use crate::theme::{self, Accent, Tokens};
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::game_tile;
@@ -74,16 +74,18 @@ pub enum PropsTab {
     General,
     Files,
     Cloud,
+    Achievements,
 }
 
 impl PropsTab {
-    const ALL: [PropsTab; 3] = [PropsTab::General, PropsTab::Files, PropsTab::Cloud];
+    const ALL: [PropsTab; 4] = [PropsTab::General, PropsTab::Files, PropsTab::Cloud, PropsTab::Achievements];
 
     fn label(self) -> &'static str {
         match self {
             PropsTab::General => "General",
             PropsTab::Files => "Local files",
             PropsTab::Cloud => "Cloud saves",
+            PropsTab::Achievements => "Achievements",
         }
     }
 }
@@ -154,6 +156,11 @@ pub struct App {
     library: library::State,
     friends: friends::State,
     cloud: cloud::State,
+    achievements: achievements::State,
+    /// The game whose achievements were last requested for the library.
+    ach_requested: Option<AppId>,
+    /// The installed game whose Steam-library check was last requested.
+    steam_link_checked: Option<AppId>,
     /// Selected tab and launch options text of the per-game settings dialog.
     props_tab: PropsTab,
     launch_input: String,
@@ -191,6 +198,7 @@ pub enum Message {
     Library(library::Message),
     Friends(friends::Message),
     Cloud(cloud::Message),
+    Achievements(achievements::Message),
     Downloads(downloads::Message),
     Settings(settings::Message),
     /// The window was asked to close (Alt+F4, taskbar, title bar button).
@@ -205,6 +213,8 @@ pub enum Message {
     OpenFolder(String),
     /// Check the files of an installed game.
     VerifyRequested(AppId),
+    /// Stop a running file check; the game stays installed.
+    VerifyCancel(AppId),
     // Dialogs
     DialogClose,
     DialogScrim,
@@ -239,6 +249,9 @@ impl App {
             library: library::State::new(),
             friends: friends::State::new(),
             cloud: cloud::State::new(),
+            achievements: achievements::State::new(),
+            ach_requested: None,
+            steam_link_checked: None,
             props_tab: PropsTab::General,
             launch_input: String::new(),
             minimize_to_tray: saved.minimize_to_tray,
@@ -263,9 +276,8 @@ impl App {
         let capture_window_id = iced::window::oldest().map(|id| {
             Message::WindowOpened(id.expect("the application's own main window should already be open"))
         });
-        // Saved-session detection is switched off for now: always start on
-        // the sign-in form and never read, write or clear the real token.
-        // The backend actor runs as a startup task for the whole app run.
+        // The backend actor runs as a startup task for the whole app run. It
+        // also reads a saved session (if any) and signs in with its token.
         (app, Task::batch([capture_window_id, run_backend.discard()]))
     }
 
@@ -329,6 +341,7 @@ impl App {
             })
             || (self.screen == ScreenKind::Login && self.login.as_ref().is_some_and(|state| state.is_animating(now)))
             || (self.screen == ScreenKind::Main && self.library.is_animating(now))
+            || (self.screen == ScreenKind::Main && self.achievements.any_saving())
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -362,6 +375,10 @@ impl App {
             Message::VerifyRequested(id) => {
                 self.backend.send(Command::Verify { app_id: id });
                 self.show_snack(format!("Checking the files of {}…", self.game_title(id)), None);
+                Task::none()
+            }
+            Message::VerifyCancel(id) => {
+                self.backend.send(Command::CancelDownload { app_id: id });
                 Task::none()
             }
             Message::Frame => {
@@ -398,6 +415,10 @@ impl App {
             }
             Message::Cloud(msg) => {
                 self.handle_cloud(msg);
+                Task::none()
+            }
+            Message::Achievements(msg) => {
+                self.handle_achievements(msg);
                 Task::none()
             }
             Message::Downloads(msg) => {
@@ -464,10 +485,9 @@ impl App {
 
     // -- lifecycle --------------------------------------------------------
 
-    /// Saved-session detection is switched off for now: the app always
-    /// starts on the sign-in form and never reads, writes or clears the
-    /// real token. `login::State` still accepts a saved session, so wiring
-    /// the backend up later only means passing one in here.
+    /// Show the sign-in screen once the window is up. A saved session is
+    /// handled by the backend: the login screen receives `ResumingSession`
+    /// (it shows the connecting view) or `LoggedIn` straight away.
     fn enter_login_if_ready(&mut self) {
         if self.booted || self.window_id.is_none() {
             return;
@@ -542,17 +562,27 @@ impl App {
         }
     }
 
-    /// Hide the window to the tray when that is switched on, otherwise close
-    /// the app.
+    /// Hide the window to the tray when that is switched on, or while a
+    /// download or file check runs, otherwise close the app.
     fn hide_or_close(&mut self) -> Task<Message> {
         let Some(id) = self.window_id else {
             return Task::none();
         };
-        if self.minimize_to_tray && self.tray_installed && !self.quitting {
-            iced::window::set_mode(id, iced::window::Mode::Hidden)
-        } else {
-            iced::window::close(id)
+        if self.quitting {
+            return iced::window::close(id);
         }
+        // A running download, file check or game keeps going in the tray,
+        // even when "Minimize to tray" is off.
+        let working = self.library.has_background_work();
+        if self.minimize_to_tray || working {
+            if !self.tray_installed {
+                self.tray_installed = tray::install();
+            }
+            if self.tray_installed {
+                return iced::window::set_mode(id, iced::window::Mode::Hidden);
+            }
+        }
+        iced::window::close(id)
     }
 
     /// Open the window again or quit when the tray was used.
@@ -579,24 +609,31 @@ impl App {
     }
 
     /// Switch the per-game settings to another tab; the Cloud saves tab
-    /// reads Steam Cloud the first time it opens.
+    /// reads Steam Cloud the first time it opens, and the Achievements tab
+    /// always reads the latest unlock state from Steam.
     fn select_props_tab(&mut self, tab: PropsTab) {
         self.props_tab = tab;
-        if tab != PropsTab::Cloud {
-            return;
-        }
         let Some(id) = self.dialog.as_ref().and_then(|dialog| match dialog.kind {
             DialogKind::Properties(id) => Some(id),
             _ => None,
         }) else {
             return;
         };
-        let loaded = self.cloud.selected == Some(id)
-            && self.cloud.snapshot.as_ref().map(|snapshot| snapshot.app_id == id).unwrap_or(false);
-        if !loaded {
-            self.cloud.select_game(id);
-            self.cloud.snapshot = None;
-            self.backend.send(Command::CloudInspect { app_id: id });
+        match tab {
+            PropsTab::Cloud => {
+                let loaded = self.cloud.selected == Some(id)
+                    && self.cloud.snapshot.as_ref().map(|snapshot| snapshot.app_id == id).unwrap_or(false);
+                if !loaded {
+                    self.cloud.select_game(id);
+                    self.cloud.snapshot = None;
+                    self.backend.send(Command::CloudInspect { app_id: id });
+                }
+            }
+            PropsTab::Achievements => {
+                self.achievements.filter = achievements::Filter::All;
+                self.backend.send(Command::AchievementsLoad { app_id: id });
+            }
+            PropsTab::General | PropsTab::Files => {}
         }
     }
 
@@ -617,10 +654,14 @@ impl App {
     fn finish_login(&mut self, account: Account, remember: bool) {
         self.remember_me = remember;
         self.details_for = None;
+        self.ach_requested = None;
+        self.steam_link_checked = None;
         let persona = account.persona_name.clone();
         self.account = Some(account);
         self.friends.reset();
         self.cloud.reset();
+        self.achievements.reset();
+        self.library.clear_steamworks();
         self.nav = NavDestination::Library;
         self.view_transition = None;
         self.profile = None;
@@ -628,6 +669,8 @@ impl App {
         self.screen = ScreenKind::Main;
         self.transition = Some(Transition { started: Instant::now() });
         self.show_snack(format!("Welcome back, {persona}"), None);
+        self.request_achievements_for_selected();
+        self.request_steam_link_for_selected();
     }
 
     // -- backend events ----------------------------------------------------
@@ -690,6 +733,8 @@ impl App {
                 self.install_dir = snapshot.install_dir.clone();
                 self.library.apply_snapshot(snapshot);
                 self.request_details_for_selected();
+                self.request_achievements_for_selected();
+                self.request_steam_link_for_selected();
             }
             backend::Event::DownloadStarted { app_id } => {
                 self.show_snack(format!("Download started: {}", self.game_title(app_id)), None);
@@ -717,6 +762,9 @@ impl App {
             backend::Event::Uninstalled { app_id } => {
                 self.show_snack(format!("{} removed", self.game_title(app_id)), None);
             }
+            backend::Event::UninstallFailed { app_id, message } => {
+                self.show_snack(format!("{}: {message}", self.game_title(app_id)), None);
+            }
             backend::Event::Launched { app_id } => {
                 self.show_snack(format!("{} started · have fun!", self.game_title(app_id)), None);
             }
@@ -725,6 +773,14 @@ impl App {
             }
             backend::Event::Stopped { app_id } => {
                 self.show_snack(format!("{} stopped", self.game_title(app_id)), None);
+            }
+            backend::Event::SteamLink { app_id, steamworks } => self.library.set_steamworks(app_id, steamworks),
+            backend::Event::SteamLaunch { app_id, failed } => {
+                let title = self.game_title(app_id);
+                match failed {
+                    Some(message) => self.show_snack(format!("{title}: {message}"), None),
+                    None => self.show_snack(format!("Steam is opening {title}…"), None),
+                }
             }
             backend::Event::InstallDirChanged => {
                 self.show_snack("Install folder updated", None);
@@ -759,6 +815,36 @@ impl App {
                 self.show_snack(format!("Could not change the Windows startup entry: {message}"), None);
             }
             backend::Event::Cloud(snapshot) => self.cloud.apply(snapshot),
+            backend::Event::Achievements(snapshot) => self.achievements.apply(snapshot),
+            backend::Event::AchievementSet { app_id, internal_name, unlocked, failed } => {
+                self.achievements.clear_saving(app_id, &internal_name);
+                match failed {
+                    Some(message) => self.show_snack(format!("Could not save the achievement: {message}"), None),
+                    None => {
+                        let name = self
+                            .achievements
+                            .get(app_id)
+                            .and_then(|snapshot| {
+                                snapshot
+                                    .achievements
+                                    .iter()
+                                    .find(|achievement| achievement.internal_name == internal_name)
+                                    .map(|achievement| achievement.name.clone())
+                            })
+                            .unwrap_or_default();
+                        let label = if name.is_empty() {
+                            "Achievement".to_string()
+                        } else {
+                            format!("“{name}”")
+                        };
+                        if unlocked {
+                            self.show_snack(format!("{label} unlocked · saved to Steam"), None);
+                        } else {
+                            self.show_snack(format!("{label} locked · saved to Steam"), None);
+                        }
+                    }
+                }
+            }
             backend::Event::SignedOut => self.apply_signed_out(),
         }
     }
@@ -777,6 +863,23 @@ impl App {
         }
     }
 
+    /// Ask the backend whether the selected installed game ships the Steam
+    /// client library, so the detail pane can offer "Launch via Steam".
+    fn request_steam_link_for_selected(&mut self) {
+        let Some(game) = self.library.selected() else {
+            return;
+        };
+        if !matches!(game.status, InstallStatus::Installed { .. }) {
+            // Check again once the game is installed.
+            self.steam_link_checked = None;
+            return;
+        }
+        if self.steam_link_checked != Some(game.app_id) {
+            self.steam_link_checked = Some(game.app_id);
+            self.backend.send(Command::SteamLinkCheck { app_id: game.app_id });
+        }
+    }
+
     fn game_title(&self, id: AppId) -> String {
         self.library.game(id).map(|g| g.name.clone()).unwrap_or_default()
     }
@@ -787,9 +890,13 @@ impl App {
         let persona = self.account.as_ref().map(|a| a.persona_name.clone()).unwrap_or_default();
         self.remember_me = false;
         self.details_for = None;
+        self.ach_requested = None;
+        self.steam_link_checked = None;
         self.account = None;
         self.friends.reset();
         self.cloud.reset();
+        self.achievements.reset();
+        self.library.clear_steamworks();
         self.presence = Presence::Online;
         self.dialog = None;
         self.snack = None;
@@ -815,7 +922,13 @@ impl App {
             library::Message::GameSelected(id) => {
                 self.library.update(library::Message::GameSelected(id));
                 self.request_details_for_selected();
+                self.request_achievements_for_selected();
+                self.request_steam_link_for_selected();
             }
+            library::Message::LaunchViaSteam(id) => {
+                self.backend.send(Command::LaunchViaSteam { app_id: id });
+            }
+            library::Message::Achievements(msg) => self.handle_achievements(msg),
             other => self.library.update(other),
         }
     }
@@ -833,6 +946,10 @@ impl App {
                 self.open_dialog(DialogKind::Install(id));
             }
             InstallStatus::Installed { .. } => self.backend.send(Command::Launch { app_id: id }),
+            InstallStatus::Verifying { .. } => {
+                self.props_tab = PropsTab::Files;
+                self.open_dialog(DialogKind::Properties(id));
+            }
             InstallStatus::Launching => {}
         }
     }
@@ -880,6 +997,40 @@ impl App {
                 }
             }
             cloud::Message::OpenFolder(path) => open_folder(&path),
+        }
+    }
+
+    /// Ask the backend for the achievements of the selected game (once per
+    /// game), so the library can show the most recent unlocks.
+    fn request_achievements_for_selected(&mut self) {
+        let Some(game) = self.library.selected() else {
+            return;
+        };
+        if self.ach_requested != Some(game.app_id) {
+            self.ach_requested = Some(game.app_id);
+            self.backend.send(Command::AchievementsLoad { app_id: game.app_id });
+        }
+    }
+
+    fn handle_achievements(&mut self, msg: achievements::Message) {
+        match msg {
+            achievements::Message::FilterChanged(filter) => self.achievements.filter = filter,
+            achievements::Message::Refresh(app_id) => {
+                self.backend.send(Command::AchievementsLoad { app_id });
+            }
+            achievements::Message::Toggle { app_id, internal_name, unlocked } => {
+                self.achievements.saving = Some((app_id, internal_name.clone()));
+                self.backend.send(Command::AchievementSet { app_id, internal_name, unlocked });
+            }
+            achievements::Message::OpenAll(app_id) => {
+                self.props_tab = PropsTab::Achievements;
+                self.achievements.filter = achievements::Filter::All;
+                if let Some(game) = self.library.game(app_id) {
+                    self.launch_input = game.launch_options.clone();
+                }
+                self.open_dialog(DialogKind::Properties(app_id));
+                self.backend.send(Command::AchievementsLoad { app_id });
+            }
         }
     }
 
@@ -1156,7 +1307,10 @@ impl App {
 
     fn nav_content(&self, account: &Account, nav: NavDestination, tokens: Tokens, now: Instant) -> Element<'_, Message> {
         match nav {
-            NavDestination::Library => self.library.view(tokens, now).map(Message::Library),
+            NavDestination::Library => self
+                .library
+                .view(tokens, now, &self.achievements)
+                .map(Message::Library),
             NavDestination::Friends => friends::view(&self.friends, tokens).map(Message::Friends),
             NavDestination::Downloads => downloads::view(&self.library, tokens).map(Message::Downloads),
             NavDestination::Settings => {
@@ -1537,12 +1691,15 @@ impl App {
                 let Some(game) = self.library.game(*id) else {
                     return theme::space(Length::Shrink, Length::Shrink).into();
                 };
-                let installed = game.status.is_installed_or_better();
-                let busy = self.library.active_download().is_some();
+                let can_uninstall = game.status.is_installed_or_better();
+                let installed = can_uninstall || game.status.is_verifying();
+                let busy = self.library.active_download().is_some() || self.library.verifying().is_some();
                 let status_text = game_tile::status_label(&game.status);
                 let path = match &game.status {
                     InstallStatus::Installed { install_dir, .. } => install_dir.display().to_string(),
-                    InstallStatus::Installing { .. } | InstallStatus::Paused { .. } => self.install_dir.clone(),
+                    InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Paused { .. } => {
+                        self.install_dir.clone()
+                    }
                     _ => "—".to_string(),
                 };
 
@@ -1582,18 +1739,22 @@ impl App {
                     PropsTab::General => self.properties_general(game, status_text, path.clone(), tokens),
                     PropsTab::Files => self.properties_files(*id, game, &path, installed, busy, tokens),
                     PropsTab::Cloud => cloud::view(&self.cloud, game, tokens).map(Message::Cloud),
+                    PropsTab::Achievements => achievements::view(&self.achievements, game, tokens).map(Message::Achievements),
                 };
+                // The achievements list gets more room so several rows show
+                // at once; the other tabs keep their compact height.
+                let body_height = if self.props_tab == PropsTab::Achievements { 340.0 } else { 300.0 };
                 let body_scroll = scrollable(
                     container(tab_body)
                         .width(Length::Fill)
                         .padding(theme::padding4(4.0, 4.0, 8.0, 0.0)),
                 )
                 .width(Length::Fill)
-                .height(Length::Fixed(300.0))
+                .height(Length::Fixed(body_height))
                 .style(theme::scrollable_style);
 
                 let mut action_children: Vec<Element<'_, Message>> = Vec::new();
-                if installed {
+                if can_uninstall {
                     action_children.push(error_text_button("Uninstall", Message::UninstallAsk(*id)).into());
                 }
                 action_children.push(theme::space(Length::Fill, Length::Shrink).into());
@@ -1741,7 +1902,11 @@ impl App {
         .disabled(!has_folder)
         .style(theme::button_style::tonal(tokens));
 
-        let verify_enabled = installed && !busy;
+        let checking = match &game.status {
+            InstallStatus::Verifying { progress } => Some(progress),
+            _ => None,
+        };
+        let verify_enabled = installed && !busy && checking.is_none();
         let verify_ink = if verify_enabled { tokens.on_secondary_container() } else { theme::OUTLINE };
         let verify = AnimatedButton::new(
             row![icon(icons::CHECK, 16.0, move |_| verify_ink), text("Verify files").size(13)]
@@ -1754,13 +1919,73 @@ impl App {
         .disabled(!verify_enabled)
         .style(theme::button_style::tonal(tokens));
 
+        let action_button: Element<'_, Message> = if checking.is_some() {
+            AnimatedButton::new(
+                row![icon(icons::CLOSE, 16.0, |_| theme::ERROR), text("Cancel check").size(13)]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+            )
+            .padding(theme::padding4(8.0, 16.0, 8.0, 14.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::VerifyCancel(id))
+            .style(theme::button_style::outlined_danger)
+            .into()
+        } else {
+            verify.into()
+        };
+
         let note = if installed {
             "Verify files checks every game file and downloads broken or missing files again. Your saves and settings stay."
         } else {
             "Verify files works for installed games only."
         };
-        let tools = column![
-            row![open_folder_button, verify].spacing(8).align_y(Alignment::Center),
+
+        let mut tool_children: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(progress) = checking {
+            let pct = progress.percent_floor();
+            let line = if progress.bytes_total == 0 {
+                "Asking Steam for the file list…".to_string()
+            } else {
+                format!(
+                    "{} of {} checked",
+                    fmt_bytes_mb(progress.bytes_done),
+                    fmt_bytes_mb(progress.bytes_total)
+                )
+            };
+            let pct_text = format!("{pct}%");
+            let pct_color = tokens.primary();
+            tool_children.push(
+                container(
+                    column![
+                        row![
+                            text("Checking files")
+                                .size(13)
+                                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                            theme::space(Length::Fill, Length::Shrink),
+                            text(pct_text)
+                                .size(14)
+                                .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+                                .style(move |_t: &Theme| iced::widget::text::Style { color: Some(pct_color) }),
+                        ]
+                        .align_y(Alignment::Center),
+                        progress_bar(0.0..=1.0, progress.fraction())
+                            .girth(Length::Fixed(6.0))
+                            .length(Length::Fill)
+                            .style(theme::progress_style(tokens)),
+                        text(line)
+                            .size(12)
+                            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                    ]
+                    .spacing(8),
+                )
+                .width(Length::Fill)
+                .padding(theme::padding4(12.0, 14.0, 12.0, 14.0))
+                .style(theme::surface::row)
+                .into(),
+            );
+        }
+        tool_children.push(row![open_folder_button, action_button].spacing(8).align_y(Alignment::Center).into());
+        tool_children.push(
             container(
                 text(note)
                     .size(11)
@@ -1768,10 +1993,10 @@ impl App {
                     .width(Length::Fill)
                     .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
             )
-            .padding(theme::padding4(8.0, 0.0, 2.0, 0.0)),
-        ]
-        .spacing(0)
-        .width(Length::Fill);
+            .padding(theme::padding4(8.0, 0.0, 2.0, 0.0))
+            .into(),
+        );
+        let tools = column(tool_children).spacing(10).width(Length::Fill);
 
         column![
             rows_block(rows),

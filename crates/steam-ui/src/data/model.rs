@@ -3,8 +3,9 @@
 //! `crate::data::model`) plus the number/byte formatting helpers.
 
 pub use steam_backend::{
-    Account, AppId, ChatMessage, CloudFile, CloudFileAction, CloudFileState, CloudPhase, CloudSnapshot, CompletedItem,
-    ConflictChoice, Friend, FriendPresence, FriendsSnapshot, Game, InstallStatus, LibrarySnapshot, Progress,
+    Account, Achievement, AchievementsSnapshot, AppId, ChatMessage, CloudFile, CloudFileAction, CloudFileState, CloudPhase,
+    CloudSnapshot, CompletedItem, ConflictChoice, Friend, FriendPresence, FriendsSnapshot, Game, InstallStatus,
+    LibrarySnapshot, Progress,
 };
 
 use steam_backend::bytes_as_mb;

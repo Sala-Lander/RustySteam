@@ -1,30 +1,140 @@
 # RustySteam
 
-A fully native Steam client written in Rust. No CEF, no Electron, no embedded browser, and no dependency on the official Steam client running in the background. Backend and UI are pure Rust.
+RustySteam is a free Steam client for Windows. It is written in Rust and it is one native app. There is no browser engine inside, and the official Steam client does not need to run.
 
-Target platform: Windows. UI framework: [iced](https://iced.rs).
+> **Status: work in progress.** RustySteam is not ready for daily use. Many things work, but some games and some Steam features do not. Use it at your own risk.
 
-## Roadmap
+RustySteam is not made by Valve and has no link to Valve. Steam is a trademark of Valve Corporation.
 
-- [x] **1 - Protocol types** (`steam-protos`): vendored Steam .proto files, prost-build, `protoc` supplied by `protobuf-src` (needs cmake + C/C++ toolchain on first build).
-- [x] **2 - Crypto and CM connection** (`steam-crypto`, `steam-cm`): RSA key exchange, AES channel cipher, CM discovery, WebSocket gateway with plain-TCP fallback.
-- [x] **3 - Authentication** (`steam-auth`, `steam-session`): password encryption, Steam Guard, token polling, real `CMsgClientLogon`.
-- [x] **4 - Content system** (`steam-vdf`, `steam-content`): CDN discovery, manifest and chunk download, decrypt, decompress, verify.
-- [x] **5 - Install** (`steam-install`): file assembly, resume, delta updates, `.acf` app manifest.
-- [x] **6 - Launch** (`steam-launch`): parse `config.launch`, pick the Windows entry, build and spawn the process.
-- [ ] **7 - Native UI** with iced: login, library, install, and launch in a desktop window.
-- [ ] **8 - Full parity**: library, cloud saves, friends/chat, etc. (my addition, not from your original plan).
+## What can it do?
 
-## Current status
+### Sign in
+- Sign in with your Steam account name and password.
+- Steam Guard is supported: a code from the app or e-mail, or a confirmation in the Steam mobile app.
+- **Remember me** saves your login on this PC, so you do not have to type your password and code again next time.
+- The saved login is a token, not your password. Windows encrypts it for your Windows user account. **Sign out** removes it.
 
-Quick smoke tests only: `cargo run -p steam-cli`. It logs in, lists packages, fetches PICS, installs a depot, and launches a game.
+### Library
+- Shows the games on your account, with cover art, size, playtime and the date you last played.
+- Search, filter and sort your games.
+- Also shows the games that the official Steam client installed on this PC.
+- Gives every game a page with the store info: developer, genre and description.
 
-The default app is Helltaker (1289310): free, single-player, about 65 MB, no anti-cheat, and it runs without the Steam client. Install depot 1289311 (Windows 64-bit) and 1289315 (tiny local depot) - type `1289311,1289315` at the depot prompt, several ids separated by commas are installed one after the other into the same folder. 1289313 is the 32-bit build (do not mix it with 1289311); 1289312 is macOS and 1289314 is Linux.
+### Install and download
+- Downloads games from the Steam download servers.
+- You can pick the install folder. The default is `Downloads\Games`.
+- Queue: one game downloads at a time. You can move a queued game up or down.
+- Pause, resume or cancel a download. A paused download continues where it stopped.
+- Speed limit in Settings.
+- **Check files**: finds broken or missing files and downloads them again.
 
-Yes/no prompts accept `j`, `ja`, `y` and `yes` (empty answer picks the shown default).
+### Play
+- Starts a game from the library, and stops it again from RustySteam.
+- Extra launch options per game (Properties > General).
+- **Launch via Steam**: for games that use the Steam library (`steam_api64.dll` or `steam_api.dll`). RustySteam asks the official Steam client on this PC to start the game. Use this for online play, invites, the Steam overlay and anti-cheat. It works only when the official Steam client is installed and has its own copy of the game.
 
-After a successful login the CLI saves the login to `%APPDATA%\RustySteam\session.json` (refresh token + guard data, plain text - treat it like a password). The next run can then log on without a password or Steam Guard code (`steam_auth::save_session` / `load_session` / `remove_session`). The file is only removed when Steam itself rejects the token; a network error keeps it. Before installing a depot the CLI opens a fresh connection and logs on again, because Steam drops a websocket that stays silent while the user types at the prompts.
+### Cloud saves
+- Shows the Steam Cloud files of a game and says what a sync will change.
+- Syncs saves up to the cloud or down to your PC, or syncs one file.
+- Lets you pick which copy wins when a file changed on both sides.
+- Downloads newer cloud saves before a game starts.
 
-`EResult 5` from `BeginAuthSessionViaCredentials` means Steam rejected the account name/password pair: use the account name (not the email address) and type the password again.
+### Achievements
+- Shows the achievements of a game, with icons, names and descriptions.
+- Shows the latest unlocked achievements on the game page in the library.
+- Lets you unlock or lock an achievement. RustySteam then saves it to your Steam account.
 
-`EResult 15` (AccessDenied) while fetching a depot key means the account has no license for that app. Free games must be added to the Steam library once (on the store page, with the same account) before a depot key is handed out.
+### Friends and chat
+- Friends list, with who is online and which game they play.
+- Opens a chat, loads recent messages and sends new messages.
+- Shows a counter for unread messages.
+
+### Settings and window
+- Dark Material Design look, with a choice of accent color.
+- **Minimize to tray**: the close button hides the app in the tray. Click the tray icon to open it again.
+- **Start with Windows**: RustySteam opens when you sign in to Windows.
+- **Clear cache**: removes saved cover art, game info and icons. They come back when needed.
+
+## What does not work (yet)
+
+- Only Windows is supported. The code compiles on other systems for development, but the app is made for Windows.
+- There is no store, no community pages, no friend profiles and no screenshots.
+- There is no voice chat and no group chat.
+- Games with strong anti-cheat or online features usually do not work with the Play button of RustySteam. Use **Launch via Steam** or the official Steam client for those games.
+- Not every game has been tested. Some games may fail to download or start.
+- There is no installer or release yet. You have to build the app from source.
+- RustySteam is a third-party client, and Steam can see that you use it. Use it at your own risk.
+
+## Build from source (Windows)
+
+You need:
+- Windows 10 or 11, 64-bit
+- Rust with `rustup` (stable)
+- Visual Studio C++ Build Tools, with "Desktop development with C++"
+- CMake (only the first build needs it, to make `protoc`)
+
+Build and start:
+
+```powershell
+cargo build --release -p steam-ui
+.\target\release\steam-ui.exe
+```
+
+The first build takes several minutes. Later builds are fast. The Steam `.proto` files are compiled during the build, and `protoc` comes from `protobuf-src`, so you do not need to install Steam's tools.
+
+## Project status
+
+RustySteam is a hobby project. It grows step by step:
+
+- [x] Steam protocol messages
+- [x] Crypto and connection to the Steam servers
+- [x] Sign in with password and Steam Guard
+- [x] Download content: servers, depot manifests, chunks, decrypt and verify
+- [x] Install to disk, resume, updates and `.acf` manifest
+- [x] Start a game
+- [x] Desktop app with iced: login, library, downloads, settings, tray
+- [x] Friends and chat
+- [x] Cloud saves
+- [x] Achievements
+- [ ] Full parity with the Steam client: some parts are done, most are not
+
+## Where RustySteam keeps files
+
+| File or folder | What is in it |
+| --- | --- |
+| `Downloads\Games` (default) | Games that RustySteam installed |
+| `%LOCALAPPDATA%\RustySteam\settings.json` | Settings: tray, startup and launch options |
+| `%LOCALAPPDATA%\RustySteam\art`, `details`, `achievements` | Cache: cover art, game info and icons |
+| `%LOCALAPPDATA%\RustySteam\cloud` | Cloud save sync records |
+| `%APPDATA%\RustySteam\ui_session.bin` | Saved login token, encrypted by Windows |
+
+## For developers
+
+The project is a Cargo workspace. The UI never talks to Steam directly: it sends commands to `steam-backend` and receives events back.
+
+| Crate | What it does |
+| --- | --- |
+| `steam-protos` | Steam `.proto` files and the generated Rust types |
+| `steam-crypto` | RSA key exchange, AES channel crypto and the universe key |
+| `steam-cm` | Connection to the Steam CM servers: discovery, WebSocket, framing |
+| `steam-auth` | Password encryption, Steam Guard, login tokens |
+| `steam-session` | One signed-in Steam session |
+| `steam-vdf` | Valve's VDF / KeyValues format, text and binary |
+| `steam-content` | Content servers, depot manifests, chunks, decompress and verify |
+| `steam-install` | Write game files to disk, resume, verify, `.acf` manifests |
+| `steam-launch` | Read the launch config of a game and start the process |
+| `steam-backend` | Does the real work for the app: login, library, installs, launch, friends, cloud, achievements |
+| `steam-ui` | The desktop app (iced 0.14) |
+| `steam-cli` | Small command-line test tool for developers |
+
+Run the tests with:
+
+```powershell
+cargo test
+```
+
+The CLI (`cargo run -p steam-cli`) is a developer tool. It saves its login as plain text in `%APPDATA%\RustySteam\session.json`. Treat that file like a password. The desktop app uses the encrypted `ui_session.bin` instead.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,3 +1,4 @@
+pub mod achievements;
 pub mod cloud;
 pub mod downloads;
 pub mod friends;

@@ -41,6 +41,8 @@ pub enum InstallStatus {
     /// Queued behind another download.
     Queued,
     Installing { progress: Progress },
+    /// Checking the installed files; broken files are downloaded again.
+    Verifying { progress: Progress },
     /// Download paused by the user (keeps its progress; the wave freezes).
     Paused { progress: Progress },
     Installed { install_dir: PathBuf, size_on_disk_bytes: u64 },
@@ -56,6 +58,10 @@ impl InstallStatus {
 
     pub fn is_downloading(&self) -> bool {
         matches!(self, InstallStatus::Installing { .. } | InstallStatus::Paused { .. })
+    }
+
+    pub fn is_verifying(&self) -> bool {
+        matches!(self, InstallStatus::Verifying { .. })
     }
 }
 
@@ -453,5 +459,70 @@ impl CloudSnapshot {
 
     pub fn pending(&self) -> usize {
         self.files.iter().filter(|file| !matches!(file.state, CloudFileState::Synced)).count()
+    }
+}
+
+// -- achievements ------------------------------------------------------------
+
+/// One achievement of a game, with the account's unlock state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Achievement {
+    /// Steam's API name, e.g. `ACH_WIN_ONE_GAME`.
+    pub internal_name: String,
+    /// Name shown to the user (localized by Steam when available).
+    pub name: String,
+    /// Short description shown under the name; empty when Steam has none.
+    pub description: String,
+    /// Steam hides the details until the achievement is unlocked.
+    pub hidden: bool,
+    /// Steam no longer hands out this achievement, so it cannot be unlocked.
+    pub archived: bool,
+    pub group_id: u32,
+    /// Share of all players that unlocked it (0..100), when Steam sent it.
+    pub global_percent: Option<f32>,
+    pub unlocked: bool,
+    /// Unix time of the unlock, 0 when locked or unknown.
+    pub unlock_time: u64,
+    /// Local cached icon file (unlocked look), when downloaded.
+    pub icon_path: Option<String>,
+    /// Local cached icon file (locked look), when downloaded.
+    pub icon_gray_path: Option<String>,
+    /// Where the two icons live on Steam's image CDN.
+    pub icon_url: Option<String>,
+    pub icon_gray_url: Option<String>,
+}
+
+/// The achievements of one game as the backend sees them now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AchievementsSnapshot {
+    pub app_id: AppId,
+    /// A fresh list is being read from Steam right now.
+    pub loading: bool,
+    /// Why the last read failed; the old list (if any) stays visible.
+    pub error: Option<String>,
+    pub achievements: Vec<Achievement>,
+    /// Unix time of the last successful read, 0 when never read.
+    pub updated_unix: u64,
+}
+
+impl AchievementsSnapshot {
+    pub fn total(&self) -> usize {
+        self.achievements.len()
+    }
+
+    pub fn unlocked(&self) -> usize {
+        self.achievements.iter().filter(|achievement| achievement.unlocked).count()
+    }
+
+    /// Unlocked achievements, newest unlock first.
+    pub fn recent(&self, limit: usize) -> Vec<&Achievement> {
+        let mut list: Vec<&Achievement> = self.achievements.iter().filter(|achievement| achievement.unlocked).collect();
+        list.sort_by(|a, b| {
+            b.unlock_time
+                .cmp(&a.unlock_time)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list.truncate(limit);
+        list
     }
 }

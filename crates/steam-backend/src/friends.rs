@@ -137,16 +137,19 @@ impl SocialState {
             }
             let relationship = entry.efriendrelationship.unwrap_or(0);
             if relationship == RELATIONSHIP_FRIEND {
-                if let std::collections::btree_map::Entry::Vacant(entry) = self.friends.entry(id) {
-                    entry.insert(Friend {
-                        steam_id: id,
-                        account_id: account_id_from_steam_id(id),
-                        name: format!("Steam user {}", account_id_from_steam_id(id)),
-                        presence: FriendPresence::Offline,
-                        game_name: String::new(),
-                        playing_app: None,
-                        last_seen_unix: 0,
-                    });
+                if !self.friends.contains_key(&id) {
+                    self.friends.insert(
+                        id,
+                        Friend {
+                            steam_id: id,
+                            account_id: account_id_from_steam_id(id),
+                            name: format!("Steam user {}", account_id_from_steam_id(id)),
+                            presence: FriendPresence::Offline,
+                            game_name: String::new(),
+                            playing_app: None,
+                            last_seen_unix: 0,
+                        },
+                    );
                     changed = true;
                 }
             } else if self.friends.remove(&id).is_some() {

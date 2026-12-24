@@ -55,6 +55,16 @@ pub fn details_cache_dir() -> PathBuf {
         .unwrap_or_else(|| art_cache_dir().join("details"))
 }
 
+/// Cache folder for achievement icons:
+/// `%LOCALAPPDATA%\RustySteam\achievements` on Windows,
+/// `~/.cache/RustySteam/achievements` elsewhere.
+pub fn achievement_icon_dir() -> PathBuf {
+    art_cache_dir()
+        .parent()
+        .map(|parent| parent.join("achievements"))
+        .unwrap_or_else(|| art_cache_dir().join("achievements"))
+}
+
 /// Folder with the cloud-save sync state (last synced file hashes), one
 /// JSON file per account and game: `%LOCALAPPDATA%\RustySteam\cloud`.
 pub fn cloud_state_dir() -> PathBuf {

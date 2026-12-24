@@ -26,7 +26,8 @@ impl ArtCache {
         Self::default()
     }
 
-    fn file(&self, path: &str) -> image::Handle {
+    /// Cached handle for any local image file (achievement icons too).
+    pub fn file(&self, path: &str) -> image::Handle {
         if let Some(handle) = self.files.borrow().get(path) {
             return handle.clone();
         }
