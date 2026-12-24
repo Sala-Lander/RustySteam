@@ -31,6 +31,18 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Wishlist: add or remove games with the heart on cards and game pages, see the wishlist with the **Wishlist** button, and load it from your Steam account.
 - **Buy on Steam** and **Open in Browser** open the game page in your default browser. Payment stays in the browser; RustySteam does not handle payments.
 - Store images are cached in memory and on disk.
+- The wishlist loads 24 games at a time; **Show more** adds the next 24.
+
+### Steam Workshop
+- Workshop tab in the sidebar for the game selected in your library, plus a **Workshop** button on each game page.
+- Browse the Workshop of a game by Popular, Most subscribed or Newest, search it, and load more pages.
+- **Subscribe** and **Unsubscribe** work on your real Steam account. The **Subscribed** list shows the items you follow for that game.
+- **Download** puts the files of an item in `workshop/content/<app>/<item>` in the library folder of the game, next to the game folder (for a game from a Steam library: `steamapps/workshop/content/<app>/<item>`). Workshop downloads use the same download servers, depot key and manifest as game installs: the item's manifest comes from the game's Workshop depot (`depots.workshopdepot`, or the app id when the game has none).
+- Old single-file items download from their Steam URL.
+- **Update** appears when Steam has a newer manifest of an item. **Download** builds the new version next to the old one and replaces it when it is complete.
+- Each download shows progress and can be cancelled. One Workshop item downloads at a time.
+- Installed items are listed in the **Installed** view and recorded in `workshop/appworkshop_<app>.acf` in Valve's format. Entries of the official Steam client are kept. **Remove** deletes the files and the record entry.
+- The game must be fully installed (with RustySteam or the Steam client) before you can download Workshop items for it.
 
 ### Install and download
 - Downloads games from the Steam download servers.
@@ -81,6 +93,7 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Updates are not automatic. RustySteam checks for updates when you sign in, and you start an update with the Update button.
 - An update cannot be paused. You can stop it, and then start it again to finish it.
 - There is no installer or release yet. You have to build the app from source.
+- Workshop collections, voting and comments are not supported. A Workshop download cannot be paused; you can cancel it and start it again (it continues with the files already on disk).
 - RustySteam is a third-party client, and Steam can see that you use it. Use it at your own risk.
 
 ## Build from source (Windows)
@@ -115,6 +128,7 @@ RustySteam is a hobby project. It grows step by step:
 - [x] Cloud saves
 - [x] Achievements
 - [x] Native Steam Store: search, game pages, news, reviews, free games, product keys and wishlist
+- [x] Steam Workshop: browse, search, subscribe, download, update and remove items per game
 - [ ] Full parity with the Steam client: some parts are done, most are not
 
 ## Where RustySteam keeps files
@@ -122,6 +136,8 @@ RustySteam is a hobby project. It grows step by step:
 | File or folder | What is in it |
 | --- | --- |
 | `Downloads\Games` (default) | Games that RustySteam installed |
+| `Downloads\Games\workshop\content\<app>\<item>` | Files of installed Workshop items |
+| `Downloads\Games\workshop\appworkshop_<app>.acf` | Workshop record of installed items |
 | `%LOCALAPPDATA%\RustySteam\settings.json` | Settings: tray, startup and launch options |
 | `%LOCALAPPDATA%\RustySteam\art`, `details`, `achievements` | Cache: cover art, game info and icons |
 | `%LOCALAPPDATA%\RustySteam\cloud` | Cloud save sync records |
@@ -144,7 +160,8 @@ The project is a Cargo workspace. The UI never talks to Steam directly: it sends
 | `steam-install` | Write game files to disk, resume, verify, `.acf` manifests |
 | `steam-launch` | Read the launch config of a game and start the process |
 | `steam-store` | Store HTTP endpoints, image cache, news, reviews, wishlist, free licences and product keys |
-| `steam-backend` | Does the real work for the app: login, library, installs, launch, friends, cloud, achievements, Store |
+| `steam-workshop` | Workshop items over the PublishedFile service, the local Workshop layout and `appworkshop_<app>.acf`, item downloads |
+| `steam-backend` | Does the real work for the app: login, library, installs, launch, friends, cloud, achievements, Store, Workshop |
 | `steam-ui` | The desktop app (iced 0.14) |
 | `steam-cli` | Small command-line test tool for developers |
 
