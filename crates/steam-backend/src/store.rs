@@ -1,0 +1,186 @@
+//! Background jobs for the native Store: public HTTP calls and CM calls
+//! (wishlist, free licences, product keys) using `steam-store`.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use steam_session::{LoggedOnSession, RawMessage, SessionError};
+use steam_store::{
+    self, StoreEvent, StoreListing, StoreWishlist,
+};
+
+use crate::library;
+
+/// One Store HTTP job. These do not need the Steam session.
+pub enum StoreHttpJob {
+    Featured,
+    Search(String),
+    Details(u32),
+    News(u32),
+    Reviews(u32),
+    Image(String),
+}
+
+pub type StoreFuture = Pin<Box<dyn Future<Output = StoreEvent> + Send>>;
+
+/// Run one HTTP job and turn its result into a [`StoreEvent`].
+pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
+    match job {
+        StoreHttpJob::Featured => StoreEvent::Featured(steam_store::fetch_featured().await),
+        StoreHttpJob::Search(query) => {
+            let result = steam_store::fetch_search(&query).await;
+            StoreEvent::Search { query, result }
+        }
+        StoreHttpJob::Details(app_id) => {
+            let result = steam_store::fetch_details(app_id).await;
+            StoreEvent::Details { app_id, result }
+        }
+        StoreHttpJob::News(app_id) => {
+            let result = steam_store::fetch_news(app_id).await;
+            StoreEvent::News { app_id, result }
+        }
+        StoreHttpJob::Reviews(app_id) => {
+            let result = steam_store::fetch_reviews(app_id).await;
+            StoreEvent::Reviews { app_id, result }
+        }
+        StoreHttpJob::Image(url) => {
+            let path = match steam_store::fetch_image(&url).await {
+                Ok(path) => path.to_str().map(|text| text.to_string()),
+                Err(_) => None,
+            };
+            StoreEvent::Image { url, path }
+        }
+    }
+}
+
+/// One Store job that uses the CM session.
+#[derive(Debug, Clone)]
+pub enum StoreCmJob {
+    WishlistLoad,
+    WishlistAdd(u32),
+    WishlistRemove(u32),
+    ClaimFree(u32),
+    RegisterKey(String),
+}
+
+/// What a CM Store job produced.
+pub enum StoreCmOutcome {
+    Wishlist(StoreWishlist),
+    WishlistAdded { app_id: u32, card: Option<StoreListing> },
+    WishlistRemoved { app_id: u32 },
+    /// A wishlist action failed. `app_id` is `None` for a full wishlist load.
+    Failed { app_id: Option<u32>, message: String },
+    FreeLicense { app_id: u32, granted: bool, failed: Option<String> },
+    RegisterKey { success: bool, message: String },
+}
+
+/// The end of one CM Store job: the session goes back to the actor, with
+/// any unsolicited pushes that arrived in the meantime.
+pub struct StoreCmEnd {
+    pub session: Option<LoggedOnSession>,
+    pub outcome: StoreCmOutcome,
+    pub pushes: Vec<RawMessage>,
+    pub dead: bool,
+}
+
+/// How many wishlist cards are loaded with names, images and prices.
+const WISHLIST_CARD_LIMIT: usize = 24;
+
+pub async fn run_cm(mut session: LoggedOnSession, steam_id: u64, job: StoreCmJob) -> StoreCmEnd {
+    let mut dead = false;
+    let outcome = match job {
+        StoreCmJob::WishlistLoad => match steam_store::fetch_wishlist(&mut session, steam_id).await {
+            Ok(ids) => {
+                let wanted: Vec<u32> = ids.iter().copied().take(WISHLIST_CARD_LIMIT).collect();
+                let cards = match steam_store::fetch_listings(&wanted).await {
+                    Ok(cards) => cards,
+                    Err(_) => Vec::new(),
+                };
+                StoreCmOutcome::Wishlist(StoreWishlist {
+                    app_ids: ids,
+                    cards,
+                    error: None,
+                })
+            }
+            Err(error) => {
+                dead = library::session_dead(&error);
+                StoreCmOutcome::Failed {
+                    app_id: None,
+                    message: session_message(&error),
+                }
+            }
+        },
+        StoreCmJob::WishlistAdd(app_id) => match steam_store::add_to_wishlist(&mut session, app_id).await {
+            Ok(()) => {
+                let card = match steam_store::fetch_details(app_id).await {
+                    Ok(details) => Some(details.listing()),
+                    Err(_) => None,
+                };
+                StoreCmOutcome::WishlistAdded { app_id, card }
+            }
+            Err(error) => {
+                dead = library::session_dead(&error);
+                StoreCmOutcome::Failed {
+                    app_id: Some(app_id),
+                    message: session_message(&error),
+                }
+            }
+        },
+        StoreCmJob::WishlistRemove(app_id) => match steam_store::remove_from_wishlist(&mut session, app_id).await {
+            Ok(()) => StoreCmOutcome::WishlistRemoved { app_id },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                StoreCmOutcome::Failed {
+                    app_id: Some(app_id),
+                    message: session_message(&error),
+                }
+            }
+        },
+        StoreCmJob::ClaimFree(app_id) => match steam_store::request_free_license(&mut session, app_id).await {
+            Ok(result) => StoreCmOutcome::FreeLicense {
+                app_id,
+                granted: result.granted,
+                failed: result.error,
+            },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                StoreCmOutcome::FreeLicense {
+                    app_id,
+                    granted: false,
+                    failed: Some(session_message(&error)),
+                }
+            }
+        },
+        StoreCmJob::RegisterKey(key) => match steam_store::register_key(&mut session, &key).await {
+            Ok(result) => StoreCmOutcome::RegisterKey {
+                success: result.success,
+                message: result.message,
+            },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                StoreCmOutcome::RegisterKey {
+                    success: false,
+                    message: session_message(&error),
+                }
+            }
+        },
+    };
+    let pushes = session.take_unsolicited();
+    StoreCmEnd {
+        session: if dead { None } else { Some(session) },
+        outcome,
+        pushes,
+        dead,
+    }
+}
+
+fn session_message(error: &SessionError) -> String {
+    match error {
+        SessionError::ServiceMethodFailed { eresult, .. } => {
+            format!("Steam refused the request: {} (EResult {eresult}).", steam_store::eresult_text(*eresult))
+        }
+        SessionError::Timeout => "Steam did not answer in time. Try again.".to_string(),
+        SessionError::UnexpectedReply { .. } => "Steam sent an unexpected answer. Try again.".to_string(),
+        _ => "Connection to Steam was lost. Try again.".to_string(),
+    }
+}

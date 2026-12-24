@@ -53,6 +53,7 @@ pub fn status_label(status: &InstallStatus) -> String {
         InstallStatus::Queued => "Queued".into(),
         InstallStatus::Installing { progress } => format!("Downloading · {}%", progress.percent_floor()),
         InstallStatus::Verifying { progress } => format!("Checking files · {}%", progress.percent_floor()),
+        InstallStatus::Updating { progress } => format!("Updating · {}%", progress.percent_floor()),
         InstallStatus::Paused { progress } => format!("Paused · {}%", progress.percent_floor()),
         InstallStatus::Installed { .. } => "Installed".into(),
         InstallStatus::Launching => "Starting…".into(),
@@ -67,7 +68,9 @@ pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element
     let (role, dot_color, text_color): (theme::Role, Color, Option<Color>) = match status {
         InstallStatus::NotInstalled => (theme::Role::Neutral, theme::OUTLINE, None),
         InstallStatus::Queued => (theme::Role::Neutral, theme::WARNING, None),
-        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } => (theme::Role::Accent, tokens.primary(), None),
+        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Updating { .. } => {
+            (theme::Role::Accent, tokens.primary(), None)
+        }
         InstallStatus::Paused { .. } => (theme::Role::Warning, theme::WARNING, None),
         InstallStatus::Installed { .. } => (theme::Role::Neutral, theme::SUCCESS, None),
         InstallStatus::Launching => (theme::Role::Accent, tokens.primary(), None),
@@ -90,7 +93,7 @@ pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> El
     let (dot_color, fg) = match status {
         InstallStatus::Installed { .. } => (theme::SUCCESS, Color::from_rgb(1.0, 1.0, 1.0)),
         InstallStatus::Running => (theme::SUCCESS, theme::hex(0xb9f5c2)),
-        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Launching => {
+        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Updating { .. } | InstallStatus::Launching => {
             (tokens.primary(), theme::hex(0xcfe4ff))
         }
         InstallStatus::Paused { .. } => (theme::WARNING, theme::hex(0xffe0a8)),
@@ -122,6 +125,7 @@ pub fn library_row<'a, M: Clone + 'a>(
     game: &Game,
     selected: bool,
     paused: bool,
+    has_update: bool,
     now_secs: f32,
     tokens: Tokens,
     on_select: M,
@@ -133,12 +137,18 @@ pub fn library_row<'a, M: Clone + 'a>(
         InstallStatus::Verifying { progress } => {
             (format!("Checking files · {}%", progress.percent_floor()), theme::OUTLINE, true)
         }
+        InstallStatus::Updating { progress } => {
+            (format!("Updating · {}%", progress.percent_floor()), theme::OUTLINE, true)
+        }
         InstallStatus::Paused { progress } => {
             (format!("Paused · {}%", progress.percent_floor()), theme::WARNING, false)
         }
         InstallStatus::Queued => ("Queued".to_string(), theme::WARNING, false),
         InstallStatus::Launching => ("Starting…".to_string(), theme::OUTLINE, true),
         InstallStatus::Running => ("Running".to_string(), theme::SUCCESS, true),
+        InstallStatus::Installed { .. } if has_update => {
+            (format!("Update available · {}", game.size_label), tokens.primary(), true)
+        }
         InstallStatus::Installed { .. } => {
             (format!("Installed · {}", game.size_label), theme::SUCCESS, false)
         }
@@ -149,7 +159,10 @@ pub fn library_row<'a, M: Clone + 'a>(
 
     let trailing: Element<'a, M> = match &game.status {
         InstallStatus::Running => icon(icons::PLAY, 15.0, |_| theme::SUCCESS).into(),
-        InstallStatus::Installing { progress } | InstallStatus::Verifying { progress } | InstallStatus::Paused { progress } => {
+        InstallStatus::Installing { progress }
+        | InstallStatus::Verifying { progress }
+        | InstallStatus::Updating { progress }
+        | InstallStatus::Paused { progress } => {
             WaveProgress::new(progress.fraction())
                 .mini()
                 .paused(paused)

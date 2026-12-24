@@ -1,0 +1,177 @@
+//! Memory + disk cache for Store images (capsules, headers, screenshots).
+//!
+//! On Windows the disk folder is `%APPDATA%\RustySteam\cache\store`.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use crate::client;
+
+/// Where Store images are cached on disk.
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let appdata = appdata.trim();
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("RustySteam").join("cache").join("store");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim();
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache").join("RustySteam").join("store");
+        }
+    }
+    std::env::temp_dir().join("RustySteam-store-cache")
+}
+
+/// Process-wide Store image cache.
+pub fn global() -> &'static ImageCache {
+    static CACHE: OnceLock<ImageCache> = OnceLock::new();
+    CACHE.get_or_init(|| ImageCache::new(default_cache_dir()))
+}
+
+pub struct ImageCache {
+    dir: PathBuf,
+    memory: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl ImageCache {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            memory: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Return the local file for `url`, downloading it once when needed.
+    pub async fn fetch(&self, url: &str) -> Result<PathBuf, String> {
+        let url = url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("Invalid image address.".to_string());
+        }
+        if let Some(hit) = self.memory.lock().ok().and_then(|map| map.get(url).cloned()) {
+            if tokio::fs::metadata(&hit).await.map(|meta| meta.len() > 0).unwrap_or(false) {
+                return Ok(hit);
+            }
+        }
+        let target = self.path_for(url);
+        if tokio::fs::metadata(&target).await.map(|meta| meta.len() > 0).unwrap_or(false) {
+            if let Ok(mut map) = self.memory.lock() {
+                map.insert(url.to_string(), target.clone());
+            }
+            return Ok(target);
+        }
+        let response = client()
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| "Could not download the image. Check your internet.".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("Image download failed (HTTP {}).", response.status().as_u16()));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| "The image download stopped early.".to_string())?;
+        if bytes.is_empty() {
+            return Err("Steam sent an empty image.".to_string());
+        }
+        tokio::fs::create_dir_all(&self.dir)
+            .await
+            .map_err(|_| "Could not open the Store cache folder.".to_string())?;
+        let part = target.with_extension("part");
+        tokio::fs::write(&part, &bytes)
+            .await
+            .map_err(|_| "Could not write the image to the Store cache.".to_string())?;
+        // Windows will not replace an existing file with rename.
+        let _ = tokio::fs::remove_file(&target).await;
+        tokio::fs::rename(&part, &target)
+            .await
+            .map_err(|_| "Could not save the image in the Store cache.".to_string())?;
+        if let Ok(mut map) = self.memory.lock() {
+            map.insert(url.to_string(), target.clone());
+        }
+        Ok(target)
+    }
+
+    /// True when the image is already on disk (no network needed).
+    pub fn cached_path(&self, url: &str) -> Option<PathBuf> {
+        let target = self.path_for(url);
+        if target.exists() {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    fn path_for(&self, url: &str) -> PathBuf {
+        let mut hasher = DefaultHasher::new();
+        url.hash(&mut hasher);
+        let hash = format!("{:016x}", hasher.finish());
+        let ext = image_extension(url);
+        self.dir.join(format!("{hash}.{ext}"))
+    }
+}
+
+fn image_extension(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "png"
+    } else if lower.ends_with(".webp") {
+        "webp"
+    } else if lower.ends_with(".gif") {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
+/// Download one image into the global cache and return its local path.
+pub async fn fetch_image(url: &str) -> Result<PathBuf, String> {
+    global().fetch(url).await
+}
+
+/// Remove every cached Store image. Returns the number of bytes freed.
+pub async fn clear() -> u64 {
+    let dir = default_cache_dir();
+    let mut freed = 0u64;
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return 0;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_file() {
+            let size = entry.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                freed += size;
+            }
+        }
+    }
+    if let Ok(mut map) = global().memory.lock() {
+        map.clear();
+    }
+    freed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_paths_use_the_image_extension() {
+        let cache = ImageCache::new(PathBuf::from("/tmp/rustysteam-store-test"));
+        let jpg = cache.path_for("https://cdn.example.com/a/b/capsule.jpg?t=123");
+        assert_eq!(jpg.extension().and_then(|e| e.to_str()), Some("jpg"));
+        let png = cache.path_for("https://cdn.example.com/a/header.PNG");
+        assert_eq!(png.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(cache.path_for("https://cdn.example.com/a/b?x=1.jpg"), cache.path_for("https://cdn.example.com/a/b?x=1.jpg"));
+    }
+}

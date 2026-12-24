@@ -69,10 +69,17 @@ impl Filter {
     fn matches(self, game: &Game) -> bool {
         match self {
             Filter::All => true,
-            Filter::Installed => game.status.is_installed_or_better() || game.status.is_verifying(),
+            Filter::Installed => {
+                game.status.is_installed_or_better()
+                    || game.status.is_verifying()
+                    || matches!(game.status, InstallStatus::Updating { .. })
+            }
             Filter::Downloading => matches!(
                 game.status,
-                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Queued
+                InstallStatus::Installing { .. }
+                    | InstallStatus::Paused { .. }
+                    | InstallStatus::Updating { .. }
+                    | InstallStatus::Queued
             ),
             Filter::NotInstalled => matches!(game.status, InstallStatus::NotInstalled),
         }
@@ -173,6 +180,8 @@ pub struct State {
     /// Installed games whose folder ships the Steam client library; the
     /// detail pane offers "Launch via Steam" for them.
     steamworks: HashSet<AppId>,
+    /// Own installed games that have a newer build on Steam.
+    updates: HashSet<AppId>,
     /// Top row offset of the library list and whether the scrollbar is held.
     list_offset: f32,
     list_drag: bool,
@@ -202,6 +211,7 @@ impl State {
             last_detail_kind: NO_KIND,
             art: art::ArtCache::new(),
             steamworks: HashSet::new(),
+            updates: HashSet::new(),
             list_offset: 0.0,
             list_drag: false,
             list_view_h: Cell::new(0.0),
@@ -261,6 +271,8 @@ impl State {
             .map(|game| game.app_id)
             .collect();
         self.steamworks.retain(|id| installed.contains(id));
+        self.updates = snapshot.updates.into_iter().collect();
+        self.updates.retain(|id| installed.contains(id));
         self.queue = snapshot.queue;
         self.completed = snapshot.completed;
         self.install_dir = snapshot.install_dir;
@@ -287,7 +299,10 @@ impl State {
         self.games.iter().any(|g| {
             matches!(
                 g.status,
-                InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Launching
+                InstallStatus::Installing { .. }
+                    | InstallStatus::Verifying { .. }
+                    | InstallStatus::Updating { .. }
+                    | InstallStatus::Launching
             )
         }) || now.saturating_duration_since(self.detail_started) < DETAIL_FADE
     }
@@ -315,6 +330,7 @@ impl State {
                 g.status,
                 InstallStatus::Installing { .. }
                     | InstallStatus::Verifying { .. }
+                    | InstallStatus::Updating { .. }
                     | InstallStatus::Launching
                     | InstallStatus::Running
             )
@@ -347,7 +363,10 @@ impl State {
             .filter(|g| {
                 matches!(
                     g.status,
-                    InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Queued
+                    InstallStatus::Installing { .. }
+                        | InstallStatus::Paused { .. }
+                        | InstallStatus::Updating { .. }
+                        | InstallStatus::Queued
                 )
             })
             .count()
@@ -373,6 +392,11 @@ impl State {
 
     pub fn clear_steamworks(&mut self) {
         self.steamworks.clear();
+    }
+
+    /// True when Steam has a newer build of this installed game.
+    pub fn has_update(&self, id: AppId) -> bool {
+        self.updates.contains(&id)
     }
 
     pub fn update(&mut self, message: Message) {
@@ -702,6 +726,7 @@ impl State {
                         game,
                         self.selected == game.app_id,
                         self.paused_any(),
+                        self.has_update(game.app_id),
                         now_secs,
                         tokens,
                         Message::GameSelected(game.app_id),
@@ -718,7 +743,7 @@ impl State {
                 let clipped = container(rows)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .padding(theme::padding4(0.0, 6.0, 0.0, 0.0))
+                    .padding(theme::padding4(0.0, 18.0, 0.0, 0.0))
                     .clip(true);
 
                 let overlay: Element<'_, Message> = if max_off > 0.0 {
@@ -857,10 +882,14 @@ impl State {
                 .style(theme::button_style::filled(tokens))
                 .into()
         } else {
+            let has_update = self.has_update(game.app_id);
             let (label, icon_bytes): (&str, &'static [u8]) = match &game.status {
                 InstallStatus::Running => ("Stop", icons::STOP),
+                InstallStatus::Installed { .. } if has_update => ("Update", icons::SYNC),
                 InstallStatus::Installed { .. } => ("Play", icons::PLAY),
-                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } => ("View download", icons::DOWNLOADS),
+                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Updating { .. } => {
+                    ("View download", icons::DOWNLOADS)
+                }
                 InstallStatus::Verifying { .. } => ("Checking files…", icons::CHECK),
                 InstallStatus::Queued => ("Queued", icons::CLOCK),
                 _ => ("Install", icons::DOWNLOADS),
@@ -924,11 +953,12 @@ impl State {
 
         // Inline download card.
         let dl_block: Option<Element<'_, Message>> = match &game.status {
-            InstallStatus::Installing { progress } | InstallStatus::Paused { progress } => {
+            InstallStatus::Installing { progress } | InstallStatus::Paused { progress } | InstallStatus::Updating { progress } => {
                 let paused = matches!(game.status, InstallStatus::Paused { .. });
+                let updating = matches!(game.status, InstallStatus::Updating { .. });
                 let pct_color = if paused { theme::WARNING } else { tokens.primary() };
                 let header = row![
-                    text("Downloading").size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text(if updating { "Updating" } else { "Downloading" }).size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
                     theme::space(Length::Fill, Length::Shrink),
                     text(format!("{}%", progress.percent_floor()))
                         .size(15)
@@ -955,12 +985,18 @@ impl State {
                 .clip_radius(theme::PILL)
                 .on_press(Message::CancelRequested(game.app_id))
                 .style(theme::button_style::outlined_danger);
+                // An update cannot be paused: it only gets a button to stop it.
+                let buttons: Element<'_, Message> = if updating {
+                    row![cancel_btn].spacing(8).into()
+                } else {
+                    row![pause_btn, cancel_btn].spacing(8).into()
+                };
                 Some(
                     container(
                         column![
                             header,
                             install_progress(progress, &game.size_label, paused, now_secs, tokens),
-                            row![pause_btn, cancel_btn].spacing(8),
+                            buttons,
                         ]
                         .spacing(12),
                     )
@@ -975,9 +1011,10 @@ impl State {
 
         let show_path = match &game.status {
             InstallStatus::Installed { install_dir, .. } => install_dir.display().to_string(),
-            InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Paused { .. } => {
-                self.install_dir.clone()
-            }
+            InstallStatus::Installing { .. }
+            | InstallStatus::Verifying { .. }
+            | InstallStatus::Updating { .. }
+            | InstallStatus::Paused { .. } => self.install_dir.clone(),
             _ => "—".to_string(),
         };
 
@@ -1078,7 +1115,7 @@ impl State {
         let p = motion::eased(self.detail_started, DETAIL_FADE, Curve::EmphDecel, now).clamp(0.0, 1.0);
         let content = Zoom::new(content).fade(p, theme::SURFACE).clip_pad(48.0);
 
-        scrollable(container(content).width(Length::Fill).padding(theme::padding4(24.0, 28.0, 36.0, 28.0)))
+        scrollable(container(content).width(Length::Fill).padding(theme::padding4(24.0, 38.0, 36.0, 28.0)))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::scrollable_style)
@@ -1096,7 +1133,10 @@ fn status_kind(status: &InstallStatus) -> u8 {
     match status {
         InstallStatus::NotInstalled => 0,
         InstallStatus::Queued => 1,
-        InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Paused { .. } => 2,
+        InstallStatus::Installing { .. }
+        | InstallStatus::Verifying { .. }
+        | InstallStatus::Updating { .. }
+        | InstallStatus::Paused { .. } => 2,
         InstallStatus::Installed { .. } => 3,
         InstallStatus::Launching => 4,
         InstallStatus::Running => 5,

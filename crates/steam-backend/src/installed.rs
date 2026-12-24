@@ -46,6 +46,46 @@ pub fn read_installed(base_dir: &Path, app_id: u32) -> Option<InstalledOnDisk> {
     })
 }
 
+/// The build and depot records in an `appmanifest_<appid>.acf` file of
+/// this client's own library (the manifests that sit next to the game
+/// folders in the install folder).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AcfDetails {
+    /// Branch build id (`buildid`), 0 when the manifest has none.
+    pub build_id: u64,
+    /// `(depot id, manifest id)` pairs from `InstalledDepots`.
+    pub depots: Vec<(u32, u64)>,
+}
+
+/// Read the build id and installed depot manifests of one app from this
+/// client's own manifest folder. `None` when there is no readable manifest.
+pub fn read_acf_details(base_dir: &Path, app_id: u32) -> Option<AcfDetails> {
+    let text = std::fs::read_to_string(acf_path(base_dir, app_id)).ok()?;
+    let (_, vdf) = steam_vdf::parse(&text).ok()?;
+    let build_id = vdf
+        .get("buildid")
+        .and_then(Vdf::as_str)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut depots = Vec::new();
+    if let Some(installed) = vdf.get("InstalledDepots").and_then(Vdf::as_obj) {
+        for (key, value) in installed {
+            let Ok(depot_id) = key.parse::<u32>() else {
+                continue;
+            };
+            let Some(manifest_id) = value
+                .get("manifest")
+                .and_then(Vdf::as_str)
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            depots.push((depot_id, manifest_id));
+        }
+    }
+    Some(AcfDetails { build_id, depots })
+}
+
 /// Scan `base_dir` for installed games. The manifests are the truth: a
 /// manifest whose game folder is gone does not count.
 pub fn scan(base_dir: &Path) -> HashMap<u32, InstalledOnDisk> {
@@ -466,6 +506,25 @@ mod tests {
         remove_install(&dir, 1289310, Some(&entry.install_dir)).unwrap();
         assert!(!acf.exists());
         assert!(!dir.join("Helltaker").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_build_id_and_installed_depots_from_an_acf() {
+        let dir = std::env::temp_dir().join(format!("rustysteam-test-acfdetails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            acf_path(&dir, 440),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"440\"\n\t\"buildid\"\t\t\"12345\"\n\t\"InstalledDepots\"\n\t{\n\t\t\"441\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"777\"\n\t\t\t\"size\"\t\t\"1000\"\n\t\t}\n\t\t\"442\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"888\"\n\t\t\t\"size\"\t\t\"2000\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        let details = read_acf_details(&dir, 440).unwrap();
+        assert_eq!(details.build_id, 12345);
+        let mut depots = details.depots.clone();
+        depots.sort();
+        assert_eq!(depots, vec![(441, 777), (442, 888)]);
+        assert!(read_acf_details(&dir, 999).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

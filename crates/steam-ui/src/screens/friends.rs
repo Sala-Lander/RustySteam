@@ -363,7 +363,7 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
                     .into()
             })
             .collect();
-        let list = scrollable(container(column(rows).spacing(2).width(Length::Fill)).padding(theme::padding4(6.0, 10.0, 12.0, 10.0)))
+        let list = scrollable(container(column(rows).spacing(2).width(Length::Fill)).padding(theme::padding4(6.0, 20.0, 12.0, 10.0)))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::scrollable_style);
@@ -484,7 +484,7 @@ fn chat_pane<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
             .iter()
             .map(|message| bubble(message, now, tokens))
             .collect();
-        let list = scrollable(container(column(rows).spacing(6).width(Length::Fill)).padding(theme::padding4(16.0, 20.0, 16.0, 20.0)))
+        let list = scrollable(container(column(rows).spacing(6).width(Length::Fill)).padding(theme::padding4(16.0, 28.0, 16.0, 20.0)))
             .width(Length::Fill)
             .height(Length::Fill)
             .anchor_bottom()

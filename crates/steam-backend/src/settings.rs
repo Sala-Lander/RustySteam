@@ -16,6 +16,9 @@ pub struct AppSettings {
     /// RustySteam starts when the user signs in to Windows.
     #[serde(default)]
     pub start_with_windows: bool,
+    /// Developer mode: allows changing achievements (unlock / lock).
+    #[serde(default)]
+    pub developer_mode: bool,
     /// Extra launch arguments per app id.
     #[serde(default)]
     pub launch_options: BTreeMap<u32, String>,

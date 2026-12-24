@@ -5186,6 +5186,7 @@ dependencies = [
  "steam-launch",
  "steam-protos",
  "steam-session",
+ "steam-store",
  "steam-vdf",
  "tempfile",
  "thiserror 2.0.21",
@@ -5313,6 +5314,20 @@ dependencies = [
  "prost",
  "steam-cm",
  "steam-protos",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "steam-store"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "steam-protos",
+ "steam-session",
  "thiserror 2.0.21",
  "tokio",
 ]

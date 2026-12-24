@@ -20,6 +20,18 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Also shows the games that the official Steam client installed on this PC.
 - Gives every game a page with the store info: developer, genre and description.
 
+### Store
+- Native Steam Store tab in the sidebar, with the same dark cards and badges as the rest of the app.
+- Search the Store and browse the featured categories: specials, top sellers, new releases and coming soon.
+- A game page with header image, screenshots, description, developer, publisher, platforms, system requirements, price, discount and DLC list.
+- A clear **In Library** badge on games that are already on your account.
+- News and patch notes (BBCode/HTML cleaned to plain text), plus the review score and top user reviews.
+- **Add to Library** for free games. RustySteam claims the free licence over the Steam connection and refreshes your library.
+- **Activate a Product on Steam** opens a dialog for product keys (CD keys), with clear feedback for success and Steam error codes.
+- Wishlist: add or remove games with the heart on cards and game pages, see the wishlist with the **Wishlist** button, and load it from your Steam account.
+- **Buy on Steam** and **Open in Browser** open the game page in your default browser. Payment stays in the browser; RustySteam does not handle payments.
+- Store images are cached in memory and on disk.
+
 ### Install and download
 - Downloads games from the Steam download servers.
 - You can pick the install folder. The default is `Downloads\Games`.
@@ -27,6 +39,8 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Pause, resume or cancel a download. A paused download continues where it stopped.
 - Speed limit in Settings.
 - **Check files**: finds broken or missing files and downloads them again.
+- **Updates**: when you sign in, RustySteam checks your installed games for a newer version on Steam. A game with an update gets an **Update** button. The update downloads only the parts of the game that changed.
+- Updates work for games that RustySteam installed. Games from the official Steam client are updated by Steam itself.
 
 ### Play
 - Starts a game from the library, and stops it again from RustySteam.
@@ -37,12 +51,12 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Shows the Steam Cloud files of a game and says what a sync will change.
 - Syncs saves up to the cloud or down to your PC, or syncs one file.
 - Lets you pick which copy wins when a file changed on both sides.
-- Downloads newer cloud saves before a game starts.
+- Syncs your saves without asking: it downloads newer cloud saves before a game starts and uploads newer local saves after the game stops. The Cloud tab is for looking at the files and for conflicts.
 
 ### Achievements
 - Shows the achievements of a game, with icons, names and descriptions.
 - Shows the latest unlocked achievements on the game page in the library.
-- Lets you unlock or lock an achievement. RustySteam then saves it to your Steam account.
+- Changing achievements is protected. Turn on **Developer mode** in Settings to show the Unlock and Lock buttons. Every change asks for confirmation first, because it changes your real Steam account and its unlock times. With Developer mode off, achievements are read-only.
 
 ### Friends and chat
 - Friends list, with who is online and which game they play.
@@ -53,15 +67,19 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Dark Material Design look, with a choice of accent color.
 - **Minimize to tray**: the close button hides the app in the tray. Click the tray icon to open it again.
 - **Start with Windows**: RustySteam opens when you sign in to Windows.
-- **Clear cache**: removes saved cover art, game info and icons. They come back when needed.
+- **Clear cache**: removes saved cover art, game info, Store images and icons. They come back when needed.
+- **Developer mode**: shows the Unlock and Lock buttons on achievements. It is off by default.
 
 ## What does not work (yet)
 
 - Only Windows is supported. The code compiles on other systems for development, but the app is made for Windows.
-- There is no store, no community pages, no friend profiles and no screenshots.
+- There are no community pages, no friend profiles and no screenshots.
+- The Store cannot buy games inside the app: **Buy on Steam** opens the game page in your browser.
 - There is no voice chat and no group chat.
 - Games with strong anti-cheat or online features usually do not work with the Play button of RustySteam. Use **Launch via Steam** or the official Steam client for those games.
 - Not every game has been tested. Some games may fail to download or start.
+- Updates are not automatic. RustySteam checks for updates when you sign in, and you start an update with the Update button.
+- An update cannot be paused. You can stop it, and then start it again to finish it.
 - There is no installer or release yet. You have to build the app from source.
 - RustySteam is a third-party client, and Steam can see that you use it. Use it at your own risk.
 
@@ -96,6 +114,7 @@ RustySteam is a hobby project. It grows step by step:
 - [x] Friends and chat
 - [x] Cloud saves
 - [x] Achievements
+- [x] Native Steam Store: search, game pages, news, reviews, free games, product keys and wishlist
 - [ ] Full parity with the Steam client: some parts are done, most are not
 
 ## Where RustySteam keeps files
@@ -106,6 +125,7 @@ RustySteam is a hobby project. It grows step by step:
 | `%LOCALAPPDATA%\RustySteam\settings.json` | Settings: tray, startup and launch options |
 | `%LOCALAPPDATA%\RustySteam\art`, `details`, `achievements` | Cache: cover art, game info and icons |
 | `%LOCALAPPDATA%\RustySteam\cloud` | Cloud save sync records |
+| `%APPDATA%\RustySteam\cache\store` | Cache: Store images (capsules, headers, screenshots) |
 | `%APPDATA%\RustySteam\ui_session.bin` | Saved login token, encrypted by Windows |
 
 ## For developers
@@ -123,7 +143,8 @@ The project is a Cargo workspace. The UI never talks to Steam directly: it sends
 | `steam-content` | Content servers, depot manifests, chunks, decompress and verify |
 | `steam-install` | Write game files to disk, resume, verify, `.acf` manifests |
 | `steam-launch` | Read the launch config of a game and start the process |
-| `steam-backend` | Does the real work for the app: login, library, installs, launch, friends, cloud, achievements |
+| `steam-store` | Store HTTP endpoints, image cache, news, reviews, wishlist, free licences and product keys |
+| `steam-backend` | Does the real work for the app: login, library, installs, launch, friends, cloud, achievements, Store |
 | `steam-ui` | The desktop app (iced 0.14) |
 | `steam-cli` | Small command-line test tool for developers |
 

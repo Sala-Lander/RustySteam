@@ -11,6 +11,7 @@ members = [
     "crates/steam-content",
     "crates/steam-install",
     "crates/steam-launch",
+    "crates/steam-store",
     "crates/steam-cli",
     "crates/steam-ui",
 ]

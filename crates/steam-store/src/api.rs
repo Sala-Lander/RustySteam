@@ -1,0 +1,692 @@
+//! Public Steam Store JSON endpoints.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::clean::clean_text;
+use crate::client;
+use crate::model::{
+    StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePlatforms, StorePrice, StoreReview,
+    StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch,
+};
+
+const STORE: &str = "https://store.steampowered.com";
+const NEWS: &str = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/";
+
+/// Format a cent amount for a currency, e.g. 969 EUR -> "€ 9,69".
+pub fn format_money(currency: &str, cents: u32) -> String {
+    let amount = cents as f64 / 100.0;
+    let code = currency.to_ascii_uppercase();
+    if code.is_empty() {
+        return format!("{:.2}", amount).replace('.', ",");
+    }
+    match code.as_str() {
+        "EUR" => format!("€ {:.2}", amount).replace('.', ","),
+        "USD" => format!("${:.2}", amount),
+        "GBP" => format!("£{:.2}", amount),
+        _ => format!("{} {:.2}", currency, amount).replace('.', ","),
+    }
+}
+
+fn price_from_parts(currency: &str, initial: u32, final_price: u32, discount_percent: u32) -> StorePrice {
+    StorePrice {
+        currency: currency.to_string(),
+        initial,
+        final_price,
+        discount_percent,
+        initial_formatted: format_money(currency, initial),
+        final_formatted: format_money(currency, final_price),
+    }
+}
+
+async fn get_text(url: &str, query: &[(&str, &str)]) -> Result<String, String> {
+    let mut request = client().get(url);
+    if !query.is_empty() {
+        request = request.query(query);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| "Could not reach Steam. Check your internet and try again.".to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Steam returned an error (HTTP {}).", status.as_u16()));
+    }
+    response
+        .text()
+        .await
+        .map_err(|_| "Steam sent an answer that could not be read.".to_string())
+}
+
+// -- search ---------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawSearch {
+    #[serde(default)]
+    total: u32,
+    #[serde(default)]
+    items: Vec<RawSearchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSearchItem {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tiny_image: String,
+    #[serde(default)]
+    price: Option<RawSearchPrice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSearchPrice {
+    #[serde(default)]
+    currency: String,
+    #[serde(default)]
+    initial: u32,
+    #[serde(rename = "final", default)]
+    final_price: u32,
+}
+
+pub fn parse_search(body: &str) -> Result<StoreSearch, String> {
+    let raw: RawSearch = serde_json::from_str(body).map_err(|_| "Steam sent an unexpected search answer.".to_string())?;
+    let items = raw
+        .items
+        .into_iter()
+        .filter(|item| item.id > 0 && !item.name.trim().is_empty())
+        .map(|item| {
+            let price = item.price.map(|price| {
+                let discount = if price.initial > price.final_price && price.initial > 0 {
+                    (((price.initial - price.final_price) as u64 * 100 + price.initial as u64 / 2) / price.initial as u64) as u32
+                } else {
+                    0
+                };
+                price_from_parts(&price.currency, price.initial, price.final_price, discount)
+            });
+            StoreListing {
+                app_id: item.id,
+                name: item.name.trim().to_string(),
+                image_url: item.tiny_image,
+                price,
+            }
+        })
+        .collect();
+    Ok(StoreSearch { total: raw.total, items })
+}
+
+/// Search the Store with `storesearch` (English, Belgium region).
+pub async fn fetch_search(term: &str) -> Result<StoreSearch, String> {
+    let term = term.trim();
+    if term.is_empty() {
+        return Ok(StoreSearch::default());
+    }
+    let body = get_text(&format!("{STORE}/api/storesearch/"), &[("term", term), ("l", "english"), ("cc", "BE")]).await?;
+    parse_search(&body)
+}
+
+// -- featured categories --------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawFeatured {
+    #[serde(default)]
+    specials: Option<RawCategory>,
+    #[serde(default)]
+    top_sellers: Option<RawCategory>,
+    #[serde(default)]
+    new_releases: Option<RawCategory>,
+    #[serde(default)]
+    coming_soon: Option<RawCategory>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCategory {
+    #[serde(default)]
+    items: Vec<RawFeaturedItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFeaturedItem {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    header_image: String,
+    #[serde(default)]
+    large_capsule_image: String,
+    #[serde(default)]
+    small_capsule_image: String,
+    #[serde(default)]
+    discount_percent: u32,
+    #[serde(default)]
+    original_price: Option<u32>,
+    #[serde(default)]
+    final_price: Option<u32>,
+    #[serde(default)]
+    currency: Option<String>,
+}
+
+impl RawFeaturedItem {
+    fn listing(self) -> Option<StoreListing> {
+        if self.id == 0 || self.name.trim().is_empty() {
+            return None;
+        }
+        let image_url = if !self.header_image.is_empty() {
+            self.header_image
+        } else if !self.large_capsule_image.is_empty() {
+            self.large_capsule_image
+        } else {
+            self.small_capsule_image
+        };
+        let price = self.final_price.map(|final_price| {
+            let initial = self.original_price.unwrap_or(final_price);
+            let discount = if final_price == 0 { 0 } else { self.discount_percent };
+            price_from_parts(self.currency.as_deref().unwrap_or("EUR"), initial, final_price, discount)
+        });
+        Some(StoreListing {
+            app_id: self.id,
+            name: self.name.trim().to_string(),
+            image_url,
+            price,
+        })
+    }
+}
+
+fn category_items(category: Option<RawCategory>) -> Vec<StoreListing> {
+    category
+        .map(|category| category.items.into_iter().filter_map(RawFeaturedItem::listing).collect())
+        .unwrap_or_default()
+}
+
+pub fn parse_featured(body: &str) -> Result<StoreFeatured, String> {
+    let raw: RawFeatured =
+        serde_json::from_str(body).map_err(|_| "Steam sent an unexpected Store home answer.".to_string())?;
+    Ok(StoreFeatured {
+        specials: category_items(raw.specials),
+        top_sellers: category_items(raw.top_sellers),
+        new_releases: category_items(raw.new_releases),
+        coming_soon: category_items(raw.coming_soon),
+    })
+}
+
+/// Load the featured Store categories (specials, top sellers, new releases, coming soon).
+pub async fn fetch_featured() -> Result<StoreFeatured, String> {
+    let body = get_text(&format!("{STORE}/api/featuredcategories/"), &[("cc", "BE"), ("l", "english")]).await?;
+    parse_featured(&body)
+}
+
+// -- app details ----------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawDetailsEnvelope {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    data: Option<RawDetails>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawDetails {
+    #[serde(default)]
+    steam_appid: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    is_free: bool,
+    #[serde(default)]
+    short_description: String,
+    #[serde(default)]
+    detailed_description: String,
+    #[serde(default)]
+    about_the_game: String,
+    #[serde(default)]
+    developers: Vec<String>,
+    #[serde(default)]
+    publishers: Vec<String>,
+    #[serde(default)]
+    header_image: String,
+    #[serde(default)]
+    screenshots: Vec<RawScreenshot>,
+    #[serde(default)]
+    platforms: RawPlatforms,
+    #[serde(default)]
+    pc_requirements: Option<Value>,
+    #[serde(default)]
+    price_overview: Option<RawPriceOverview>,
+    #[serde(default)]
+    dlc: Vec<u32>,
+    #[serde(default)]
+    release_date: Option<RawReleaseDate>,
+    #[serde(default)]
+    genres: Vec<RawGenre>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawPlatforms {
+    #[serde(default)]
+    windows: bool,
+    #[serde(default)]
+    mac: bool,
+    #[serde(default)]
+    linux: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawScreenshot {
+    #[serde(default)]
+    path_thumbnail: String,
+    #[serde(default)]
+    path_full: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawPriceOverview {
+    #[serde(default)]
+    currency: String,
+    #[serde(default)]
+    initial: u32,
+    #[serde(rename = "final", default)]
+    final_price: u32,
+    #[serde(default)]
+    discount_percent: u32,
+    #[serde(default)]
+    initial_formatted: String,
+    #[serde(default)]
+    final_formatted: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawReleaseDate {
+    #[serde(default)]
+    coming_soon: bool,
+    #[serde(default)]
+    date: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawGenre {
+    #[serde(default)]
+    description: String,
+}
+
+fn requirement(value: &Option<Value>, key: &str) -> String {
+    value
+        .as_ref()
+        .and_then(|value| value.get(key))
+        .and_then(|value| value.as_str())
+        .map(clean_text)
+        .unwrap_or_default()
+}
+
+fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
+    let description_raw = if !raw.detailed_description.trim().is_empty() {
+        raw.detailed_description
+    } else {
+        raw.about_the_game
+    };
+    let price = raw.price_overview.map(|price| {
+        let mut built = price_from_parts(&price.currency, price.initial, price.final_price, price.discount_percent);
+        if !price.initial_formatted.is_empty() {
+            built.initial_formatted = price.initial_formatted;
+        }
+        if !price.final_formatted.is_empty() {
+            built.final_formatted = price.final_formatted;
+        }
+        built
+    });
+    let release_date = raw.release_date.unwrap_or_default();
+    let screenshots = raw
+        .screenshots
+        .into_iter()
+        .filter(|shot| !shot.path_full.is_empty())
+        .map(|shot| StoreScreenshot {
+            thumbnail: if shot.path_thumbnail.is_empty() { shot.path_full.clone() } else { shot.path_thumbnail },
+            full: shot.path_full,
+        })
+        .collect();
+    StoreGameDetails {
+        app_id: if raw.steam_appid > 0 { raw.steam_appid } else { app_id },
+        name: raw.name.trim().to_string(),
+        is_free: raw.is_free,
+        short_description: clean_text(&raw.short_description),
+        description: clean_text(&description_raw),
+        developers: raw.developers.into_iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect(),
+        publishers: raw.publishers.into_iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect(),
+        header_image: raw.header_image,
+        screenshots,
+        platforms: StorePlatforms {
+            windows: raw.platforms.windows,
+            mac: raw.platforms.mac,
+            linux: raw.platforms.linux,
+        },
+        requirements_minimum: requirement(&raw.pc_requirements, "minimum"),
+        requirements_recommended: requirement(&raw.pc_requirements, "recommended"),
+        price,
+        dlc: raw.dlc.into_iter().filter(|id| *id > 0).collect(),
+        release_date: release_date.date,
+        coming_soon: release_date.coming_soon,
+        genres: raw
+            .genres
+            .into_iter()
+            .map(|genre| genre.description.trim().to_string())
+            .filter(|genre| !genre.is_empty())
+            .collect(),
+    }
+}
+
+/// Parse an `appdetails` answer for one app.
+pub fn parse_details(app_id: u32, body: &str) -> Result<StoreGameDetails, String> {
+    let mut map: HashMap<String, RawDetailsEnvelope> =
+        serde_json::from_str(body).map_err(|_| "Steam sent an unexpected game page answer.".to_string())?;
+    let envelope = map
+        .remove(&app_id.to_string())
+        .ok_or_else(|| "Steam has no Store page for this app.".to_string())?;
+    if !envelope.success {
+        return Err("Steam has no Store page for this app.".to_string());
+    }
+    let raw = envelope.data.ok_or_else(|| "Steam has no Store page for this app.".to_string())?;
+    if raw.name.trim().is_empty() {
+        return Err("Steam has no Store page for this app.".to_string());
+    }
+    Ok(details_from_raw(app_id, raw))
+}
+
+/// Load the detailed native Store page of one app (English, Belgium region).
+pub async fn fetch_details(app_id: u32) -> Result<StoreGameDetails, String> {
+    let body = get_text(
+        &format!("{STORE}/api/appdetails"),
+        &[("appids", &app_id.to_string()), ("cc", "BE"), ("l", "english")],
+    )
+    .await?;
+    parse_details(app_id, &body)
+}
+
+/// Parse an `appdetails` answer for several apps, in the order of `app_ids`.
+pub fn parse_details_many(app_ids: &[u32], body: &str) -> Vec<StoreGameDetails> {
+    let Ok(mut map) = serde_json::from_str::<HashMap<String, RawDetailsEnvelope>>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for app_id in app_ids {
+        let Some(envelope) = map.remove(&app_id.to_string()) else {
+            continue;
+        };
+        if !envelope.success {
+            continue;
+        }
+        let Some(raw) = envelope.data else {
+            continue;
+        };
+        if raw.name.trim().is_empty() {
+            continue;
+        }
+        out.push(details_from_raw(*app_id, raw));
+    }
+    out
+}
+
+/// Load the Store pages of several apps in one request (for wishlist cards).
+pub async fn fetch_details_many(app_ids: &[u32]) -> Result<Vec<StoreGameDetails>, String> {
+    if app_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = app_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+    let body = get_text(
+        &format!("{STORE}/api/appdetails"),
+        &[("appids", ids.as_str()), ("cc", "BE"), ("l", "english")],
+    )
+    .await?;
+    Ok(parse_details_many(app_ids, &body))
+}
+
+/// Load cards (name, image, price) for a list of apps, in order.
+pub async fn fetch_listings(app_ids: &[u32]) -> Result<Vec<StoreListing>, String> {
+    let details = fetch_details_many(app_ids).await?;
+    Ok(details.into_iter().map(|details| details.listing()).collect())
+}
+
+// -- news -----------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawNewsEnvelope {
+    #[serde(default)]
+    appnews: Option<RawNews>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawNews {
+    #[serde(default)]
+    newsitems: Vec<RawNewsItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawNewsItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    date: u64,
+    #[serde(default)]
+    contents: String,
+}
+
+pub fn parse_news(body: &str) -> Result<Vec<StoreNewsItem>, String> {
+    let raw: RawNewsEnvelope =
+        serde_json::from_str(body).map_err(|_| "Steam sent unexpected news.".to_string())?;
+    let news = raw.appnews.ok_or_else(|| "Steam sent unexpected news.".to_string())?;
+    Ok(news
+        .newsitems
+        .into_iter()
+        .filter(|item| !item.title.trim().is_empty())
+        .map(|item| StoreNewsItem {
+            title: clean_text(&item.title),
+            url: item.url,
+            author: item.author.unwrap_or_default(),
+            date_unix: item.date,
+            contents: clean_text(&item.contents),
+        })
+        .collect())
+}
+
+/// Load the latest 5 news and patch-notes posts of a game.
+pub async fn fetch_news(app_id: u32) -> Result<Vec<StoreNewsItem>, String> {
+    let appid = app_id.to_string();
+    let body = get_text(NEWS, &[("appid", appid.as_str()), ("count", "5")]).await?;
+    parse_news(&body)
+}
+
+// -- reviews --------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawReviews {
+    #[serde(default)]
+    success: Option<i32>,
+    #[serde(default)]
+    query_summary: Option<RawSummary>,
+    #[serde(default)]
+    reviews: Vec<RawReview>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawSummary {
+    #[serde(default)]
+    review_score: u32,
+    #[serde(default)]
+    review_score_desc: String,
+    #[serde(default)]
+    total_positive: u32,
+    #[serde(default)]
+    total_negative: u32,
+    #[serde(default)]
+    total_reviews: u32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawReview {
+    #[serde(default)]
+    voted_up: bool,
+    #[serde(default)]
+    review: String,
+    #[serde(default)]
+    timestamp_created: u64,
+    #[serde(default)]
+    playtime_forever: u32,
+    #[serde(default)]
+    votes_up: u32,
+    #[serde(default)]
+    votes_down: u32,
+}
+
+pub fn parse_reviews(body: &str) -> Result<StoreReviews, String> {
+    let raw: RawReviews =
+        serde_json::from_str(body).map_err(|_| "Steam sent unexpected reviews.".to_string())?;
+    if raw.success == Some(0) {
+        return Err("Steam did not return reviews for this game.".to_string());
+    }
+    if raw.query_summary.is_none() && raw.reviews.is_empty() {
+        return Err("This game has no reviews yet.".to_string());
+    }
+    let summary = raw.query_summary.map(|summary| StoreReviewSummary {
+        score_desc: summary.review_score_desc,
+        total_positive: summary.total_positive,
+        total_negative: summary.total_negative,
+        total_reviews: summary.total_reviews,
+        review_score: summary.review_score,
+    });
+    let reviews = raw
+        .reviews
+        .into_iter()
+        .map(|review| StoreReview {
+            recommended: review.voted_up,
+            playtime_minutes: review.playtime_forever,
+            text: clean_text(&review.review),
+            timestamp: review.timestamp_created,
+            votes_up: review.votes_up,
+            votes_down: review.votes_down,
+        })
+        .collect();
+    Ok(StoreReviews { summary, reviews })
+}
+
+/// Load the review score and the top 10 reviews of a game.
+pub async fn fetch_reviews(app_id: u32) -> Result<StoreReviews, String> {
+    let url = format!("{STORE}/appreviews/{app_id}");
+    let body = get_text(
+        &url,
+        &[
+            ("json", "1"),
+            ("num_per_page", "10"),
+            ("language", "english"),
+            ("filter", "all"),
+            ("review_type", "all"),
+            ("purchase_type", "all"),
+        ],
+    )
+    .await?;
+    parse_reviews(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_search_results() {
+        let body = r#"{"total":2,"items":[
+            {"type":"app","name":"Portal 2","id":620,"price":{"currency":"EUR","initial":969,"final":193},
+             "tiny_image":"https://cdn.example/portal.jpg"},
+            {"type":"app","name":"Free Game","id":42,"price":{"currency":"EUR","initial":0,"final":0},
+             "tiny_image":"https://cdn.example/free.jpg"}
+        ]}"#;
+        let result = parse_search(body).unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].app_id, 620);
+        assert_eq!(result.items[0].price.as_ref().unwrap().discount_percent, 80);
+        assert_eq!(result.items[0].price.as_ref().unwrap().final_formatted, "€ 1,93");
+        assert!(result.items[1].is_free());
+    }
+
+    #[test]
+    fn parses_featured_categories() {
+        let body = r#"{"specials":{"items":[
+            {"id":1086940,"name":"Baldur's Gate 3","discounted":true,"discount_percent":35,
+             "original_price":5999,"final_price":3899,"currency":"EUR",
+             "header_image":"https://cdn.example/bg3.jpg","large_capsule_image":"","small_capsule_image":""}
+        ]},"top_sellers":{"items":[]}}"#;
+        let featured = parse_featured(body).unwrap();
+        assert_eq!(featured.specials.len(), 1);
+        assert_eq!(featured.specials[0].price.as_ref().unwrap().final_price, 3899);
+        assert_eq!(featured.specials[0].image_url, "https://cdn.example/bg3.jpg");
+        assert!(featured.top_sellers.is_empty());
+    }
+
+    #[test]
+    fn parses_app_details() {
+        let body = r#"{"620":{"success":true,"data":{
+            "type":"game","name":"Portal 2","steam_appid":620,"is_free":false,
+            "short_description":"A &quot;test&quot;.","detailed_description":"<strong>Hello</strong><br>World &amp; more",
+            "developers":["Valve"],"publishers":["Valve"],"header_image":"https://cdn.example/header.jpg",
+            "screenshots":[{"id":0,"path_thumbnail":"https://cdn.example/thumb.jpg","path_full":"https://cdn.example/full.jpg"}],
+            "platforms":{"windows":true,"mac":false,"linux":true},
+            "pc_requirements":{"minimum":"<strong>OS:</strong> Windows 7"},
+            "price_overview":{"currency":"EUR","initial":969,"final":193,"discount_percent":80,"initial_formatted":"9,69€","final_formatted":"1,93€"},
+            "dlc":[323180],"release_date":{"coming_soon":false,"date":"18 Apr, 2011"},
+            "genres":[{"id":"1","description":"Action"}]
+        }}}"#;
+        let details = parse_details(620, body).unwrap();
+        assert_eq!(details.name, "Portal 2");
+        assert_eq!(details.short_description, "A \"test\".");
+        assert_eq!(details.description, "Hello\nWorld & more");
+        assert_eq!(details.price.as_ref().unwrap().final_formatted, "1,93€");
+        assert_eq!(details.dlc, vec![323180]);
+        assert!(details.platforms.linux);
+        assert!(details.requirements_minimum.contains("OS: Windows 7"));
+    }
+
+    #[test]
+    fn parses_details_many_in_order() {
+        let body = r#"{"42":{"success":true,"data":{"steam_appid":42,"name":"Free","is_free":true}},
+                      "7":{"success":true,"data":{"steam_appid":7,"name":"Other"}}}"#;
+        let list = parse_details_many(&[7, 42], body);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "Other");
+        assert_eq!(list[1].name, "Free");
+        assert!(list[1].is_free);
+    }
+
+    #[test]
+    fn parses_news_with_clean_text() {
+        let body = r#"{"appnews":{"appid":620,"newsitems":[
+            {"gid":"1","title":"Patch [b]notes[/b]","url":"https://example.com/news","author":"Valve","date":1700000000,
+             "contents":"<img src=\"x\"/><br>Fixed [url=https://example.com]this[/url] &amp; that"}
+        ]}}"#;
+        let news = parse_news(body).unwrap();
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].title, "Patch notes");
+        assert_eq!(news[0].contents, "Fixed this & that");
+        assert_eq!(news[0].date_unix, 1700000000);
+    }
+
+    #[test]
+    fn parses_reviews() {
+        let body = r#"{"success":1,"query_summary":{"review_score":9,"review_score_desc":"Overwhelmingly Positive",
+            "total_positive":900,"total_negative":100,"total_reviews":1000},
+            "reviews":[{"voted_up":true,"review":"[b]Great[/b] game","timestamp_created":1700000000,
+            "playtime_forever":120,"votes_up":5,"votes_down":1}]}"#;
+        let reviews = parse_reviews(body).unwrap();
+        let summary = reviews.summary.unwrap();
+        assert_eq!(summary.score_desc, "Overwhelmingly Positive");
+        assert_eq!(summary.positive_percent(), 90);
+        assert_eq!(reviews.reviews[0].text, "Great game");
+        assert!(reviews.reviews[0].recommended);
+        assert_eq!(reviews.reviews[0].playtime_minutes, 120);
+    }
+}

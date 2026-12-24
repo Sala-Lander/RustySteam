@@ -30,6 +30,8 @@ pub enum Command {
     /// Check the files of an installed game and download broken or
     /// missing files again.
     Verify { app_id: AppId },
+    /// Download the newer build of an installed game that Steam has.
+    Update { app_id: AppId },
     /// Save the extra launch arguments of one game.
     SetLaunchOptions { app_id: AppId, text: String },
     Launch { app_id: AppId },
@@ -43,6 +45,9 @@ pub enum Command {
     SetMinimizeToTray { enabled: bool },
     /// Open RustySteam automatically when the user signs in to Windows.
     SetAutostart { enabled: bool },
+    /// Turn developer mode on or off. Achievement changes (unlock / lock)
+    /// are only accepted while it is on.
+    SetDeveloperMode { enabled: bool },
     /// Remove downloaded cover art and store details from the cache.
     ClearCache,
     // -- friends and chat --
@@ -73,6 +78,30 @@ pub enum Command {
     SteamLinkCheck { app_id: AppId },
     /// Ask the official Steam client on this PC to start a game.
     LaunchViaSteam { app_id: AppId },
+    // -- native Store --
+    /// Load the featured Store categories (specials, top sellers, ...).
+    StoreFeatured,
+    /// Search the Store for a term.
+    StoreSearch { query: String },
+    /// Load the detailed native Store page of one app.
+    StoreDetails { app_id: u32 },
+    /// Load the latest news and patch notes of one app.
+    StoreNews { app_id: u32 },
+    /// Load the review score and top reviews of one app.
+    StoreReviews { app_id: u32 },
+    /// Download (or take from the cache) one Store image; the answer is
+    /// `Event::Store(StoreEvent::Image)`.
+    StoreImage { url: String },
+    /// Load the wishlist of the signed-in account over the CM connection.
+    StoreWishlistLoad,
+    /// Add one app to the wishlist.
+    StoreWishlistAdd { app_id: u32 },
+    /// Remove one app from the wishlist.
+    StoreWishlistRemove { app_id: u32 },
+    /// Add the free licence of one app to the account.
+    StoreClaimFree { app_id: u32 },
+    /// Activate a Steam product key (CD key) on the account.
+    StoreRegisterKey { key: String },
 }
 
 /// Whether the backend has a working connection to Steam.
@@ -156,6 +185,9 @@ pub enum Event {
     /// A file check finished. `failed` is set when it stopped with an
     /// error or was cancelled.
     Verified { app_id: AppId, failed: Option<String> },
+    /// An update finished. `failed` is set when it stopped with an error
+    /// or was cancelled; the game then stays at its old build.
+    UpdateEnded { app_id: AppId, failed: Option<String> },
     /// The downloaded cover art and store details were removed.
     CacheCleared { bytes: u64 },
     /// The autostart entry in the Windows registry could not be changed.
@@ -188,4 +220,6 @@ pub enum Event {
     /// The official Steam client was asked to start the game, or that failed
     /// with a message ready for the user.
     SteamLaunch { app_id: AppId, failed: Option<String> },
+    /// Store data, images, wishlist updates, free licences or key activation.
+    Store(steam_store::StoreEvent),
 }

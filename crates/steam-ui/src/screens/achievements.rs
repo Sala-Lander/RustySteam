@@ -245,8 +245,10 @@ fn recent_row<'a>(state: &'a State, achievement: &Achievement, tokens: Tokens) -
 
 // -- per-game settings tab ---------------------------------------------------
 
-/// The Achievements tab of the per-game settings.
-pub fn view<'a>(state: &'a State, game: &Game, tokens: Tokens) -> Element<'a, Message> {
+/// The Achievements tab of the per-game settings. Unlock and Lock buttons
+/// are only shown while Developer mode is on; changing an achievement
+/// writes to the real Steam account.
+pub fn view<'a>(state: &'a State, game: &Game, developer_mode: bool, tokens: Tokens) -> Element<'a, Message> {
     let app_id = game.app_id;
     let snapshot = state.get(app_id);
 
@@ -367,15 +369,22 @@ pub fn view<'a>(state: &'a State, game: &Game, tokens: Tokens) -> Element<'a, Me
     } else {
         let rows: Vec<Element<'a, Message>> = visible
             .into_iter()
-            .map(|achievement| achievement_row(state, app_id, achievement, tokens))
+            .map(|achievement| achievement_row(state, app_id, achievement, developer_mode, tokens))
             .collect();
         content.push(column(rows).spacing(8).width(Length::Fill).into());
     }
 
+    let note = if developer_mode {
+        "Developer mode is on. A change is saved to Steam right away and changes your real achievement data. You must confirm each change."
+    } else {
+        "Developer mode is off. You can read achievements here. Turn on Developer mode in Settings to unlock or lock them."
+    };
     content.push(
-        text("Changes are saved to Steam right away.")
+        text(note)
             .size(11)
-            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+            .style(move |t: &Theme| iced::widget::text::Style {
+                color: Some(if developer_mode { theme::WARNING } else { theme::color::muted(t) })
+            })
             .into(),
     );
 
@@ -386,6 +395,7 @@ fn achievement_row<'a>(
     state: &'a State,
     app_id: AppId,
     achievement: &Achievement,
+    developer_mode: bool,
     tokens: Tokens,
 ) -> Element<'a, Message> {
     let saving = state.is_saving(app_id, &achievement.internal_name);
@@ -456,6 +466,9 @@ fn achievement_row<'a>(
         .into()
     } else if achievement.archived && !unlocked {
         chip("Unavailable", theme::Role::Neutral, tokens)
+    } else if !developer_mode {
+        // Read-only: no Lock/Unlock buttons unless Developer mode is on.
+        theme::space(Length::Shrink, Length::Shrink).into()
     } else if unlocked {
         AnimatedButton::new(
             text("Lock").size(12).font(iced::Font {

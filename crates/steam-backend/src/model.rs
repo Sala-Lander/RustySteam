@@ -43,6 +43,9 @@ pub enum InstallStatus {
     Installing { progress: Progress },
     /// Checking the installed files; broken files are downloaded again.
     Verifying { progress: Progress },
+    /// Downloading a newer build of an installed game. The game stays
+    /// installed; only changed files are downloaded.
+    Updating { progress: Progress },
     /// Download paused by the user (keeps its progress; the wave freezes).
     Paused { progress: Progress },
     Installed { install_dir: PathBuf, size_on_disk_bytes: u64 },
@@ -57,7 +60,10 @@ impl InstallStatus {
     }
 
     pub fn is_downloading(&self) -> bool {
-        matches!(self, InstallStatus::Installing { .. } | InstallStatus::Paused { .. })
+        matches!(
+            self,
+            InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Updating { .. }
+        )
     }
 
     pub fn is_verifying(&self) -> bool {
@@ -189,6 +195,9 @@ impl SpeedLimit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibrarySnapshot {
     pub games: Vec<Game>,
+    /// Installed games (from this client's own install folder) that have a
+    /// newer build on Steam. Sorted by app id.
+    pub updates: Vec<AppId>,
     /// Queued downloads in the order they will start.
     pub queue: Vec<AppId>,
     pub completed: Vec<CompletedItem>,

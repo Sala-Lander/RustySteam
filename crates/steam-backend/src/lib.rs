@@ -44,12 +44,17 @@ mod model;
 mod paths;
 pub mod settings;
 mod session_store;
+mod store;
 
 pub use messages::*;
 pub use model::*;
 pub use paths::default_install_dir;
+pub use steam_store::{
+    StoreEvent, StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePlatforms, StorePrice,
+    StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, StoreWishlist,
+};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -69,7 +74,7 @@ use tokio::time::Instant as TokioInstant;
 use crate::details::GameDetails;
 use crate::friends::ActiveSession;
 use crate::friends::SocialState;
-use crate::install::{DownloadProgress, PrepareEnd};
+use crate::install::{DownloadProgress, ExistingInstall, PrepareEnd, UpdateCandidate};
 use crate::library::OwnedGame;
 use crate::login::{LoginEnd, LoginFuture, Relogin};
 use crate::session_store::CachedSession;
@@ -98,6 +103,7 @@ type ArtFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type LaunchFuture = Pin<Box<dyn Future<Output = LaunchEnd> + Send>>;
 type DetailsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type RefreshFuture = Pin<Box<dyn Future<Output = RefreshEnd> + Send>>;
+type UpdateCheckFuture = Pin<Box<dyn Future<Output = UpdateCheckEnd> + Send>>;
 
 /// One artwork update from the background art download.
 type ArtMsg = (AppId, String, String);
@@ -105,12 +111,22 @@ type ArtMsg = (AppId, String, String);
 /// One store-details update from the background details download.
 type DetailsMsg = (AppId, Option<GameDetails>);
 
+/// The end of an update check: which installed games have a newer build.
+struct UpdateCheckEnd {
+    session: Option<LoggedOnSession>,
+    updates: Vec<AppId>,
+    dead: bool,
+}
+
 /// The end of a library refresh from Steam.
 struct RefreshEnd {
     session: LoggedOnSession,
     owned: Option<Vec<OwnedGame>>,
     /// True when the CM connection was closed and must be opened again.
     dead: bool,
+    /// Rebuild the whole library (a free licence or key was added) instead
+    /// of only merging playtime.
+    rebuild: bool,
 }
 
 type SocialFuture = Pin<Box<dyn Future<Output = SocialEnd> + Send>>;
@@ -260,12 +276,15 @@ enum Step {
     Details(Option<DetailsMsg>),
     DetailsJob,
     Refresh(RefreshEnd),
+    Updates(UpdateCheckEnd),
     Social(SocialEnd),
     Chat(ChatEnd),
     Cloud(CloudEnd),
     Ach(AchEnd),
     AchIcons(Option<AchIconMsg>),
     AchIconsJob,
+    StoreHttp(StoreEvent),
+    StoreCm(store::StoreCmEnd),
 }
 
 /// A sign-in that is waiting for the user to type a Steam Guard code. The
@@ -357,12 +376,15 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let details_rx = &mut actor.details_rx;
             let details_task = &mut actor.details_task;
             let refresh_task = &mut actor.refresh_task;
+            let updates_task = &mut actor.updates_task;
             let social_task = &mut actor.social_task;
             let chat_task = &mut actor.chat_task;
             let cloud_task = &mut actor.cloud_task;
             let ach_task = &mut actor.ach_task;
             let ach_icons_task = &mut actor.ach_icons_task;
             let ach_icons_rx = &mut actor.ach_icons_rx;
+            let store_http_task = &mut actor.store_http_task;
+            let store_cm_task = &mut actor.store_cm_task;
             let progress_rx = &mut actor.progress_rx;
             let commands = &mut commands;
             async move {
@@ -420,6 +442,12 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<RefreshEnd>().await,
                     }
                 };
+                let updates = async {
+                    match updates_task.as_mut() {
+                        Some(future) => future.await,
+                        None => std::future::pending::<UpdateCheckEnd>().await,
+                    }
+                };
                 let social = async {
                     match social_task.as_mut() {
                         Some(future) => future.await,
@@ -456,6 +484,18 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<()>().await,
                     }
                 };
+                let store_http = async {
+                    match store_http_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<StoreEvent>().await,
+                    }
+                };
+                let store_cm = async {
+                    match store_cm_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<store::StoreCmEnd>().await,
+                    }
+                };
                 let progress = progress_rx.recv();
                 let timer = async {
                     match next {
@@ -473,12 +513,15 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     message = details_message => Step::Details(message),
                     _ = details_job => Step::DetailsJob,
                     end = refresh => Step::Refresh(end),
+                    end = updates => Step::Updates(end),
                     end = social => Step::Social(end),
                     end = chat => Step::Chat(end),
                     end = cloud => Step::Cloud(end),
                     end = ach => Step::Ach(end),
                     message = ach_icon_message => Step::AchIcons(message),
                     _ = ach_icons_job => Step::AchIconsJob,
+                    event = store_http => Step::StoreHttp(event),
+                    end = store_cm => Step::StoreCm(end),
                     message = progress => Step::Progress(message),
                     _ = timer => Step::Timer(Instant::now()),
                     command = commands.recv() => Step::Command(command),
@@ -500,12 +543,15 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                 actor.details_task = None;
             }
             Step::Refresh(end) => actor.on_refresh(end).await,
+            Step::Updates(end) => actor.on_update_check_end(end).await,
             Step::Social(end) => actor.on_social_end(end).await,
             Step::Chat(end) => actor.on_chat_end(end).await,
             Step::Cloud(end) => actor.on_cloud_end(end).await,
             Step::Ach(end) => actor.on_ach_end(end).await,
             Step::AchIcons(message) => actor.on_ach_icons(message).await,
             Step::AchIconsJob => actor.on_ach_icons_job().await,
+            Step::StoreHttp(event) => actor.on_store_http_end(event).await,
+            Step::StoreCm(end) => actor.on_store_cm_end(end).await,
             Step::Progress(Some(progress)) => actor.on_progress(progress).await,
             Step::Progress(None) => {}
             Step::Timer(now) => actor.on_timer(now).await,
@@ -550,6 +596,8 @@ struct Actor {
     /// Settings kept between runs (see `settings.rs`).
     minimize_to_tray: bool,
     start_with_windows: bool,
+    /// Developer mode: allows changing achievements (unlock / lock).
+    developer_mode: bool,
     launch_options: std::collections::BTreeMap<u32, String>,
     /// The speed cap shared with the running download (0 = no cap).
     speed_limit_bytes: Arc<AtomicU64>,
@@ -579,6 +627,15 @@ struct Actor {
     details_requested: Vec<AppId>,
     /// Background refresh of playtime and last played from Steam.
     refresh_task: Option<RefreshFuture>,
+    /// Background check of installed games for a newer build on Steam.
+    updates_task: Option<UpdateCheckFuture>,
+    /// A check of installed games for updates was asked and still has to run.
+    updates_pending: bool,
+    /// Installed games (own installs only) with a newer build on Steam.
+    updates: HashSet<AppId>,
+    /// The installed game whose update is running, with the folder and size
+    /// to go back to when the update stops or fails.
+    update_restore: Option<(AppId, PathBuf, u64)>,
     /// Friends list, presence and chat state of the signed-in account.
     social: SocialState,
     /// The social poll that holds the session for a moment (every few seconds).
@@ -603,6 +660,19 @@ struct Actor {
     ach_icons_task: Option<AchIconsFuture>,
     ach_icons_rx: Option<mpsc::UnboundedReceiver<AchIconMsg>>,
     ach_icons_wanted: Option<AppId>,
+    /// Native Store HTTP work (public endpoints and images).
+    store_http_task: Option<store::StoreFuture>,
+    pending_store_http: VecDeque<store::StoreHttpJob>,
+    /// Image URLs already requested this session (one download per URL).
+    store_images_requested: HashSet<String>,
+    /// Native Store CM work (wishlist, free licences, product keys).
+    store_cm_task: Option<Pin<Box<dyn Future<Output = store::StoreCmEnd> + Send>>>,
+    store_cm_running: Option<store::StoreCmJob>,
+    pending_store_cm: VecDeque<store::StoreCmJob>,
+    /// The wishlist as last loaded from Steam.
+    store_wishlist: StoreWishlist,
+    /// A new licence was added: rebuild the library from Steam.
+    rebuild_library_pending: bool,
     /// The cloud snapshot of the game the Cloud saves screen shows.
     cloud_snapshot: Option<CloudSnapshot>,
     /// The game the Cloud saves screen is looking at now (results for another
@@ -653,6 +723,7 @@ impl Actor {
             speed_limit: SpeedLimit::Unlimited,
             minimize_to_tray: saved.minimize_to_tray,
             start_with_windows: saved.start_with_windows,
+            developer_mode: saved.developer_mode,
             launch_options: saved.launch_options,
             speed_limit_bytes: Arc::new(AtomicU64::new(0)),
             progress_tx,
@@ -670,6 +741,10 @@ impl Actor {
             details_rx: None,
             details_requested: Vec::new(),
             refresh_task: None,
+            updates_task: None,
+            updates_pending: false,
+            updates: HashSet::new(),
+            update_restore: None,
             social: SocialState::new(),
             social_task: None,
             last_social_poll: Instant::now(),
@@ -683,6 +758,14 @@ impl Actor {
             ach_icons_task: None,
             ach_icons_rx: None,
             ach_icons_wanted: None,
+            store_http_task: None,
+            pending_store_http: VecDeque::new(),
+            store_images_requested: HashSet::new(),
+            store_cm_task: None,
+            store_cm_running: None,
+            pending_store_cm: VecDeque::new(),
+            store_wishlist: StoreWishlist::default(),
+            rebuild_library_pending: false,
             pending_cloud: None,
             pending_auto_cloud: VecDeque::new(),
             cloud_snapshot: None,
@@ -713,8 +796,11 @@ impl Actor {
             .copied()
             .filter(|id| self.game(*id).map(|game| game.status == InstallStatus::Queued).unwrap_or(false))
             .collect();
+        let mut updates: Vec<AppId> = self.updates.iter().copied().collect();
+        updates.sort();
         self.emit(Event::Library(LibrarySnapshot {
             games: self.games.clone(),
+            updates,
             queue,
             completed: self.completed.clone(),
             install_dir: self.install_dir.clone(),
@@ -756,10 +842,12 @@ impl Actor {
     /// True when a background task holds the session right now.
     fn session_busy(&self) -> bool {
         self.refresh_task.is_some()
+            || self.updates_task.is_some()
             || self.social_task.is_some()
             || self.chat_task.is_some()
             || self.cloud_task.is_some()
             || self.ach_task.is_some()
+            || self.store_cm_task.is_some()
     }
 
     /// True when a background task or an install/launch holds the session.
@@ -803,7 +891,11 @@ impl Actor {
         if let Some(id) = self.pending_install.take() {
             if matches!(
                 self.game(id).map(|game| &game.status),
-                Some(InstallStatus::Installing { .. } | InstallStatus::Verifying { .. })
+                Some(
+                    InstallStatus::Installing { .. }
+                        | InstallStatus::Verifying { .. }
+                        | InstallStatus::Updating { .. }
+                )
             ) {
                 Box::pin(self.start_install(id)).await;
             }
@@ -819,6 +911,9 @@ impl Actor {
         self.start_next_chat();
         self.start_cloud_job();
         self.start_ach_job();
+        self.start_update_check().await;
+        self.start_store_cm_job();
+        self.start_rebuild_refresh();
     }
 
     fn start_next_chat(&mut self) {
@@ -1063,6 +1158,18 @@ impl Actor {
 
     async fn on_achievement_set(&mut self, app_id: AppId, internal_name: String, unlocked: bool) {
         if self.account.is_none() {
+            return;
+        }
+        // Changing achievements writes to the real Steam account. Only do
+        // that when the user turned on Developer mode in Settings.
+        if !self.developer_mode {
+            self.emit(Event::AchievementSet {
+                app_id,
+                internal_name,
+                unlocked,
+                failed: Some("Developer mode is off. Turn it on in Settings to change achievements.".to_string()),
+            })
+            .await;
             return;
         }
         if self.pending_ach.len() >= 64 {
@@ -1376,6 +1483,7 @@ impl Actor {
             }
             Command::SetInstallDir(dir) => self.on_set_install_dir(dir).await,
             Command::Verify { app_id } => self.on_verify(app_id).await,
+            Command::Update { app_id } => self.on_update(app_id).await,
             Command::SetLaunchOptions { app_id, text } => self.on_set_launch_options(app_id, text).await,
             Command::QueueMoveUp { app_id } => self.on_queue_move(app_id, true).await,
             Command::QueueMoveDown { app_id } => self.on_queue_move(app_id, false).await,
@@ -1384,6 +1492,10 @@ impl Actor {
                 self.save_settings();
             }
             Command::SetAutostart { enabled } => self.on_set_autostart(enabled).await,
+            Command::SetDeveloperMode { enabled } => {
+                self.developer_mode = enabled;
+                self.save_settings();
+            }
             Command::ClearCache => self.on_clear_cache().await,
             Command::ChatOpen { friend_id } => self.on_chat_open(friend_id).await,
             Command::ChatSend { friend_id, text } => self.on_chat_send(friend_id, text).await,
@@ -1396,7 +1508,173 @@ impl Actor {
             }
             Command::SteamLinkCheck { app_id } => self.on_steam_link_check(app_id).await,
             Command::LaunchViaSteam { app_id } => self.on_launch_via_steam(app_id).await,
+            Command::StoreFeatured => self.queue_store_http(store::StoreHttpJob::Featured),
+            Command::StoreSearch { query } => {
+                let query = query.trim().to_string();
+                if !query.is_empty() {
+                    self.queue_store_http(store::StoreHttpJob::Search(query));
+                }
+            }
+            Command::StoreDetails { app_id } => self.queue_store_http(store::StoreHttpJob::Details(app_id)),
+            Command::StoreNews { app_id } => self.queue_store_http(store::StoreHttpJob::News(app_id)),
+            Command::StoreReviews { app_id } => self.queue_store_http(store::StoreHttpJob::Reviews(app_id)),
+            Command::StoreImage { url } => self.queue_store_image(url),
+            Command::StoreWishlistLoad => self.queue_store_cm(store::StoreCmJob::WishlistLoad),
+            Command::StoreWishlistAdd { app_id } => self.queue_store_cm(store::StoreCmJob::WishlistAdd(app_id)),
+            Command::StoreWishlistRemove { app_id } => {
+                self.queue_store_cm(store::StoreCmJob::WishlistRemove(app_id))
+            }
+            Command::StoreClaimFree { app_id } => self.queue_store_cm(store::StoreCmJob::ClaimFree(app_id)),
+            Command::StoreRegisterKey { key } => {
+                let key = key.trim().to_string();
+                if !key.is_empty() {
+                    self.queue_store_cm(store::StoreCmJob::RegisterKey(key));
+                }
+            }
         }
+    }
+
+    // -- native Store -------------------------------------------------------
+
+    fn queue_store_http(&mut self, job: store::StoreHttpJob) {
+        if self.pending_store_http.len() >= 512 {
+            return;
+        }
+        self.pending_store_http.push_back(job);
+        self.start_store_http();
+    }
+
+    fn queue_store_image(&mut self, url: String) {
+        if url.trim().is_empty() || self.store_images_requested.contains(&url) || self.store_images_requested.len() >= 600 {
+            return;
+        }
+        self.store_images_requested.insert(url.clone());
+        self.queue_store_http(store::StoreHttpJob::Image(url));
+    }
+
+    fn start_store_http(&mut self) {
+        if self.store_http_task.is_some() {
+            return;
+        }
+        let Some(job) = self.pending_store_http.pop_front() else {
+            return;
+        };
+        self.store_http_task = Some(Box::pin(store::run_http(job)));
+    }
+
+    async fn on_store_http_end(&mut self, event: StoreEvent) {
+        self.store_http_task = None;
+        self.emit(Event::Store(event)).await;
+        self.start_store_http();
+    }
+
+    fn queue_store_cm(&mut self, job: store::StoreCmJob) {
+        if matches!(job, store::StoreCmJob::WishlistLoad) {
+            let already = matches!(self.store_cm_running, Some(store::StoreCmJob::WishlistLoad))
+                || self
+                    .pending_store_cm
+                    .iter()
+                    .any(|queued| matches!(queued, store::StoreCmJob::WishlistLoad));
+            if already {
+                return;
+            }
+        }
+        if self.pending_store_cm.len() >= 32 {
+            return;
+        }
+        self.pending_store_cm.push_back(job);
+        self.start_store_cm_job();
+    }
+
+    fn start_store_cm_job(&mut self) {
+        if self.store_cm_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(job) = self.pending_store_cm.pop_front() else {
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            self.pending_store_cm.push_front(job);
+            return;
+        };
+        let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        self.store_cm_running = Some(job.clone());
+        self.store_cm_task = Some(Box::pin(store::run_cm(session, steam_id, job)));
+    }
+
+    async fn on_store_cm_end(&mut self, end: store::StoreCmEnd) {
+        self.store_cm_task = None;
+        self.store_cm_running = None;
+        let friends_changed = self.apply_pushes(end.pushes);
+        if end.dead || end.session.is_none() {
+            self.session = None;
+            self.on_dead_connection();
+        } else if let Some(session) = end.session {
+            self.session = Some(session);
+        }
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        match end.outcome {
+            store::StoreCmOutcome::Wishlist(snapshot) => {
+                self.store_wishlist = snapshot.clone();
+                self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+            }
+            store::StoreCmOutcome::WishlistAdded { app_id, card } => {
+                if !self.store_wishlist.app_ids.contains(&app_id) {
+                    self.store_wishlist.app_ids.push(app_id);
+                }
+                if let Some(card) = card {
+                    if !self.store_wishlist.cards.iter().any(|existing| existing.app_id == app_id) {
+                        self.store_wishlist.cards.insert(0, card);
+                    }
+                }
+                self.store_wishlist.error = None;
+                let snapshot = self.store_wishlist.clone();
+                self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+            }
+            store::StoreCmOutcome::WishlistRemoved { app_id } => {
+                self.store_wishlist.app_ids.retain(|id| *id != app_id);
+                self.store_wishlist.cards.retain(|card| card.app_id != app_id);
+                self.store_wishlist.error = None;
+                let snapshot = self.store_wishlist.clone();
+                self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+            }
+            store::StoreCmOutcome::Failed { app_id, message } => {
+                if app_id.is_none() {
+                    self.store_wishlist.error = Some(message.clone());
+                }
+                self.emit(Event::Store(StoreEvent::WishlistFailed { app_id, message })).await;
+            }
+            store::StoreCmOutcome::FreeLicense { app_id, granted, failed } => {
+                if granted {
+                    self.request_library_rebuild();
+                }
+                self.emit(Event::Store(StoreEvent::FreeLicense { app_id, granted, failed })).await;
+            }
+            store::StoreCmOutcome::RegisterKey { success, message } => {
+                if success {
+                    self.request_library_rebuild();
+                }
+                self.emit(Event::Store(StoreEvent::RegisterKey { success, message })).await;
+            }
+        }
+        self.resume_pending().await;
+    }
+
+    /// A new licence was added: ask Steam for the owned games and rebuild
+    /// the library so the new game appears with its "In Library" badge.
+    fn request_library_rebuild(&mut self) {
+        self.rebuild_library_pending = true;
+        self.start_rebuild_refresh();
+    }
+
+    fn start_rebuild_refresh(&mut self) {
+        if !self.rebuild_library_pending || self.refresh_task.is_some() || self.session.is_none() {
+            return;
+        }
+        self.rebuild_library_pending = false;
+        self.start_refresh_inner(true);
     }
 
     // -- official Steam client ----------------------------------------------
@@ -1646,7 +1924,9 @@ impl Actor {
                         Some(AfterRelogin::Install(id)) => {
                             let wanted = matches!(
                                 self.game(id).map(|game| &game.status),
-                                Some(InstallStatus::Installing { .. }) | Some(InstallStatus::Paused { .. })
+                                Some(InstallStatus::Installing { .. })
+                                    | Some(InstallStatus::Paused { .. })
+                                    | Some(InstallStatus::Updating { .. })
                             );
                             if wanted {
                                 Box::pin(self.start_install(id)).await;
@@ -1658,7 +1938,10 @@ impl Actor {
                         _ => {}
                     }
                     if let Some(id) = self.pending_install.take() {
-                        if matches!(self.game(id).map(|game| &game.status), Some(InstallStatus::Installing { .. })) {
+                        if matches!(
+                            self.game(id).map(|game| &game.status),
+                            Some(InstallStatus::Installing { .. } | InstallStatus::Updating { .. })
+                        ) {
                             Box::pin(self.start_install(id)).await;
                         }
                     }
@@ -1697,10 +1980,16 @@ impl Actor {
                 } else {
                     let _ = self.save_session(false);
                 }
+                self.updates.clear();
+                self.update_restore = None;
                 self.emit_library().await;
                 self.emit_friends().await;
                 self.emit(Event::LoggedIn { account, remember }).await;
+                // Check the installed games for a newer build on Steam.
+                self.request_update_check().await;
                 self.start_art_job();
+                self.store_wishlist = StoreWishlist::default();
+                self.queue_store_cm(store::StoreCmJob::WishlistLoad);
             }
             LoginEnd::Failed {
                 connection,
@@ -1888,6 +2177,10 @@ impl Actor {
     /// Refresh playtime and last played from Steam (after a game stops) and
     /// keep the session alive while the app is idle.
     fn start_refresh(&mut self) {
+        self.start_refresh_inner(false);
+    }
+
+    fn start_refresh_inner(&mut self, rebuild: bool) {
         if self.refresh_task.is_some() {
             return;
         }
@@ -1901,11 +2194,13 @@ impl Actor {
                     session,
                     owned: Some(owned),
                     dead: false,
+                    rebuild,
                 },
                 Err(error) => RefreshEnd {
                     session,
                     owned: None,
                     dead: library::session_dead(&error),
+                    rebuild,
                 },
             }
         }));
@@ -1940,12 +2235,35 @@ impl Actor {
         if end.dead {
             // The CM connection was closed (for example while idle). Sign in
             // again with the refresh token so the next action still works.
+            if end.rebuild {
+                self.rebuild_library_pending = true;
+            }
             self.on_dead_connection();
             return;
         }
         self.session = Some(end.session);
         self.last_session_ping = Instant::now();
         let library_changed = match end.owned.as_deref() {
+            Some(owned) if end.rebuild => {
+                // A free licence or product key was added: rebuild the whole
+                // library so the new game shows up. Keep a running game as
+                // Running and drop update marks for games that are gone.
+                self.build_library(owned);
+                if let Some(running) = &self.running {
+                    if let Some(game) = self.game_mut(running.session.app_id) {
+                        game.status = InstallStatus::Running;
+                    }
+                }
+                let still_here: HashSet<AppId> = self
+                    .games
+                    .iter()
+                    .filter(|game| game.status.is_installed_or_better())
+                    .map(|game| game.app_id)
+                    .collect();
+                self.updates.retain(|id| still_here.contains(id));
+                self.start_art_job();
+                true
+            }
             Some(owned) => self.merge_playtime(owned),
             None => false,
         };
@@ -1981,6 +2299,10 @@ impl Actor {
         self.details_rx = None;
         self.details_requested.clear();
         self.refresh_task = None;
+        self.updates_task = None;
+        self.updates_pending = false;
+        self.updates.clear();
+        self.update_restore = None;
         self.social_task = None;
         self.chat_task = None;
         self.pending_chat.clear();
@@ -1996,6 +2318,14 @@ impl Actor {
         self.ach_icons_task = None;
         self.ach_icons_rx = None;
         self.ach_icons_wanted = None;
+        self.store_http_task = None;
+        self.pending_store_http.clear();
+        self.store_images_requested.clear();
+        self.store_cm_task = None;
+        self.store_cm_running = None;
+        self.pending_store_cm.clear();
+        self.store_wishlist = StoreWishlist::default();
+        self.rebuild_library_pending = false;
         self.verify_app = None;
         self.verify_restore = None;
         self.social.clear();
@@ -2101,6 +2431,143 @@ impl Actor {
         Box::pin(self.start_install(id)).await;
     }
 
+    /// Start the update of an installed game to the newer build Steam has.
+    async fn on_update(&mut self, id: AppId) {
+        if self.install_run.is_some()
+            || self
+                .games
+                .iter()
+                .any(|game| game.status.is_downloading() || game.status.is_verifying())
+            || self.launching.is_some()
+            || self.running.is_some()
+        {
+            return;
+        }
+        if !self.updates.contains(&id) {
+            return;
+        }
+        let Some(game) = self.game(id) else {
+            return;
+        };
+        let InstallStatus::Installed { install_dir, size_on_disk_bytes } = &game.status else {
+            return;
+        };
+        let install_dir = install_dir.clone();
+        let size_on_disk_bytes = *size_on_disk_bytes;
+        // The copy in the official Steam client's library belongs to Steam.
+        if installed::is_steam_client_install(id.0, &install_dir) {
+            return;
+        }
+        self.update_restore = Some((id, install_dir, size_on_disk_bytes));
+        if let Some(game) = self.game_mut(id) {
+            game.status = InstallStatus::Updating {
+                progress: Progress {
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    bytes_per_sec: 0,
+                },
+            };
+        }
+        Box::pin(self.start_install(id)).await;
+    }
+
+    /// Put a game whose update stopped back to Installed. The files stay
+    /// where they are; the old manifest makes the next update pick up from
+    /// them again.
+    fn restore_update(&mut self, app_id: AppId) {
+        let Some((_, install_dir, size_on_disk_bytes)) = self.update_restore.take() else {
+            return;
+        };
+        if let Some(game) = self.game_mut(app_id) {
+            game.status = InstallStatus::Installed {
+                install_dir,
+                size_on_disk_bytes,
+            };
+            game.size_label = size_label(size_on_disk_bytes);
+            game.size_mb = bytes_as_mb(size_on_disk_bytes);
+        }
+    }
+
+    /// Ask for a new check of installed games for updates, and start it
+    /// when the Steam session is free.
+    async fn request_update_check(&mut self) {
+        if self.account.is_none() {
+            return;
+        }
+        self.updates_pending = true;
+        self.start_update_check().await;
+    }
+
+    async fn start_update_check(&mut self) {
+        if !self.updates_pending || self.updates_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let base = PathBuf::from(&self.install_dir);
+        let mut candidates = Vec::new();
+        for game in &self.games {
+            let InstallStatus::Installed { install_dir, .. } = &game.status else {
+                continue;
+            };
+            // Games installed by the official Steam client are updated by Steam.
+            if installed::is_steam_client_install(game.app_id.0, install_dir) {
+                continue;
+            }
+            let Some(details) = installed::read_acf_details(&base, game.app_id.0) else {
+                continue;
+            };
+            if details.build_id == 0 && details.depots.is_empty() {
+                continue;
+            }
+            candidates.push(UpdateCandidate {
+                app_id: game.app_id,
+                build_id: details.build_id,
+                depots: details.depots,
+            });
+        }
+        if candidates.is_empty() {
+            self.updates_pending = false;
+            self.session = Some(session);
+            if !self.updates.is_empty() {
+                self.updates.clear();
+                self.emit_library().await;
+            }
+            return;
+        }
+        self.updates_pending = false;
+        self.updates_task = Some(Box::pin(async move {
+            let (updates, dead) = install::check_updates(&mut session, &candidates).await;
+            UpdateCheckEnd {
+                session: if dead { None } else { Some(session) },
+                updates,
+                dead,
+            }
+        }));
+    }
+
+    async fn on_update_check_end(&mut self, end: UpdateCheckEnd) {
+        self.updates_task = None;
+        if end.dead || end.session.is_none() {
+            // The connection dropped during the check: sign in again and
+            // run the check once more when the session is back.
+            self.session = None;
+            self.updates_pending = true;
+            self.on_dead_connection();
+            return;
+        }
+        self.session = end.session;
+        let mut updates: HashSet<AppId> = end.updates.into_iter().collect();
+        // Only a game that is installed (and not being updated) can have an update.
+        updates.retain(|id| matches!(self.game(*id).map(|game| &game.status), Some(InstallStatus::Installed { .. })));
+        if updates != self.updates {
+            self.updates = updates;
+            self.emit_library().await;
+        }
+        self.resume_pending().await;
+    }
+
     async fn on_queue_move(&mut self, id: AppId, up: bool) {
         let Some(pos) = self.queue.iter().position(|queued| *queued == id) else {
             return;
@@ -2117,6 +2584,7 @@ impl Actor {
         let saved = settings::AppSettings {
             minimize_to_tray: self.minimize_to_tray,
             start_with_windows: self.start_with_windows,
+            developer_mode: self.developer_mode,
             launch_options: self.launch_options.clone(),
         };
         settings::save(&saved);
@@ -2151,7 +2619,8 @@ impl Actor {
         let art_dir = paths::art_cache_dir();
         let details_dir = paths::details_cache_dir();
         let icons_dir = paths::achievement_icon_dir();
-        let bytes = settings::dir_size(&art_dir) + settings::dir_size(&details_dir) + settings::dir_size(&icons_dir);
+        let store_bytes = steam_store::clear_cache().await;
+        let bytes = settings::dir_size(&art_dir) + settings::dir_size(&details_dir) + settings::dir_size(&icons_dir) + store_bytes;
         settings::remove_dir_contents(&art_dir);
         settings::remove_dir_contents(&details_dir);
         settings::remove_dir_contents(&icons_dir);
@@ -2185,7 +2654,7 @@ impl Actor {
         };
         let fresh = !matches!(
             self.game(id).map(|game| &game.status),
-            Some(InstallStatus::Installing { .. } | InstallStatus::Verifying { .. })
+            Some(InstallStatus::Installing { .. } | InstallStatus::Verifying { .. } | InstallStatus::Updating { .. })
         );
         if let Some(game) = self.game_mut(id) {
             if fresh {
@@ -2217,7 +2686,19 @@ impl Actor {
 
         let base_dir = PathBuf::from(&self.install_dir);
         let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
-        let prepare = install::prepare(session, id, name, base_dir, steam_id);
+        // An update changes the installed copy in place and reuses the
+        // files that did not change.
+        let existing = self
+            .update_restore
+            .as_ref()
+            .filter(|(app_id, ..)| *app_id == id)
+            .map(|(_, install_dir, _)| ExistingInstall {
+                install_dir: install_dir.clone(),
+                depots: installed::read_acf_details(&base_dir, id.0)
+                    .map(|details| details.depots)
+                    .unwrap_or_default(),
+            });
+        let prepare = install::prepare(session, id, name, base_dir, steam_id, existing);
         let future: InstallFuture = Box::pin(async move {
             InstallEnd::Prepared {
                 app_id: id,
@@ -2243,7 +2724,9 @@ impl Actor {
                             game.size_label = size_label(total_bytes);
                             game.size_mb = bytes_as_mb(total_bytes);
                             match &mut game.status {
-                                InstallStatus::Installing { progress } | InstallStatus::Verifying { progress } => {
+                                InstallStatus::Installing { progress }
+                                | InstallStatus::Verifying { progress }
+                                | InstallStatus::Updating { progress } => {
                                     // Keep bytes_done so a resumed download continues
                                     // from the shown percentage instead of 0%.
                                     progress.bytes_total = total_bytes;
@@ -2270,6 +2753,18 @@ impl Actor {
                                 self.emit(Event::Verified {
                                     app_id,
                                     failed: Some("The file check was cancelled.".to_string()),
+                                })
+                                .await;
+                                self.session_step_done().await;
+                                return;
+                            }
+                            if self.update_restore.as_ref().is_some_and(|(app, ..)| *app == app_id) {
+                                // Stopping an update keeps the game installed.
+                                self.restore_update(app_id);
+                                self.emit_library().await;
+                                self.emit(Event::UpdateEnded {
+                                    app_id,
+                                    failed: Some("The update was cancelled. Start the update again to finish it.".to_string()),
                                 })
                                 .await;
                                 self.session_step_done().await;
@@ -2323,6 +2818,18 @@ impl Actor {
                                 self.emit(Event::Verified {
                                     app_id,
                                     failed: Some("The file check was cancelled.".to_string()),
+                                })
+                                .await;
+                                self.session_step_done().await;
+                                return;
+                            }
+                            if self.update_restore.as_ref().is_some_and(|(app, ..)| *app == app_id) {
+                                // Stopping an update keeps the game installed.
+                                self.restore_update(app_id);
+                                self.emit_library().await;
+                                self.emit(Event::UpdateEnded {
+                                    app_id,
+                                    failed: Some("The update was cancelled. Start the update again to finish it.".to_string()),
                                 })
                                 .await;
                                 self.session_step_done().await;
@@ -2383,7 +2890,7 @@ impl Actor {
         self.rate = Some((bytes, now, rate));
         if let Some(game) = self.game_mut(AppId(progress.app_id)) {
             match &mut game.status {
-                InstallStatus::Installing { progress: shown } => {
+                InstallStatus::Installing { progress: shown } | InstallStatus::Updating { progress: shown } => {
                     shown.bytes_total = progress.total.max(bytes);
                     shown.bytes_done = bytes;
                     shown.bytes_per_sec = rate.max(0.0) as u64;
@@ -2403,6 +2910,26 @@ impl Actor {
 
     async fn finish_install(&mut self, app_id: AppId, install_dir: PathBuf, size_bytes: u64) {
         self.rate = None;
+        if self.update_restore.as_ref().is_some_and(|(app, ..)| *app == app_id) {
+            // An update finished: the game stays installed with the new build.
+            self.update_restore = None;
+            self.updates.remove(&app_id);
+            let label = size_label(size_bytes);
+            if let Some(game) = self.game_mut(app_id) {
+                let installed_unix = library::install_time(&install_dir);
+                game.status = InstallStatus::Installed {
+                    install_dir,
+                    size_on_disk_bytes: size_bytes,
+                };
+                game.installed_unix = installed_unix;
+                game.size_mb = bytes_as_mb(size_bytes);
+                game.size_label = label;
+            }
+            self.emit_library().await;
+            self.emit(Event::UpdateEnded { app_id, failed: None }).await;
+            self.promote_next().await;
+            return;
+        }
         if self.verify_app == Some(app_id) {
             // A file check finished: the game stays installed, it is not a
             // new download.
@@ -2466,6 +2993,14 @@ impl Actor {
             }
             self.emit_library().await;
             self.emit(Event::Verified { app_id, failed: Some(message) }).await;
+            self.promote_next().await;
+            return;
+        }
+        if self.update_restore.as_ref().is_some_and(|(app, ..)| *app == app_id) {
+            // A failed update keeps the game at its old build.
+            self.restore_update(app_id);
+            self.emit_library().await;
+            self.emit(Event::UpdateEnded { app_id, failed: Some(message) }).await;
             self.promote_next().await;
             return;
         }
@@ -2601,6 +3136,27 @@ impl Actor {
             self.promote_next().await;
             return;
         }
+        if matches!(&game.status, InstallStatus::Updating { .. }) {
+            // Stopping an update keeps the game installed.
+            let preparing = matches!(&self.install_run, Some(run) if run.app_id() == id && matches!(run, InstallRun::Preparing { .. }));
+            if preparing {
+                self.cancel_after_prepare = Some(id);
+                return;
+            }
+            if matches!(&self.install_run, Some(run) if run.app_id() == id) {
+                self.install_run = None;
+            }
+            self.rate = None;
+            self.restore_update(id);
+            self.emit_library().await;
+            self.emit(Event::UpdateEnded {
+                app_id: id,
+                failed: Some("The update was cancelled. Start the update again to finish it.".to_string()),
+            })
+            .await;
+            self.promote_next().await;
+            return;
+        }
         match &game.status {
             InstallStatus::Queued => {
                 self.queue.retain(|queued| *queued != id);
@@ -2678,6 +3234,7 @@ impl Actor {
             self.queue_presence(None);
         }
         let _ = installed::remove_install(&base, id.0, dir.as_deref());
+        self.updates.remove(&id);
         if let Some(game) = self.game_mut(id) {
             game.status = InstallStatus::NotInstalled;
             game.size_label = "—".to_string();
@@ -2964,8 +3521,10 @@ impl Actor {
                 }
             }
         }
+        self.updates.clear();
         self.emit_library().await;
         self.emit(Event::InstallDirChanged).await;
+        self.request_update_check().await;
     }
 
     // -- timers -------------------------------------------------------------

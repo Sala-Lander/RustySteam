@@ -95,6 +95,29 @@ svg_icon!(
        <path d="M10.6 13.4L20 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
 );
 svg_icon!(
+    STORE,
+    r#"<path d="M5 8.5h14l-1.1 10.6a1.6 1.6 0 0 1-1.6 1.4H7.7a1.6 1.6 0 0 1-1.6-1.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M8.5 8.5V7a3.5 3.5 0 0 1 7 0v1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+svg_icon!(
+    HEART,
+    r#"<path d="M12 20.2S4 15.3 4 9.4A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.4c0 5.9-8 10.8-8 10.8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    HEART_FILLED,
+    r#"<path d="M12 20.2S4 15.3 4 9.4A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.4c0 5.9-8 10.8-8 10.8z"/>"#
+);
+svg_icon!(
+    THUMB_UP,
+    r#"<path d="M7 10.5v9H4.5v-9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M7 10.5l4-6.2a1.4 1.4 0 0 1 2.5 1.2l-1 4.2h5.2a1.8 1.8 0 0 1 1.7 2.3l-1.7 6.1a2 2 0 0 1-1.9 1.4H7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    THUMB_DOWN,
+    r#"<path d="M7 13.5v-9H4.5v9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M7 13.5l4 6.2a1.4 1.4 0 0 0 2.5-1.2l-1-4.2h5.2a1.8 1.8 0 0 0 1.7-2.3L17.7 5.9A2 2 0 0 0 15.8 4.5H7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
     SETTINGS,
     r#"<rect x="3.5" y="5.6" width="17" height="1.8" rx="0.9"/>
        <circle cx="15" cy="6.5" r="2.6"/>

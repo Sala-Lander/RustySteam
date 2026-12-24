@@ -26,6 +26,7 @@ pub enum Message {
     DirEditRequested,
     MinimizeToTrayToggled(bool),
     StartWithWindowsToggled(bool),
+    DeveloperModeToggled(bool),
     ClearCacheRequested,
 }
 
@@ -37,6 +38,7 @@ pub fn view<'a>(
     install_dir: &str,
     minimize_to_tray: bool,
     start_with_windows: bool,
+    developer_mode: bool,
     tokens: Tokens,
 ) -> Element<'a, Message> {
     let head = container(
@@ -297,7 +299,7 @@ pub fn view<'a>(
             text("Downloaded covers and game info")
                 .size(14)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("RustySteam stores these files in %LOCALAPPDATA%\\RustySteam so they load fast. Clearing them frees disk space; they are downloaded again when needed.")
+            text("RustySteam stores cover art, game info, icons and Store images so they load fast. Clearing them frees disk space; they are downloaded again when needed.")
                 .size(12)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .width(Length::Fill),
@@ -311,6 +313,26 @@ pub fn view<'a>(
     .into();
     let cache_card = card(column![card_title("Cache"), cache_row].spacing(0));
 
+    // -- Developer -----------------------------------------------------------
+    let developer_row: Element<'a, Message> = row![
+        column![
+            text("Developer mode")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("Shows the Unlock and Lock buttons on achievements. A change is saved to your real Steam account at once and changes your progress. Keep this off for normal use.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(developer_mode, tokens).on_toggle(Message::DeveloperModeToggled(!developer_mode)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let developer_card = card(column![card_title("Developer"), developer_row].spacing(0));
+
     // -- About -------------------------------------------------------------
     let about_rows: Vec<Element<'a, Message>> = vec![
         over_row("Version", "0.1.0 · work in progress"),
@@ -323,14 +345,14 @@ pub fn view<'a>(
     );
 
     let content = container(
-        column![account_card, appearance_card, downloads_card, system_card, cache_card, about_card]
+        column![account_card, appearance_card, downloads_card, system_card, cache_card, developer_card, about_card]
             .spacing(14)
             .width(Length::Fill),
     )
     .width(Length::Fill)
     .max_width(760.0);
 
-    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 28.0, 32.0, 28.0)))
+    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 38.0, 32.0, 28.0)))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::scrollable_style);
