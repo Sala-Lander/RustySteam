@@ -16,10 +16,27 @@ cache:
 # Rust and Inno Setup are already on the AppVeyor Windows images; make sure
 # the stable toolchain is the default and install Inno Setup only if missing.
 install:
-  - rustup default stable
+  - ps: |
+      # Rust is not preinstalled on this AppVeyor image, so install it first.
+      if (!(Get-Command rustc -ErrorAction SilentlyContinue)) {
+        choco install rustup.install -y --no-progress
+      }
+      $cargoBin = "$env:USERPROFILE\.cargo\bin"
+      if (!(Test-Path "$cargoBin\rustup.exe")) {
+        throw "rustup install failed"
+      }
+      & "$cargoBin\rustup.exe" default stable
+      # Keep cargo on PATH for the later build steps.
+      $newPath = "$cargoBin;$env:PATH"
+      $env:PATH = $newPath
+      [Environment]::SetEnvironmentVariable("PATH", $newPath, "Machine")
   - rustc --version
   - cargo --version
   - ps: |
+      # protoc is needed to compile the Steam .proto files.
+      if (!(Get-Command protoc -ErrorAction SilentlyContinue)) {
+        choco install protobuf -y --no-progress
+      }
       $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
       if (!(Test-Path $iscc)) {
         choco install innosetup -y --no-progress
