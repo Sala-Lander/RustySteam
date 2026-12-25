@@ -36,6 +36,11 @@ impl ArtCache {
         handle
     }
 
+    /// Drop the cached handle for a file that is no longer shown.
+    pub fn forget(&self, path: &str) {
+        self.files.borrow_mut().remove(path);
+    }
+
     /// Cover art for a game, when the backend downloaded it.
     pub fn cover(&self, game: &Game) -> Option<image::Handle> {
         game.cover_path.as_deref().map(|path| self.file(path))

@@ -118,6 +118,11 @@ svg_icon!(
        <path d="M7 13.5l4 6.2a1.4 1.4 0 0 0 2.5-1.2l-1-4.2h5.2a1.8 1.8 0 0 0 1.7-2.3L17.7 5.9A2 2 0 0 0 15.8 4.5H7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
 );
 svg_icon!(
+    WORKSHOP,
+    r#"<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M4.5 7.8L12 12l7.5-4.2M12 12v8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
     SETTINGS,
     r#"<rect x="3.5" y="5.6" width="17" height="1.8" rx="0.9"/>
        <circle cx="15" cy="6.5" r="2.6"/>

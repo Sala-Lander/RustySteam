@@ -10,35 +10,25 @@ pub fn clean_text(input: &str) -> String {
 
 fn strip_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '<' {
-            out.push(c);
-            continue;
-        }
-        // Read the tag up to '>'. A '<' with no '>' is literal text.
-        let mut tag = String::new();
-        let mut closed = false;
-        for next in chars.by_ref() {
-            if next == '>' {
-                closed = true;
-                break;
-            }
-            if tag.len() < 512 {
-                tag.push(next);
-            }
-        }
-        if !closed {
-            out.push('<');
-            out.push_str(&tag);
-            continue;
-        }
-        let name: String = tag
+    let mut rest = input;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        // A '<' with no '>' is literal text.
+        let Some(end) = after.find('>') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        let tag = &after[..end];
+        let trimmed = tag.trim_start();
+        let closing = trimmed.starts_with('/');
+        let name: String = trimmed
             .trim_start_matches('/')
             .chars()
             .take_while(|ch| ch.is_ascii_alphanumeric())
             .collect::<String>()
             .to_ascii_lowercase();
+        let self_closing = tag.trim_end().ends_with('/');
         match name.as_str() {
             "br" => out.push('\n'),
             "p" | "div" | "li" | "ul" | "ol" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
@@ -47,10 +37,25 @@ fn strip_html(input: &str) -> String {
                     out.push_str("• ");
                 }
             }
-            "img" | "script" | "style" | "video" | "iframe" => {}
+            "script" | "style" | "svg" if !closing && !self_closing => {
+                // Drop the element's text too, up to its closing tag.
+                let remainder = &after[end + 1..];
+                let lower = remainder.to_ascii_lowercase();
+                let close = format!("</{name}");
+                if let Some(close_pos) = lower.find(&close) {
+                    if let Some(gt) = remainder[close_pos..].find('>') {
+                        rest = &remainder[close_pos + gt + 1..];
+                        continue;
+                    }
+                }
+                // No closing tag: the rest of the text belongs to the element.
+                return out;
+            }
             _ => {}
         }
+        rest = &after[end + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -125,7 +130,7 @@ fn strip_bbcode(input: &str) -> String {
     out
 }
 
-fn decode_entities(input: &str) -> String {
+pub(crate) fn decode_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(pos) = rest.find('&') {
@@ -243,6 +248,12 @@ mod tests {
         assert!(clean.contains("• OS: Windows 7"));
         assert!(clean.contains("\"Hi\" & bye"));
         assert!(!clean.contains("<"));
+    }
+
+    #[test]
+    fn drops_script_and_style_text() {
+        let raw = "Before<script>var hidden = 1;</script>Middle<style>.x { color: red; }</style>After<br/>End";
+        assert_eq!(clean_text(raw), "BeforeMiddleAfter\nEnd");
     }
 
     #[test]

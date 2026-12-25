@@ -21,7 +21,7 @@ use crate::motion::{
     self, Curve, DIALOG_IN, DIALOG_MORPH, DIALOG_OUT, SNACK_IN, SNACK_OUT, VIEW_DELAY, VIEW_IN, VIEW_NAV, VIEW_OUT,
 };
 use crate::screens::settings::SpeedLimit;
-use crate::screens::{achievements, cloud, downloads, friends, library, login, settings, store};
+use crate::screens::{achievements, cloud, downloads, friends, library, login, settings, store, workshop};
 use crate::theme::{self, Accent, Tokens};
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::game_tile;
@@ -37,15 +37,17 @@ pub const VIEW_TOTAL: Duration = Duration::from_millis(390);
 pub enum NavDestination {
     Library,
     Store,
+    Workshop,
     Friends,
     Downloads,
     Settings,
 }
 
 impl NavDestination {
-    const ALL: [NavDestination; 5] = [
+    const ALL: [NavDestination; 6] = [
         NavDestination::Library,
         NavDestination::Store,
+        NavDestination::Workshop,
         NavDestination::Friends,
         NavDestination::Downloads,
         NavDestination::Settings,
@@ -55,6 +57,7 @@ impl NavDestination {
         match self {
             NavDestination::Library => "Library",
             NavDestination::Store => "Store",
+            NavDestination::Workshop => "Workshop",
             NavDestination::Friends => "Friends",
             NavDestination::Downloads => "Downloads",
             NavDestination::Settings => "Settings",
@@ -65,6 +68,7 @@ impl NavDestination {
         match self {
             NavDestination::Library => icons::LIBRARY,
             NavDestination::Store => icons::STORE,
+            NavDestination::Workshop => icons::WORKSHOP,
             NavDestination::Friends => icons::FRIENDS,
             NavDestination::Downloads => icons::DOWNLOADS,
             NavDestination::Settings => icons::SETTINGS,
@@ -164,6 +168,8 @@ pub struct App {
     achievements: achievements::State,
     /// Native Steam Store screen state (browse, search, game page, wishlist).
     store: store::State,
+    /// Steam Workshop screen state (browse, subscriptions, downloads).
+    workshop: workshop::State,
     /// The game whose achievements were last requested for the library.
     ach_requested: Option<AppId>,
     /// The installed game whose Steam-library check was last requested.
@@ -212,6 +218,7 @@ pub enum Message {
     Cloud(cloud::Message),
     Achievements(achievements::Message),
     Store(store::Message),
+    Workshop(workshop::Message),
     Downloads(downloads::Message),
     Settings(settings::Message),
     /// The window was asked to close (Alt+F4, taskbar, title bar button).
@@ -266,6 +273,7 @@ impl App {
             cloud: cloud::State::new(),
             achievements: achievements::State::new(),
             store: store::State::new(),
+            workshop: workshop::State::new(),
             ach_requested: None,
             steam_link_checked: None,
             props_tab: PropsTab::General,
@@ -360,6 +368,7 @@ impl App {
             || (self.screen == ScreenKind::Login && self.login.as_ref().is_some_and(|state| state.is_animating(now)))
             || (self.screen == ScreenKind::Main && self.library.is_animating(now))
             || (self.screen == ScreenKind::Main && self.store.is_animating())
+            || (self.screen == ScreenKind::Main && self.workshop.is_animating())
             || (self.screen == ScreenKind::Main && self.achievements.any_saving())
     }
 
@@ -442,6 +451,10 @@ impl App {
             }
             Message::Store(msg) => {
                 self.handle_store(msg);
+                Task::none()
+            }
+            Message::Workshop(msg) => {
+                self.handle_workshop(msg);
                 Task::none()
             }
             Message::Downloads(msg) => {
@@ -700,6 +713,7 @@ impl App {
         self.cloud.reset();
         self.achievements.reset();
         self.store.reset_account();
+        self.workshop.reset_account();
         self.library.clear_steamworks();
         self.nav = NavDestination::Library;
         self.view_transition = None;
@@ -857,6 +871,14 @@ impl App {
                 }
             }
             backend::Event::CacheCleared { bytes } => {
+                self.store.reset_image_cache();
+                for url in self.store.sync_images() {
+                    self.backend.send(Command::StoreImage { url });
+                }
+                self.workshop.reset_image_cache();
+                for url in self.workshop.sync_images() {
+                    self.backend.send(Command::StoreImage { url });
+                }
                 self.show_snack(format!("Cache cleared · {} freed", fmt_disk_bytes(bytes)), None);
             }
             backend::Event::AutostartFailed { message } => {
@@ -895,9 +917,26 @@ impl App {
                 }
             }
             backend::Event::Store(event) => {
+                // Preview images use the Store image queue; the Workshop screen
+                // takes the ones it asked for.
+                if let steam_backend::StoreEvent::Image { url, path } = &event {
+                    self.workshop.on_image(url, path.as_deref());
+                }
                 let applied = self.store.on_event(event);
                 for url in applied.image_urls {
                     self.backend.send(Command::StoreImage { url });
+                }
+                if let Some(message) = applied.snackbar {
+                    self.show_snack(message, None);
+                }
+            }
+            backend::Event::Workshop(event) => {
+                let applied = self.workshop.on_event(event);
+                for url in applied.image_urls {
+                    self.backend.send(Command::StoreImage { url });
+                }
+                if !applied.details.is_empty() {
+                    self.backend.send(Command::WorkshopDetails { ids: applied.details });
                 }
                 if let Some(message) = applied.snackbar {
                     self.show_snack(message, None);
@@ -956,6 +995,7 @@ impl App {
         self.cloud.reset();
         self.achievements.reset();
         self.store.reset_account();
+        self.workshop.reset_account();
         self.library.clear_steamworks();
         self.presence = Presence::Online;
         self.dialog = None;
@@ -987,6 +1027,10 @@ impl App {
             }
             library::Message::LaunchViaSteam(id) => {
                 self.backend.send(Command::LaunchViaSteam { app_id: id });
+            }
+            library::Message::OpenWorkshop(id) => {
+                self.library.update(library::Message::GameSelected(id));
+                self.go_nav(NavDestination::Workshop);
             }
             library::Message::Achievements(msg) => self.handle_achievements(msg),
             other => self.library.update(other),
@@ -1177,6 +1221,11 @@ impl App {
                     self.backend.send(command);
                 }
             }
+            store::Message::SearchShowMore => {
+                if let Some(command) = self.store.show_more_search() {
+                    self.backend.send(command);
+                }
+            }
             store::Message::SearchClear => self.store.clear_search(),
             store::Message::OpenBrowse => self.store.open_browse(),
             store::Message::OpenWishlist => {
@@ -1192,6 +1241,11 @@ impl App {
             store::Message::Back => self.store.back(),
             store::Message::WishlistToggle(id) => {
                 if let Some(command) = self.store.toggle_wishlist(id) {
+                    self.backend.send(command);
+                }
+            }
+            store::Message::WishlistShowMore => {
+                if let Some(command) = self.store.show_more_wishlist() {
                     self.backend.send(command);
                 }
             }
@@ -1225,6 +1279,47 @@ impl App {
                     self.backend.send(command);
                 }
             }
+        }
+        // After a view change, load images that were dropped to save memory.
+        for url in self.store.sync_images() {
+            self.backend.send(Command::StoreImage { url });
+        }
+    }
+
+    fn handle_workshop(&mut self, msg: workshop::Message) {
+        let mut command: Option<Command> = None;
+        match msg {
+            workshop::Message::SortChosen(sort) => command = self.workshop.choose_sort(sort),
+            workshop::Message::SearchChanged(value) => self.workshop.search_changed(value),
+            workshop::Message::SearchSubmit => command = self.workshop.begin_search(),
+            workshop::Message::SearchClear => command = self.workshop.clear_search(),
+            workshop::Message::OpenBrowse => command = self.workshop.open_browse(),
+            workshop::Message::OpenSubscribed => command = self.workshop.open_subscribed(),
+            workshop::Message::OpenInstalled => command = self.workshop.open_installed(),
+            workshop::Message::OpenItem(id) => {
+                for extra in self.workshop.open_item(id) {
+                    self.backend.send(extra);
+                }
+            }
+            workshop::Message::Back => self.workshop.back(),
+            workshop::Message::LoadMore => command = self.workshop.load_more(),
+            workshop::Message::Subscribe(id) | workshop::Message::Unsubscribe(id) => {
+                command = self.workshop.toggle_subscription(id)
+            }
+            workshop::Message::Download(id) => command = self.workshop.download(id),
+            workshop::Message::CancelDownload => command = self.workshop.cancel_download(),
+            workshop::Message::Remove(id) => command = self.workshop.remove(id),
+            workshop::Message::OpenUrl(url) => open_browser(&url),
+            workshop::Message::RetryList => command = self.workshop.retry_list(),
+            workshop::Message::RetrySubscribed => command = self.workshop.retry_subscribed(),
+            workshop::Message::RetryDetails(id) => command = self.workshop.retry_details(id),
+        }
+        if let Some(command) = command {
+            self.backend.send(command);
+        }
+        // After a view change, load previews that were dropped to save memory.
+        for url in self.workshop.sync_images() {
+            self.backend.send(Command::StoreImage { url });
         }
     }
 
@@ -1330,6 +1425,12 @@ impl App {
         self.nav = dest;
         if dest == NavDestination::Store {
             for command in self.store.ensure_loaded() {
+                self.backend.send(command);
+            }
+        }
+        if dest == NavDestination::Workshop {
+            let game = self.library.selected().map(|game| (game.app_id, game.name.clone()));
+            for command in self.workshop.ensure_loaded(game) {
                 self.backend.send(command);
             }
         }
@@ -1461,6 +1562,7 @@ impl App {
                 .view(tokens, now, &self.achievements)
                 .map(Message::Library),
             NavDestination::Store => store::view(&self.store, &self.library, tokens).map(Message::Store),
+            NavDestination::Workshop => workshop::view(&self.workshop, &self.library, tokens).map(Message::Workshop),
             NavDestination::Friends => friends::view(&self.friends, tokens).map(Message::Friends),
             NavDestination::Downloads => downloads::view(&self.library, tokens).map(Message::Downloads),
             NavDestination::Settings => {

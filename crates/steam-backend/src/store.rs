@@ -5,20 +5,21 @@ use std::future::Future;
 use std::pin::Pin;
 
 use steam_session::{LoggedOnSession, RawMessage, SessionError};
-use steam_store::{
-    self, StoreEvent, StoreListing, StoreWishlist,
-};
+use steam_store::{self, StoreEvent, StoreWishlist};
 
 use crate::library;
 
 /// One Store HTTP job. These do not need the Steam session.
 pub enum StoreHttpJob {
     Featured,
-    Search(String),
+    /// One page of a Store search, starting at `start`.
+    Search { query: String, start: usize },
     Details(u32),
     News(u32),
     Reviews(u32),
     Image(String),
+    /// Store cards for a set of apps (a wishlist page or a new wishlist game).
+    Listings(Vec<u32>),
 }
 
 pub type StoreFuture = Pin<Box<dyn Future<Output = StoreEvent> + Send>>;
@@ -27,9 +28,9 @@ pub type StoreFuture = Pin<Box<dyn Future<Output = StoreEvent> + Send>>;
 pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
     match job {
         StoreHttpJob::Featured => StoreEvent::Featured(steam_store::fetch_featured().await),
-        StoreHttpJob::Search(query) => {
-            let result = steam_store::fetch_search(&query).await;
-            StoreEvent::Search { query, result }
+        StoreHttpJob::Search { query, start } => {
+            let result = steam_store::fetch_search_page(&query, start, steam_store::SEARCH_PAGE_SIZE).await;
+            StoreEvent::Search { query, start, result }
         }
         StoreHttpJob::Details(app_id) => {
             let result = steam_store::fetch_details(app_id).await;
@@ -50,6 +51,10 @@ pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
             };
             StoreEvent::Image { url, path }
         }
+        StoreHttpJob::Listings(app_ids) => {
+            let result = steam_store::fetch_listings(&app_ids).await;
+            StoreEvent::Listings { result }
+        }
     }
 }
 
@@ -66,7 +71,7 @@ pub enum StoreCmJob {
 /// What a CM Store job produced.
 pub enum StoreCmOutcome {
     Wishlist(StoreWishlist),
-    WishlistAdded { app_id: u32, card: Option<StoreListing> },
+    WishlistAdded { app_id: u32 },
     WishlistRemoved { app_id: u32 },
     /// A wishlist action failed. `app_id` is `None` for a full wishlist load.
     Failed { app_id: Option<u32>, message: String },
@@ -83,41 +88,38 @@ pub struct StoreCmEnd {
     pub dead: bool,
 }
 
-/// How many wishlist cards are loaded with names, images and prices.
-const WISHLIST_CARD_LIMIT: usize = 24;
+/// How many wishlist cards the backend asks for with the first page.
+pub const WISHLIST_CARD_LIMIT: usize = 24;
 
-pub async fn run_cm(mut session: LoggedOnSession, steam_id: u64, job: StoreCmJob) -> StoreCmEnd {
+pub async fn run_cm(
+    mut session: LoggedOnSession,
+    steam_id: u64,
+    refresh_token: Option<String>,
+    job: StoreCmJob,
+) -> StoreCmEnd {
     let mut dead = false;
     let outcome = match job {
-        StoreCmJob::WishlistLoad => match steam_store::fetch_wishlist(&mut session, steam_id).await {
-            Ok(ids) => {
-                let wanted: Vec<u32> = ids.iter().copied().take(WISHLIST_CARD_LIMIT).collect();
-                let cards = match steam_store::fetch_listings(&wanted).await {
-                    Ok(cards) => cards,
-                    Err(_) => Vec::new(),
-                };
-                StoreCmOutcome::Wishlist(StoreWishlist {
+        StoreCmJob::WishlistLoad => {
+            let token = refresh_token.as_deref().unwrap_or("");
+            match steam_store::fetch_wishlist(&mut session, steam_id, token).await {
+                Ok(ids) => StoreCmOutcome::Wishlist(StoreWishlist {
                     app_ids: ids,
-                    cards,
+                    cards: Vec::new(),
                     error: None,
-                })
-            }
-            Err(error) => {
-                dead = library::session_dead(&error);
-                StoreCmOutcome::Failed {
-                    app_id: None,
-                    message: session_message(&error),
+                }),
+                Err(error) => {
+                    if let steam_store::WishlistError::Session(error) = &error {
+                        dead = library::session_dead(error);
+                    }
+                    StoreCmOutcome::Failed {
+                        app_id: None,
+                        message: wishlist_message(&error),
+                    }
                 }
             }
-        },
+        }
         StoreCmJob::WishlistAdd(app_id) => match steam_store::add_to_wishlist(&mut session, app_id).await {
-            Ok(()) => {
-                let card = match steam_store::fetch_details(app_id).await {
-                    Ok(details) => Some(details.listing()),
-                    Err(_) => None,
-                };
-                StoreCmOutcome::WishlistAdded { app_id, card }
-            }
+            Ok(()) => StoreCmOutcome::WishlistAdded { app_id },
             Err(error) => {
                 dead = library::session_dead(&error);
                 StoreCmOutcome::Failed {
@@ -171,6 +173,13 @@ pub async fn run_cm(mut session: LoggedOnSession, steam_id: u64, job: StoreCmJob
         outcome,
         pushes,
         dead,
+    }
+}
+
+fn wishlist_message(error: &steam_store::WishlistError) -> String {
+    match error {
+        steam_store::WishlistError::Session(error) => session_message(error),
+        steam_store::WishlistError::Message(message) => message.clone(),
     }
 }
 

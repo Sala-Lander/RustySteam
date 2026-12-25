@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::clean::clean_text;
+use crate::clean::{clean_text, decode_entities};
 use crate::client;
 use crate::model::{
     StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePlatforms, StorePrice, StoreReview,
@@ -62,70 +62,167 @@ async fn get_text(url: &str, query: &[(&str, &str)]) -> Result<String, String> {
 
 // -- search ---------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct RawSearch {
-    #[serde(default)]
-    total: u32,
-    #[serde(default)]
-    items: Vec<RawSearchItem>,
-}
+/// How many search results one Store request asks Steam for.
+pub const SEARCH_PAGE_SIZE: usize = 50;
 
 #[derive(Debug, Deserialize)]
-struct RawSearchItem {
+struct RawSearchPage {
     #[serde(default)]
-    id: u32,
+    total_count: u32,
     #[serde(default)]
-    name: String,
+    start: u32,
     #[serde(default)]
-    tiny_image: String,
-    #[serde(default)]
-    price: Option<RawSearchPrice>,
+    results_html: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawSearchPrice {
-    #[serde(default)]
-    currency: String,
-    #[serde(default)]
-    initial: u32,
-    #[serde(rename = "final", default)]
-    final_price: u32,
+fn app_id_from_href(href: &str) -> Option<u32> {
+    let rest = &href[href.find("/app/")? + "/app/".len()..];
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|id| *id > 0)
 }
 
-pub fn parse_search(body: &str) -> Result<StoreSearch, String> {
-    let raw: RawSearch = serde_json::from_str(body).map_err(|_| "Steam sent an unexpected search answer.".to_string())?;
-    let items = raw
-        .items
-        .into_iter()
-        .filter(|item| item.id > 0 && !item.name.trim().is_empty())
-        .map(|item| {
-            let price = item.price.map(|price| {
-                let discount = if price.initial > price.final_price && price.initial > 0 {
-                    (((price.initial - price.final_price) as u64 * 100 + price.initial as u64 / 2) / price.initial as u64) as u32
-                } else {
-                    0
-                };
-                price_from_parts(&price.currency, price.initial, price.final_price, discount)
-            });
-            StoreListing {
-                app_id: item.id,
-                name: item.name.trim().to_string(),
-                image_url: item.tiny_image,
-                price,
-            }
-        })
-        .collect();
-    Ok(StoreSearch { total: raw.total, items })
+fn attr_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
-/// Search the Store with `storesearch` (English, Belgium region).
-pub async fn fetch_search(term: &str) -> Result<StoreSearch, String> {
+fn text_after<'a>(text: &'a str, marker: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let open = rest.find('>')? + 1;
+    let rest = &rest[open..];
+    let end = rest.find(close)?;
+    Some(rest[..end].trim())
+}
+
+/// Price of one search result row from the row's markup.
+fn search_price(row: &str) -> Option<StorePrice> {
+    let final_cents: u32 = attr_after(row, "data-price-final=\"")?.parse().ok()?;
+    let final_text = text_after(row, "discount_final_price", "<")
+        .map(clean_text)
+        .filter(|text| !text.is_empty())?;
+    let discount: u32 = attr_after(row, "data-discount=\"")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    if final_cents == 0 {
+        // A zero price with no "Free" text is an unreleased or unavailable item.
+        if !final_text.eq_ignore_ascii_case("free") && discount == 0 {
+            return None;
+        }
+        return Some(StorePrice {
+            currency: "EUR".to_string(),
+            initial: 0,
+            final_price: 0,
+            discount_percent: 0,
+            initial_formatted: final_text.clone(),
+            final_formatted: final_text,
+        });
+    }
+    let mut price = StorePrice {
+        currency: "EUR".to_string(),
+        initial: final_cents,
+        final_price: final_cents,
+        discount_percent: 0,
+        initial_formatted: final_text.clone(),
+        final_formatted: final_text,
+    };
+    if discount > 0 && discount < 100 {
+        // Steam does not always print the old price; work it back from the
+        // discount percentage and the exact final price in cents.
+        let initial = ((final_cents as u64 * 100 + (100 - discount) as u64 / 2) / (100 - discount) as u64) as u32;
+        price.initial = initial;
+        price.discount_percent = discount;
+        price.initial_formatted = text_after(row, "discount_original_price", "<")
+            .map(clean_text)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| format_money("EUR", initial));
+    }
+    Some(price)
+}
+
+/// Parse one `search/results` answer (JSON with a `results_html` fragment).
+pub fn parse_search_page(body: &str) -> Result<StoreSearch, String> {
+    let raw: RawSearchPage =
+        serde_json::from_str(body).map_err(|_| "Steam sent an unexpected search answer.".to_string())?;
+    let mut items: Vec<StoreListing> = Vec::new();
+    let mut rows: usize = 0;
+    for chunk in raw.results_html.split("<a href=\"").skip(1) {
+        let href = chunk.split('"').next().unwrap_or("");
+        let row = chunk.split("</a>").next().unwrap_or(chunk);
+        if !row.contains("search_result_row") {
+            continue;
+        }
+        rows += 1;
+        let Some(app_id) = app_id_from_href(href) else {
+            // Bundles and packages have no Store app page.
+            continue;
+        };
+        let name = text_after(row, "class=\"title\"", "</span")
+            .map(clean_text)
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let capsule = row
+            .find("class=\"search_capsule\"")
+            .map(|pos| &row[pos..])
+            .unwrap_or(row);
+        let image_url = attr_after(capsule, "<img src=\"")
+            .map(|url| decode_entities(url.trim()))
+            .unwrap_or_default();
+        let price = search_price(row);
+        items.push(StoreListing {
+            app_id,
+            name,
+            image_url,
+            price,
+        });
+    }
+    let total = raw.total_count;
+    let next_start = if rows == 0 {
+        total as usize
+    } else {
+        (raw.start as usize + rows).min(total as usize)
+    };
+    Ok(StoreSearch {
+        total,
+        items,
+        next_start,
+    })
+}
+
+/// Search one page of the Steam Store (English, Belgium region).
+pub async fn fetch_search_page(term: &str, start: usize, count: usize) -> Result<StoreSearch, String> {
     let term = term.trim();
     if term.is_empty() {
         return Ok(StoreSearch::default());
     }
-    let body = get_text(&format!("{STORE}/api/storesearch/"), &[("term", term), ("l", "english"), ("cc", "BE")]).await?;
-    parse_search(&body)
+    let start = start.to_string();
+    let count = count.max(1).to_string();
+    let body = get_text(
+        &format!("{STORE}/search/results/"),
+        &[
+            ("query", ""),
+            ("start", start.as_str()),
+            ("count", count.as_str()),
+            ("term", term),
+            ("infinite", "1"),
+            ("cc", "BE"),
+            ("l", "english"),
+        ],
+    )
+    .await?;
+    parse_search_page(&body)
+}
+
+/// Search the first page of the Steam Store.
+pub async fn fetch_search(term: &str) -> Result<StoreSearch, String> {
+    fetch_search_page(term, 0, SEARCH_PAGE_SIZE).await
 }
 
 // -- featured categories --------------------------------------------------
@@ -598,20 +695,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_search_results() {
-        let body = r#"{"total":2,"items":[
-            {"type":"app","name":"Portal 2","id":620,"price":{"currency":"EUR","initial":969,"final":193},
-             "tiny_image":"https://cdn.example/portal.jpg"},
-            {"type":"app","name":"Free Game","id":42,"price":{"currency":"EUR","initial":0,"final":0},
-             "tiny_image":"https://cdn.example/free.jpg"}
-        ]}"#;
-        let result = parse_search(body).unwrap();
-        assert_eq!(result.total, 2);
-        assert_eq!(result.items.len(), 2);
-        assert_eq!(result.items[0].app_id, 620);
-        assert_eq!(result.items[0].price.as_ref().unwrap().discount_percent, 80);
-        assert_eq!(result.items[0].price.as_ref().unwrap().final_formatted, "€ 1,93");
-        assert!(result.items[1].is_free());
+    fn parses_search_page_rows_and_paging() {
+        let body = r#"{"success":1,"total_count":30,"start":10,"results_html":"<a href=\"https://store.steampowered.com/app/620/Portal_2/?snr=1\" data-ds-appid=\"620\" class=\"search_result_row ds_collapse_flag \"><div class=\"search_capsule\"><img src=\"https://cdn.example/p2.jpg?t=1&amp;x=2\" ></div><div class=\"responsive_search_name_combined\"><div class=\"search_name ellipsis\"><span class=\"title\">Portal 2 &amp; Co</span></div><div class=\"search_price_discount_combined\" data-price-final=\"193\"><div class=\"discount_block search_discount_block\" data-price-final=\"193\" data-discount=\"80\"><div class=\"discount_prices\"><div class=\"discount_original_price\">9,69€</div><div class=\"discount_final_price\">1,93€</div></div></div></div></div></a><a href=\"https://store.steampowered.com/bundle/42/x/\" data-ds-bundleid=\"42\" class=\"search_result_row\"><span class=\"title\">Portal Bundle</span></a><a href=\"https://store.steampowered.com/app/440/Team_Fortress_2/\" data-ds-appid=\"440\" class=\"search_result_row\"><div class=\"search_capsule\"><img src=\"https://cdn.example/tf2.jpg\" ></div><span class=\"title\">Team Fortress 2</span><div class=\"search_price_discount_combined\" data-price-final=\"0\"><div class=\"discount_block no_discount\"><div class=\"discount_prices\"><div class=\"discount_final_price free\">Free</div></div></div></div></a>"}"#;
+        let page = parse_search_page(body).unwrap();
+        assert_eq!(page.total, 30);
+        assert_eq!(page.next_start, 13);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].app_id, 620);
+        assert_eq!(page.items[0].name, "Portal 2 & Co");
+        assert_eq!(page.items[0].image_url, "https://cdn.example/p2.jpg?t=1&x=2");
+        let price = page.items[0].price.as_ref().unwrap();
+        assert_eq!(price.discount_percent, 80);
+        assert_eq!(price.final_price, 193);
+        assert_eq!(price.initial_formatted, "9,69€");
+        assert_eq!(price.final_formatted, "1,93€");
+        assert!(page.items[1].is_free());
+    }
+
+    #[test]
+    fn parses_search_page_without_more_results() {
+        let body = r#"{"success":1,"total_count":2,"start":0,"results_html":""}"#;
+        let page = parse_search_page(body).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.next_start, 2);
+        assert!(page.items.is_empty());
     }
 
     #[test]

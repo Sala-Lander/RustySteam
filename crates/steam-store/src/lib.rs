@@ -6,7 +6,7 @@
 //! * a memory + disk image cache in [`cache`] (`%APPDATA%\RustySteam\cache\store`
 //!   on Windows);
 //! * cleaning BBCode/HTML into readable text in [`clean`];
-//! * wishlist calls over the unified protobuf service `Wishlist` in [`wishlist`];
+//! * the wishlist (Web API + unified protobuf service `Wishlist`) in [`wishlist`];
 //! * free licences and Steam key activation over the CM connection in [`licenses`].
 
 mod api;
@@ -21,7 +21,7 @@ use std::time::Duration;
 
 pub use api::{
     fetch_details, fetch_details_many, fetch_featured, fetch_listings, fetch_news, fetch_reviews, fetch_search,
-    format_money,
+    fetch_search_page, format_money, SEARCH_PAGE_SIZE,
 };
 pub use cache::{clear as clear_cache, default_cache_dir, fetch_image, ImageCache};
 pub use clean::{clean_text, truncate_chars};
@@ -29,7 +29,7 @@ pub use licenses::{
     eresult_text, purchase_result_text, register_key, request_free_license, FreeLicenseOutcome, KeyOutcome,
 };
 pub use model::*;
-pub use wishlist::{add_to_wishlist, fetch_wishlist, remove_from_wishlist};
+pub use wishlist::{add_to_wishlist, fetch_wishlist, remove_from_wishlist, WishlistError};
 
 /// Shared HTTP client for all Store requests.
 pub fn client() -> reqwest::Client {

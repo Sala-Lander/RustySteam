@@ -1,0 +1,25 @@
+[package]
+name = "steam-workshop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Steam Workshop for RustySteam: browse, subscribe, download and install Workshop items over the Steam connection."
+publish = false
+
+[dependencies]
+steam-protos = { path = "../steam-protos" }
+steam-session = { path = "../steam-session" }
+steam-content = { path = "../steam-content" }
+steam-crypto = { path = "../steam-crypto" }
+steam-install = { path = "../steam-install" }
+steam-store = { path = "../steam-store" }
+steam-vdf = { path = "../steam-vdf" }
+reqwest = { workspace = true, features = ["stream"] }
+prost = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
+thiserror = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

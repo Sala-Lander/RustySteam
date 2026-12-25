@@ -105,6 +105,8 @@ pub enum Message {
     PropertiesRequested(AppId),
     /// Start the game through the official Steam client.
     LaunchViaSteam(AppId),
+    /// Open the Steam Workshop of this game.
+    OpenWorkshop(AppId),
     /// An action in the "most recent achievements" block.
     Achievements(achievements::Message),
     /// Wheel / trackpad scroll of the game list (positive scrolls down).
@@ -921,7 +923,19 @@ impl State {
         // invites, the overlay and anti-cheat work.
         let show_steam = matches!(game.status, InstallStatus::Installed { .. })
             && self.steamworks.contains(&game.app_id);
-        let mut action_items: Vec<Element<'_, Message>> = vec![primary, properties.into()];
+        let workshop_button = AnimatedButton::new(
+            row![
+                icon(icons::WORKSHOP, 18.0, move |_t| tokens.on_secondary_container()),
+                text("Workshop").size(15),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(15.0, 24.0, 15.0, 24.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::OpenWorkshop(game.app_id))
+        .style(theme::button_style::tonal(tokens));
+        let mut action_items: Vec<Element<'_, Message>> = vec![primary, properties.into(), workshop_button.into()];
         if show_steam {
             let steam_button = AnimatedButton::new(
                 row![

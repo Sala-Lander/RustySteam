@@ -4,7 +4,7 @@
 //! dark Material cards, chips and buttons as the rest of the app; data comes
 //! from the backend over the bridge and images from the local image cache.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use iced::widget::{column, container, image, mouse_area, row, scrollable, stack, text, text_input};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
@@ -24,10 +24,13 @@ use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::spinner::Spinner;
 
 const CARD_WIDTH: f32 = 240.0;
-const MAX_FEATURED_CARDS: usize = 12;
-const MAX_SEARCH_CARDS: usize = 24;
 const MAX_SCREENSHOTS: usize = 6;
-const MAX_WISHLIST_CARDS: usize = 24;
+/// How many wishlist games one extra page loads.
+const WISHLIST_PAGE: usize = 24;
+/// How many loaded images the Store screen keeps at once. Older images that
+/// the current view does not show are dropped first; they load again from the
+/// disk cache when the user goes back to them.
+const MAX_STORE_IMAGES: usize = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -47,12 +50,15 @@ pub struct Applied {
 pub enum Message {
     SearchChanged(String),
     SearchSubmit,
+    SearchShowMore,
     SearchClear,
     OpenBrowse,
     OpenWishlist,
     OpenGame(u32),
     Back,
     WishlistToggle(u32),
+    /// Load the next page of wishlist games with cards.
+    WishlistShowMore,
     ClaimFree(u32),
     BuyOnSteam(u32),
     OpenUrl(String),
@@ -76,6 +82,9 @@ pub struct State {
     search_loading: bool,
     search_result: Option<StoreSearch>,
     search_error: Option<String>,
+    /// Start index of the next page of search results.
+    search_next_start: usize,
+    search_more_loading: bool,
     featured: Option<StoreFeatured>,
     featured_loading: bool,
     featured_error: Option<String>,
@@ -91,7 +100,12 @@ pub struct State {
     reviews_loading: bool,
     reviews_error: Option<String>,
     wishlist: HashSet<u32>,
+    /// The wishlist ids in Steam's order.
+    wishlist_order: Vec<u32>,
     wishlist_cards: Vec<StoreListing>,
+    /// Index in `wishlist_order` where the next page starts.
+    wishlist_next_start: usize,
+    wishlist_cards_loading: bool,
     wishlist_loaded: bool,
     wishlist_loading: bool,
     wishlist_error: Option<String>,
@@ -99,6 +113,8 @@ pub struct State {
     claiming: Option<u32>,
     images: HashMap<String, String>,
     images_requested: HashSet<String>,
+    image_order: VecDeque<String>,
+    images_failed: HashSet<String>,
     art: art::ArtCache,
     activate_open: bool,
     activate_key: String,
@@ -115,6 +131,8 @@ impl State {
             search_loading: false,
             search_result: None,
             search_error: None,
+            search_next_start: 0,
+            search_more_loading: false,
             featured: None,
             featured_loading: false,
             featured_error: None,
@@ -130,7 +148,10 @@ impl State {
             reviews_loading: false,
             reviews_error: None,
             wishlist: HashSet::new(),
+            wishlist_order: Vec::new(),
             wishlist_cards: Vec::new(),
+            wishlist_next_start: 0,
+            wishlist_cards_loading: false,
             wishlist_loaded: false,
             wishlist_loading: false,
             wishlist_error: None,
@@ -138,6 +159,8 @@ impl State {
             claiming: None,
             images: HashMap::new(),
             images_requested: HashSet::new(),
+            image_order: VecDeque::new(),
+            images_failed: HashSet::new(),
             art: art::ArtCache::new(),
             activate_open: false,
             activate_key: String::new(),
@@ -154,6 +177,8 @@ impl State {
         self.search_loading = false;
         self.search_result = None;
         self.search_error = None;
+        self.search_next_start = 0;
+        self.search_more_loading = false;
         self.wishlist_only = false;
         self.detail_app = None;
         self.detail = None;
@@ -166,12 +191,16 @@ impl State {
         self.reviews_loading = false;
         self.reviews_error = None;
         self.wishlist.clear();
+        self.wishlist_order.clear();
         self.wishlist_cards.clear();
+        self.wishlist_next_start = 0;
+        self.wishlist_cards_loading = false;
         self.wishlist_loaded = false;
         self.wishlist_loading = false;
         self.wishlist_error = None;
         self.wishlist_busy = None;
         self.claiming = None;
+        self.images_failed.clear();
         self.activate_open = false;
         self.activate_key.clear();
         self.activate_busy = false;
@@ -182,10 +211,12 @@ impl State {
     pub fn is_animating(&self) -> bool {
         self.featured_loading
             || self.search_loading
+            || self.search_more_loading
             || self.detail_loading
             || self.news_loading
             || self.reviews_loading
             || self.wishlist_loading
+            || self.wishlist_cards_loading
             || self.activate_busy
             || self.wishlist_busy.is_some()
             || self.claiming.is_some()
@@ -214,6 +245,8 @@ impl State {
         self.submitted_query = None;
         self.search_result = None;
         self.search_error = None;
+        self.search_next_start = 0;
+        self.search_more_loading = false;
         self.search_loading = false;
         self.view = View::Browse;
     }
@@ -228,9 +261,26 @@ impl State {
         self.search_loading = true;
         self.search_error = None;
         self.search_result = None;
+        self.search_next_start = 0;
+        self.search_more_loading = false;
         self.wishlist_only = false;
         self.view = View::Browse;
         Some(Command::StoreSearch { query })
+    }
+
+    /// Ask for the next page of search results.
+    pub fn show_more_search(&mut self) -> Option<Command> {
+        let query = self.submitted_query.clone()?;
+        if self.search_loading || self.search_more_loading {
+            return None;
+        }
+        let result = self.search_result.as_ref()?;
+        if self.search_next_start >= result.total as usize {
+            return None;
+        }
+        let start = self.search_next_start;
+        self.search_more_loading = true;
+        Some(Command::StoreSearchMore { query, start })
     }
 
     pub fn open_browse(&mut self) {
@@ -363,11 +413,28 @@ impl State {
         Some(Command::StoreWishlistLoad)
     }
 
-    fn want_image(&mut self, url: &str, out: &mut Vec<String>) {
-        if url.is_empty() || self.images.contains_key(url) || self.images_requested.contains(url) {
-            return;
+    /// Ask for the next page of wishlist cards.
+    pub fn show_more_wishlist(&mut self) -> Option<Command> {
+        if self.wishlist_cards_loading || self.wishlist_next_start >= self.wishlist_order.len() {
+            return None;
         }
-        if self.images_requested.len() >= 600 {
+        let start = self.wishlist_next_start;
+        let end = (start + WISHLIST_PAGE).min(self.wishlist_order.len());
+        let app_ids: Vec<u32> = self.wishlist_order[start..end].to_vec();
+        if app_ids.is_empty() {
+            return None;
+        }
+        self.wishlist_next_start = end;
+        self.wishlist_cards_loading = true;
+        Some(Command::StoreWishlistMore { app_ids })
+    }
+
+    fn want_image(&mut self, url: &str, out: &mut Vec<String>) {
+        if url.is_empty()
+            || self.images.contains_key(url)
+            || self.images_requested.contains(url)
+            || self.images_failed.contains(url)
+        {
             return;
         }
         self.images_requested.insert(url.to_string());
@@ -380,38 +447,131 @@ impl State {
         }
     }
 
+    /// Image URLs of the data the current view shows.
+    fn view_image_urls(&self) -> Vec<String> {
+        let mut urls: Vec<String> = Vec::new();
+        if self.view == View::Detail {
+            if let Some(detail) = &self.detail {
+                if self.detail_app == Some(detail.app_id) {
+                    urls.push(detail.header_image.clone());
+                    urls.extend(
+                        detail
+                            .screenshots
+                            .iter()
+                            .take(MAX_SCREENSHOTS)
+                            .map(|shot| shot.thumbnail.clone()),
+                    );
+                }
+            }
+            return urls;
+        }
+        if self.submitted_query.is_some() {
+            if let Some(search) = &self.search_result {
+                urls.extend(search.items.iter().map(|listing| listing.image_url.clone()));
+            }
+        } else if self.wishlist_only {
+            urls.extend(self.wishlist_cards.iter().map(|listing| listing.image_url.clone()));
+        } else if let Some(featured) = &self.featured {
+            for category in [&featured.specials, &featured.top_sellers, &featured.new_releases, &featured.coming_soon] {
+                urls.extend(category.iter().map(|listing| listing.image_url.clone()));
+            }
+        }
+        urls
+    }
+
+    /// Keep the loaded-image window small and make sure the current view has
+    /// its images. Returns URLs the app still has to ask the backend for.
+    pub fn sync_images(&mut self) -> Vec<String> {
+        let needed: HashSet<String> = self.view_image_urls().into_iter().filter(|url| !url.is_empty()).collect();
+        // Over the window size: forget images that the current view does not show.
+        while self.images.len() > MAX_STORE_IMAGES {
+            let Some(url) = self.image_order.iter().find(|url| !needed.contains(*url)).cloned() else {
+                break;
+            };
+            self.image_order.retain(|queued| queued != &url);
+            if let Some(path) = self.images.remove(&url) {
+                self.art.forget(&path);
+            }
+        }
+        let mut out = Vec::new();
+        for url in self.view_image_urls() {
+            self.want_image(&url, &mut out);
+        }
+        out
+    }
+
+    /// Forget every loaded Store image (after Settings > Clear cache).
+    pub fn reset_image_cache(&mut self) {
+        for path in self.images.values() {
+            self.art.forget(path);
+        }
+        self.images.clear();
+        self.images_requested.clear();
+        self.image_order.clear();
+        self.images_failed.clear();
+    }
+
     /// Apply an update from the backend and return the follow-up work for
     /// the app (image downloads and an optional snackbar text).
     pub fn on_event(&mut self, event: StoreEvent) -> Applied {
         let mut images = Vec::new();
         let mut snackbar = None;
+        if !matches!(&event, StoreEvent::Image { .. }) {
+            // New Store data: give images that failed earlier a new chance.
+            self.images_failed.clear();
+        }
         match event {
             StoreEvent::Featured(result) => {
                 self.featured_loading = false;
                 match result {
                     Ok(featured) => {
-                        self.want_listing_images(featured.specials.iter().take(MAX_FEATURED_CARDS), &mut images);
-                        self.want_listing_images(featured.top_sellers.iter().take(MAX_FEATURED_CARDS), &mut images);
-                        self.want_listing_images(featured.new_releases.iter().take(MAX_FEATURED_CARDS), &mut images);
-                        self.want_listing_images(featured.coming_soon.iter().take(MAX_FEATURED_CARDS), &mut images);
+                        self.want_listing_images(&featured.specials, &mut images);
+                        self.want_listing_images(&featured.top_sellers, &mut images);
+                        self.want_listing_images(&featured.new_releases, &mut images);
+                        self.want_listing_images(&featured.coming_soon, &mut images);
                         self.featured = Some(featured);
                         self.featured_error = None;
                     }
                     Err(error) => self.featured_error = Some(error),
                 }
             }
-            StoreEvent::Search { query, result } => {
+            StoreEvent::Search { query, start, result } => {
                 if self.submitted_query.as_deref() != Some(query.as_str()) {
                     return Applied { image_urls: Vec::new(), snackbar: None };
                 }
-                self.search_loading = false;
-                match result {
-                    Ok(search) => {
-                        self.want_listing_images(search.items.iter().take(MAX_SEARCH_CARDS), &mut images);
-                        self.search_result = Some(search);
-                        self.search_error = None;
+                if start == 0 {
+                    self.search_loading = false;
+                    self.search_more_loading = false;
+                    match result {
+                        Ok(search) => {
+                            self.want_listing_images(search.items.iter(), &mut images);
+                            self.search_next_start = search.next_start;
+                            self.search_result = Some(search);
+                            self.search_error = None;
+                        }
+                        Err(error) => self.search_error = Some(error),
                     }
-                    Err(error) => self.search_error = Some(error),
+                } else {
+                    self.search_more_loading = false;
+                    match result {
+                        Ok(page) => {
+                            let Some(current) = self.search_result.as_mut() else {
+                                return Applied { image_urls: Vec::new(), snackbar: None };
+                            };
+                            let mut fresh: Vec<StoreListing> = Vec::new();
+                            for item in page.items {
+                                if !current.items.iter().any(|existing| existing.app_id == item.app_id) {
+                                    fresh.push(item);
+                                }
+                            }
+                            current.total = current.total.max(page.total);
+                            current.items.extend(fresh.iter().cloned());
+                            let next_start = page.next_start.max(start).min(current.total as usize);
+                            self.search_next_start = next_start;
+                            self.want_listing_images(fresh.iter(), &mut images);
+                        }
+                        Err(_) => snackbar = Some("Could not load more search results. Try again.".to_string()),
+                    }
                 }
             }
             StoreEvent::Details { app_id, result } => {
@@ -458,13 +618,31 @@ impl State {
                 }
             }
             StoreEvent::Image { url, path } => {
+                self.images_requested.remove(&url);
                 if let Some(path) = path {
+                    if !self.images.contains_key(&url) {
+                        self.image_order.push_back(url.clone());
+                    }
                     self.images.insert(url, path);
+                } else {
+                    // Remember the miss so the same URL is not asked for in a loop.
+                    self.images_failed.insert(url);
                 }
             }
             StoreEvent::Wishlist(wishlist) => {
                 self.wishlist = wishlist.app_ids.iter().copied().collect();
-                self.want_listing_images(wishlist.cards.iter().take(MAX_WISHLIST_CARDS), &mut images);
+                self.wishlist_order = wishlist.app_ids;
+                let len = self.wishlist_order.len();
+                let first_page = WISHLIST_PAGE.min(len);
+                self.wishlist_next_start = if wishlist.cards.is_empty() {
+                    first_page
+                } else {
+                    wishlist.cards.len().max(first_page).min(len)
+                };
+                // The backend sends the cards in a separate HTTP job, so a
+                // fresh list shows a spinner until that page arrives.
+                self.wishlist_cards_loading = len > 0 && wishlist.cards.is_empty();
+                self.want_listing_images(wishlist.cards.iter(), &mut images);
                 self.wishlist_cards = wishlist.cards;
                 self.wishlist_loading = false;
                 self.wishlist_busy = None;
@@ -477,6 +655,24 @@ impl State {
                         self.wishlist_loaded = true;
                         self.wishlist_error = None;
                     }
+                }
+            }
+            StoreEvent::Listings { result } => {
+                self.wishlist_cards_loading = false;
+                match result {
+                    Ok(cards) => {
+                        for card in cards {
+                            if !self.wishlist.contains(&card.app_id) {
+                                // The game was removed while its card loaded.
+                                continue;
+                            }
+                            if !self.wishlist_cards.iter().any(|existing| existing.app_id == card.app_id) {
+                                self.want_image(&card.image_url, &mut images);
+                                self.wishlist_cards.push(card);
+                            }
+                        }
+                    }
+                    Err(_) => snackbar = Some("Could not load more wishlist games. Try again.".to_string()),
                 }
             }
             StoreEvent::WishlistFailed { app_id, message } => {
@@ -512,6 +708,7 @@ impl State {
                 snackbar = Some(message);
             }
         }
+        images.extend(self.sync_images());
         Applied { image_urls: images, snackbar }
     }
 }
@@ -675,10 +872,23 @@ fn search_results<'a>(
     tokens: Tokens,
 ) -> Element<'a, Message> {
     let mut children: Vec<Element<'a, Message>> = Vec::new();
-    let count = state.search_result.as_ref().map(|result| result.items.len()).unwrap_or(0);
+    let shown = state.search_result.as_ref().map(|result| result.items.len()).unwrap_or(0);
+    let total = state
+        .search_result
+        .as_ref()
+        .map(|result| result.total)
+        .unwrap_or(0)
+        .max(shown as u32);
+    let count_label = if state.search_loading {
+        String::new()
+    } else if total > shown as u32 {
+        format!("Showing {shown} of {total} games")
+    } else {
+        format!("{shown} games")
+    };
     let heading = row![
         text(format!("Results for “{query}”")).size(17).font(medium()),
-        text(if state.search_loading { String::new() } else { format!("{count} games") })
+        text(count_label)
             .size(12)
             .style(text_color(theme::ON_SURFACE_VARIANT)),
         theme::space(Length::Fill, Length::Shrink),
@@ -703,10 +913,44 @@ fn search_results<'a>(
             let cards: Vec<Element<'a, Message>> = result
                 .items
                 .iter()
-                .take(MAX_SEARCH_CARDS)
                 .map(|listing| listing_card(state, library, listing, tokens))
                 .collect();
             children.push(FlowRow::new(cards, 14.0).line_spacing(14.0).width(Length::Fill).into());
+            if (shown as u32) < total {
+                let note = text(format!("Showing {shown} of {total} games."))
+                    .size(12)
+                    .style(text_color(theme::ON_SURFACE_VARIANT));
+                let more_content: Element<'a, Message> = if state.search_more_loading {
+                    row![
+                        Spinner::new(15.0, tokens.on_secondary_container())
+                            .track_visible(false)
+                            .thickness(2.0)
+                            .view(),
+                        text("Loading more…").size(13),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    text("Show more").size(13).into()
+                };
+                let more = AnimatedButton::new(more_content)
+                    .padding(theme::padding4(8.0, 16.0, 8.0, 16.0))
+                    .clip_radius(theme::PILL)
+                    .on_press_maybe(if state.search_more_loading {
+                        None
+                    } else {
+                        Some(Message::SearchShowMore)
+                    })
+                    .disabled(state.search_more_loading)
+                    .style(theme::button_style::tonal(tokens));
+                children.push(
+                    row![note, theme::space(Length::Fill, Length::Shrink), more]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .into(),
+                );
+            }
         }
     }
     column(children).spacing(12).width(Length::Fill).into()
@@ -749,7 +993,7 @@ fn wishlist_view<'a>(state: &'a State, library: &'a library::State, tokens: Toke
 
     if let Some(error) = &state.wishlist_error {
         children.push(error_box(error, "Try again", Message::RetryWishlist, tokens));
-    } else if state.wishlist_loading && state.wishlist_cards.is_empty() {
+    } else if (state.wishlist_loading || state.wishlist_cards_loading) && state.wishlist_cards.is_empty() {
         children.push(loading("Loading your wishlist…", tokens));
     } else if state.wishlist_cards.is_empty() {
         let note = if state.wishlist.is_empty() {
@@ -762,21 +1006,49 @@ fn wishlist_view<'a>(state: &'a State, library: &'a library::State, tokens: Toke
         let cards: Vec<Element<'a, Message>> = state
             .wishlist_cards
             .iter()
-            .take(MAX_WISHLIST_CARDS)
             .map(|listing| listing_card(state, library, listing, tokens))
             .collect();
+        let shown = state.wishlist_cards.len();
+        let total = state.wishlist_order.len().max(state.wishlist.len());
         children.push(FlowRow::new(cards, 14.0).line_spacing(14.0).width(Length::Fill).into());
-        if state.wishlist.len() > state.wishlist_cards.len() {
-            children.push(
-                text(format!(
-                    "Showing the first {} of {} games on your wishlist.",
-                    state.wishlist_cards.len(),
-                    state.wishlist.len()
-                ))
+        if shown < total {
+            let note = text(format!("Showing {shown} of {total} games on your wishlist."))
                 .size(12)
-                .style(text_color(theme::ON_SURFACE_VARIANT))
-                .into(),
-            );
+                .style(text_color(theme::ON_SURFACE_VARIANT));
+            if state.wishlist_next_start < state.wishlist_order.len() {
+                let more_content: Element<'a, Message> = if state.wishlist_cards_loading {
+                    row![
+                        Spinner::new(15.0, tokens.on_secondary_container())
+                            .track_visible(false)
+                            .thickness(2.0)
+                            .view(),
+                        text("Loading more…").size(13),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    text("Show more").size(13).into()
+                };
+                let more = AnimatedButton::new(more_content)
+                    .padding(theme::padding4(8.0, 16.0, 8.0, 16.0))
+                    .clip_radius(theme::PILL)
+                    .on_press_maybe(if state.wishlist_cards_loading {
+                        None
+                    } else {
+                        Some(Message::WishlistShowMore)
+                    })
+                    .disabled(state.wishlist_cards_loading)
+                    .style(theme::button_style::tonal(tokens));
+                children.push(
+                    row![note, theme::space(Length::Fill, Length::Shrink), more]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .into(),
+                );
+            } else {
+                children.push(note.into());
+            }
         }
     }
     column(children).spacing(12).width(Length::Fill).into()
@@ -807,7 +1079,6 @@ fn featured_view<'a>(state: &'a State, library: &'a library::State, tokens: Toke
         }
         let cards: Vec<Element<'a, Message>> = items
             .iter()
-            .take(MAX_FEATURED_CARDS)
             .map(|listing| listing_card(state, library, listing, tokens))
             .collect();
         children.push(

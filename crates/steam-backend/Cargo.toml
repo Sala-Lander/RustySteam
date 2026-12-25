@@ -15,6 +15,7 @@ steam-content = { path = "../steam-content" }
 steam-install = { path = "../steam-install" }
 steam-launch = { path = "../steam-launch" }
 steam-store = { path = "../steam-store" }
+steam-workshop = { path = "../steam-workshop" }
 steam-vdf = { path = "../steam-vdf" }
 steam-protos = { path = "../steam-protos" }
 steam-crypto = { path = "../steam-crypto" }

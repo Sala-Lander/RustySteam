@@ -84,11 +84,14 @@ impl StoreGameDetails {
     }
 }
 
-/// Result of a Store search.
+/// Result of one page of a Store search.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreSearch {
+    /// Total number of results Steam reports for the search.
     pub total: u32,
     pub items: Vec<StoreListing>,
+    /// Start index of the next page. Equal to `total` when there is no next page.
+    pub next_start: usize,
 }
 
 /// The featured categories of the Store home page.
@@ -169,6 +172,7 @@ pub enum StoreEvent {
     Featured(Result<StoreFeatured, String>),
     Search {
         query: String,
+        start: usize,
         result: Result<StoreSearch, String>,
     },
     Details {
@@ -186,6 +190,10 @@ pub enum StoreEvent {
     Image {
         url: String,
         path: Option<String>,
+    },
+    /// Store cards for more wishlist games.
+    Listings {
+        result: Result<Vec<StoreListing>, String>,
     },
     Wishlist(StoreWishlist),
     WishlistFailed {

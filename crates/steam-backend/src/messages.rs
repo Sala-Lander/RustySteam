@@ -83,6 +83,8 @@ pub enum Command {
     StoreFeatured,
     /// Search the Store for a term.
     StoreSearch { query: String },
+    /// Load the next page of a Store search, starting at `start`.
+    StoreSearchMore { query: String, start: usize },
     /// Load the detailed native Store page of one app.
     StoreDetails { app_id: u32 },
     /// Load the latest news and patch notes of one app.
@@ -92,16 +94,40 @@ pub enum Command {
     /// Download (or take from the cache) one Store image; the answer is
     /// `Event::Store(StoreEvent::Image)`.
     StoreImage { url: String },
-    /// Load the wishlist of the signed-in account over the CM connection.
+    /// Load the wishlist of the signed-in account.
     StoreWishlistLoad,
     /// Add one app to the wishlist.
     StoreWishlistAdd { app_id: u32 },
     /// Remove one app from the wishlist.
     StoreWishlistRemove { app_id: u32 },
+    /// Load Store cards (name, image, price) for more wishlist games.
+    StoreWishlistMore { app_ids: Vec<u32> },
     /// Add the free licence of one app to the account.
     StoreClaimFree { app_id: u32 },
     /// Activate a Steam product key (CD key) on the account.
     StoreRegisterKey { key: String },
+    // -- Steam Workshop --
+    /// Load the first page of the Workshop of one game (sorted list, or
+    /// search results when `search` is not empty).
+    WorkshopBrowse { app_id: AppId, sort: steam_workshop::WorkshopSort, search: String },
+    /// Load a later page of the same Workshop list.
+    WorkshopMore { app_id: AppId, sort: steam_workshop::WorkshopSort, search: String, page: u32 },
+    /// Load the account's subscribed Workshop items for one game.
+    WorkshopSubscribed { app_id: AppId },
+    /// Load the installed Workshop items of one game from its record.
+    WorkshopInstalled { app_id: AppId },
+    /// Details of some Workshop items (refresh after a change).
+    WorkshopDetails { ids: Vec<u64> },
+    /// Subscribe to one Workshop item.
+    WorkshopSubscribe { app_id: AppId, item_id: u64 },
+    /// Remove one Workshop item from the subscriptions.
+    WorkshopUnsubscribe { app_id: AppId, item_id: u64 },
+    /// Download (or update) one Workshop item into the game's library folder.
+    WorkshopDownload { app_id: AppId, item_id: u64 },
+    /// Cancel the running Workshop download.
+    WorkshopCancelDownload,
+    /// Remove an installed Workshop item from disk and from the record.
+    WorkshopRemove { app_id: AppId, item_id: u64 },
 }
 
 /// Whether the backend has a working connection to Steam.
@@ -222,4 +248,6 @@ pub enum Event {
     SteamLaunch { app_id: AppId, failed: Option<String> },
     /// Store data, images, wishlist updates, free licences or key activation.
     Store(steam_store::StoreEvent),
+    /// Workshop lists, subscriptions, downloads and installed items.
+    Workshop(steam_workshop::WorkshopEvent),
 }

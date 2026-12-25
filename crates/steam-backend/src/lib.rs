@@ -45,6 +45,7 @@ mod paths;
 pub mod settings;
 mod session_store;
 mod store;
+mod workshop;
 
 pub use messages::*;
 pub use model::*;
@@ -53,6 +54,7 @@ pub use steam_store::{
     StoreEvent, StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePlatforms, StorePrice,
     StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, StoreWishlist,
 };
+pub use steam_workshop::{InstalledWorkshopItem, WorkshopEvent, WorkshopItem, WorkshopPage, WorkshopSort};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -285,6 +287,9 @@ enum Step {
     AchIconsJob,
     StoreHttp(StoreEvent),
     StoreCm(store::StoreCmEnd),
+    WorkshopCm(workshop::WorkshopCmEnd),
+    WorkshopDownload(workshop::WorkshopDownloadEnd),
+    WorkshopProgress(Option<steam_workshop::DownloadProgress>),
 }
 
 /// A sign-in that is waiting for the user to type a Steam Guard code. The
@@ -385,6 +390,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let ach_icons_rx = &mut actor.ach_icons_rx;
             let store_http_task = &mut actor.store_http_task;
             let store_cm_task = &mut actor.store_cm_task;
+            let workshop_cm_task = &mut actor.workshop_cm_task;
+            let workshop_download_task = &mut actor.workshop_download_task;
+            let workshop_progress_rx = &mut actor.workshop_progress_rx;
             let progress_rx = &mut actor.progress_rx;
             let commands = &mut commands;
             async move {
@@ -496,6 +504,19 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<store::StoreCmEnd>().await,
                     }
                 };
+                let workshop_cm = async {
+                    match workshop_cm_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<workshop::WorkshopCmEnd>().await,
+                    }
+                };
+                let workshop_download = async {
+                    match workshop_download_task.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending::<workshop::WorkshopDownloadEnd>().await,
+                    }
+                };
+                let workshop_progress = workshop_progress_rx.recv();
                 let progress = progress_rx.recv();
                 let timer = async {
                     match next {
@@ -522,6 +543,9 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     _ = ach_icons_job => Step::AchIconsJob,
                     event = store_http => Step::StoreHttp(event),
                     end = store_cm => Step::StoreCm(end),
+                    end = workshop_cm => Step::WorkshopCm(end),
+                    end = workshop_download => Step::WorkshopDownload(end),
+                    progress = workshop_progress => Step::WorkshopProgress(progress),
                     message = progress => Step::Progress(message),
                     _ = timer => Step::Timer(Instant::now()),
                     command = commands.recv() => Step::Command(command),
@@ -552,6 +576,10 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             Step::AchIconsJob => actor.on_ach_icons_job().await,
             Step::StoreHttp(event) => actor.on_store_http_end(event).await,
             Step::StoreCm(end) => actor.on_store_cm_end(end).await,
+            Step::WorkshopCm(end) => actor.on_workshop_cm_end(end).await,
+            Step::WorkshopDownload(end) => actor.on_workshop_download_end(end).await,
+            Step::WorkshopProgress(Some(progress)) => actor.on_workshop_progress(progress).await,
+            Step::WorkshopProgress(None) => {}
             Step::Progress(Some(progress)) => actor.on_progress(progress).await,
             Step::Progress(None) => {}
             Step::Timer(now) => actor.on_timer(now).await,
@@ -662,8 +690,11 @@ struct Actor {
     ach_icons_wanted: Option<AppId>,
     /// Native Store HTTP work (public endpoints and images).
     store_http_task: Option<store::StoreFuture>,
+    /// Store API calls waiting (they go before waiting images).
     pending_store_http: VecDeque<store::StoreHttpJob>,
-    /// Image URLs already requested this session (one download per URL).
+    /// Store image URLs waiting for their download.
+    pending_store_images: VecDeque<String>,
+    /// Image URLs that are queued or downloading right now (one download per URL).
     store_images_requested: HashSet<String>,
     /// Native Store CM work (wishlist, free licences, product keys).
     store_cm_task: Option<Pin<Box<dyn Future<Output = store::StoreCmEnd> + Send>>>,
@@ -671,6 +702,20 @@ struct Actor {
     pending_store_cm: VecDeque<store::StoreCmJob>,
     /// The wishlist as last loaded from Steam.
     store_wishlist: StoreWishlist,
+    /// Steam Workshop CM work (browse, subscribed list, subscribe, prepare).
+    workshop_cm_task: Option<Pin<Box<dyn Future<Output = workshop::WorkshopCmEnd> + Send>>>,
+    workshop_cm_running: Option<workshop::WorkshopCmJob>,
+    pending_workshop_cm: VecDeque<workshop::WorkshopCmJob>,
+    /// Workshop items seen in lists, kept for details and downloads.
+    workshop_items: HashMap<u64, steam_workshop::WorkshopItem>,
+    /// Progress reports from the running Workshop download.
+    workshop_progress_tx: mpsc::UnboundedSender<steam_workshop::DownloadProgress>,
+    workshop_progress_rx: mpsc::UnboundedReceiver<steam_workshop::DownloadProgress>,
+    /// The Workshop download running right now, and what it is.
+    workshop_download_task: Option<workshop::WorkshopDownloadFuture>,
+    workshop_download_info: Option<workshop::WorkshopDownloadInfo>,
+    /// A cancel arrived while Steam was still preparing the download.
+    workshop_cancel_prepare: bool,
     /// A new licence was added: rebuild the library from Steam.
     rebuild_library_pending: bool,
     /// The cloud snapshot of the game the Cloud saves screen shows.
@@ -701,6 +746,7 @@ struct Actor {
 impl Actor {
     fn new(events: mpsc::Sender<Event>) -> Self {
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let (workshop_progress_tx, workshop_progress_rx) = mpsc::unbounded_channel();
         let saved = settings::load();
         Self {
             events,
@@ -760,11 +806,21 @@ impl Actor {
             ach_icons_wanted: None,
             store_http_task: None,
             pending_store_http: VecDeque::new(),
+            pending_store_images: VecDeque::new(),
             store_images_requested: HashSet::new(),
             store_cm_task: None,
             store_cm_running: None,
             pending_store_cm: VecDeque::new(),
             store_wishlist: StoreWishlist::default(),
+            workshop_cm_task: None,
+            workshop_cm_running: None,
+            pending_workshop_cm: VecDeque::new(),
+            workshop_items: HashMap::new(),
+            workshop_progress_tx,
+            workshop_progress_rx,
+            workshop_download_task: None,
+            workshop_download_info: None,
+            workshop_cancel_prepare: false,
             rebuild_library_pending: false,
             pending_cloud: None,
             pending_auto_cloud: VecDeque::new(),
@@ -848,6 +904,7 @@ impl Actor {
             || self.cloud_task.is_some()
             || self.ach_task.is_some()
             || self.store_cm_task.is_some()
+            || self.workshop_cm_task.is_some()
     }
 
     /// True when a background task or an install/launch holds the session.
@@ -913,6 +970,7 @@ impl Actor {
         self.start_ach_job();
         self.start_update_check().await;
         self.start_store_cm_job();
+        self.start_workshop_cm_job();
         self.start_rebuild_refresh();
     }
 
@@ -1512,7 +1570,13 @@ impl Actor {
             Command::StoreSearch { query } => {
                 let query = query.trim().to_string();
                 if !query.is_empty() {
-                    self.queue_store_http(store::StoreHttpJob::Search(query));
+                    self.queue_store_http(store::StoreHttpJob::Search { query, start: 0 });
+                }
+            }
+            Command::StoreSearchMore { query, start } => {
+                let query = query.trim().to_string();
+                if !query.is_empty() {
+                    self.queue_store_http(store::StoreHttpJob::Search { query, start });
                 }
             }
             Command::StoreDetails { app_id } => self.queue_store_http(store::StoreHttpJob::Details(app_id)),
@@ -1524,6 +1588,12 @@ impl Actor {
             Command::StoreWishlistRemove { app_id } => {
                 self.queue_store_cm(store::StoreCmJob::WishlistRemove(app_id))
             }
+            Command::StoreWishlistMore { app_ids } => {
+                let app_ids: Vec<u32> = app_ids.into_iter().take(48).collect();
+                if !app_ids.is_empty() {
+                    self.queue_store_http(store::StoreHttpJob::Listings(app_ids));
+                }
+            }
             Command::StoreClaimFree { app_id } => self.queue_store_cm(store::StoreCmJob::ClaimFree(app_id)),
             Command::StoreRegisterKey { key } => {
                 let key = key.trim().to_string();
@@ -1531,6 +1601,18 @@ impl Actor {
                     self.queue_store_cm(store::StoreCmJob::RegisterKey(key));
                 }
             }
+            Command::WorkshopBrowse { app_id, sort, search } => self.on_workshop_browse(app_id, sort, search, 1).await,
+            Command::WorkshopMore { app_id, sort, search, page } => {
+                self.on_workshop_browse(app_id, sort, search, page.max(2)).await
+            }
+            Command::WorkshopSubscribed { app_id } => self.on_workshop_subscribed(app_id).await,
+            Command::WorkshopInstalled { app_id } => self.on_workshop_installed(app_id).await,
+            Command::WorkshopDetails { ids } => self.on_workshop_details(ids).await,
+            Command::WorkshopSubscribe { app_id, item_id } => self.on_workshop_subscribe(app_id, item_id).await,
+            Command::WorkshopUnsubscribe { app_id, item_id } => self.on_workshop_unsubscribe(app_id, item_id).await,
+            Command::WorkshopDownload { app_id, item_id } => self.on_workshop_download(app_id, item_id).await,
+            Command::WorkshopCancelDownload => self.on_workshop_cancel_download().await,
+            Command::WorkshopRemove { app_id, item_id } => self.on_workshop_remove(app_id, item_id).await,
         }
     }
 
@@ -1545,25 +1627,49 @@ impl Actor {
     }
 
     fn queue_store_image(&mut self, url: String) {
-        if url.trim().is_empty() || self.store_images_requested.contains(&url) || self.store_images_requested.len() >= 600 {
+        if url.trim().is_empty() || self.store_images_requested.contains(&url) {
             return;
         }
+        // One image downloads at a time. API calls go before waiting images,
+        // so a list of images never delays a search or a game page. There is
+        // no fixed ceiling on the number of images per session: the UI asks
+        // only for the images of the screen it shows.
         self.store_images_requested.insert(url.clone());
-        self.queue_store_http(store::StoreHttpJob::Image(url));
+        self.pending_store_images.push_back(url);
+        self.start_store_http();
     }
 
     fn start_store_http(&mut self) {
         if self.store_http_task.is_some() {
             return;
         }
-        let Some(job) = self.pending_store_http.pop_front() else {
-            return;
+        let job = match self.pending_store_http.pop_front() {
+            Some(job) => job,
+            None => match self.pending_store_images.pop_front() {
+                Some(url) => store::StoreHttpJob::Image(url),
+                None => return,
+            },
         };
         self.store_http_task = Some(Box::pin(store::run_http(job)));
     }
 
     async fn on_store_http_end(&mut self, event: StoreEvent) {
         self.store_http_task = None;
+        if let StoreEvent::Image { url, .. } = &event {
+            // The URL is no longer on its way; a later request may load it again.
+            self.store_images_requested.remove(url);
+        }
+        if let StoreEvent::Listings { result: Ok(cards) } = &event {
+            // Keep the backend wishlist in step with the cards the UI asked
+            // for. Skip games that were removed from the wishlist meanwhile.
+            for card in cards {
+                if self.store_wishlist.app_ids.contains(&card.app_id)
+                    && !self.store_wishlist.cards.iter().any(|existing| existing.app_id == card.app_id)
+                {
+                    self.store_wishlist.cards.push(card.clone());
+                }
+            }
+        }
         self.emit(Event::Store(event)).await;
         self.start_store_http();
     }
@@ -1598,8 +1704,9 @@ impl Actor {
             return;
         };
         let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        let refresh_token = self.relogin.as_ref().map(|relogin| relogin.refresh_token.clone());
         self.store_cm_running = Some(job.clone());
-        self.store_cm_task = Some(Box::pin(store::run_cm(session, steam_id, job)));
+        self.store_cm_task = Some(Box::pin(store::run_cm(session, steam_id, refresh_token, job)));
     }
 
     async fn on_store_cm_end(&mut self, end: store::StoreCmEnd) {
@@ -1617,21 +1724,30 @@ impl Actor {
         }
         match end.outcome {
             store::StoreCmOutcome::Wishlist(snapshot) => {
+                // Cards come over HTTP in a separate job, so the CM session is
+                // free again straight away.
+                let first_page: Vec<u32> = snapshot
+                    .app_ids
+                    .iter()
+                    .copied()
+                    .take(store::WISHLIST_CARD_LIMIT)
+                    .collect();
                 self.store_wishlist = snapshot.clone();
                 self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+                if !first_page.is_empty() {
+                    self.queue_store_http(store::StoreHttpJob::Listings(first_page));
+                }
             }
-            store::StoreCmOutcome::WishlistAdded { app_id, card } => {
+            store::StoreCmOutcome::WishlistAdded { app_id } => {
                 if !self.store_wishlist.app_ids.contains(&app_id) {
                     self.store_wishlist.app_ids.push(app_id);
-                }
-                if let Some(card) = card {
-                    if !self.store_wishlist.cards.iter().any(|existing| existing.app_id == app_id) {
-                        self.store_wishlist.cards.insert(0, card);
-                    }
                 }
                 self.store_wishlist.error = None;
                 let snapshot = self.store_wishlist.clone();
                 self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+                // Fetch the card of the new game over HTTP, not while the
+                // CM session is held.
+                self.queue_store_http(store::StoreHttpJob::Listings(vec![app_id]));
             }
             store::StoreCmOutcome::WishlistRemoved { app_id } => {
                 self.store_wishlist.app_ids.retain(|id| *id != app_id);
@@ -1990,6 +2106,7 @@ impl Actor {
                 self.start_art_job();
                 self.store_wishlist = StoreWishlist::default();
                 self.queue_store_cm(store::StoreCmJob::WishlistLoad);
+                self.reset_workshop();
             }
             LoginEnd::Failed {
                 connection,
@@ -2320,11 +2437,13 @@ impl Actor {
         self.ach_icons_wanted = None;
         self.store_http_task = None;
         self.pending_store_http.clear();
+        self.pending_store_images.clear();
         self.store_images_requested.clear();
         self.store_cm_task = None;
         self.store_cm_running = None;
         self.pending_store_cm.clear();
         self.store_wishlist = StoreWishlist::default();
+        self.reset_workshop();
         self.rebuild_library_pending = false;
         self.verify_app = None;
         self.verify_restore = None;
@@ -2619,6 +2738,10 @@ impl Actor {
         let art_dir = paths::art_cache_dir();
         let details_dir = paths::details_cache_dir();
         let icons_dir = paths::achievement_icon_dir();
+        // Drop waiting images too; the UI asks for the visible ones again
+        // when it hears that the cache is empty.
+        self.pending_store_images.clear();
+        self.store_images_requested.clear();
         let store_bytes = steam_store::clear_cache().await;
         let bytes = settings::dir_size(&art_dir) + settings::dir_size(&details_dir) + settings::dir_size(&icons_dir) + store_bytes;
         settings::remove_dir_contents(&art_dir);

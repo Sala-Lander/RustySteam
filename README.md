@@ -22,7 +22,8 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 
 ### Store
 - Native Steam Store tab in the sidebar, with the same dark cards and badges as the rest of the app.
-- Search the Store and browse the featured categories: specials, top sellers, new releases and coming soon.
+- Search the Store: results load 50 at a time and **Show more** adds the next 50, up to all results Steam reports.
+- Browse the featured categories: specials, top sellers, new releases and coming soon.
 - A game page with header image, screenshots, description, developer, publisher, platforms, system requirements, price, discount and DLC list.
 - A clear **In Library** badge on games that are already on your account.
 - News and patch notes (BBCode/HTML cleaned to plain text), plus the review score and top user reviews.
@@ -31,7 +32,7 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Wishlist: add or remove games with the heart on cards and game pages, see the wishlist with the **Wishlist** button, and load it from your Steam account.
 - **Buy on Steam** and **Open in Browser** open the game page in your default browser. Payment stays in the browser; RustySteam does not handle payments.
 - Store images are cached in memory and on disk.
-- The wishlist loads 24 games at a time; **Show more** adds the next 24.
+- The wishlist loads from your Steam account, also when your Steam profile is private. It loads 24 games at a time; **Show more** adds the next 24.
 
 ### Steam Workshop
 - Workshop tab in the sidebar for the game selected in your library, plus a **Workshop** button on each game page.

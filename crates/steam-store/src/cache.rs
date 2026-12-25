@@ -10,6 +10,12 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::client;
 
+/// Largest image the Store cache accepts (bytes).
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// Soft size limit for the Store image folder on disk (bytes). When it is
+/// exceeded, the oldest files are removed first.
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Where Store images are cached on disk.
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -68,7 +74,7 @@ impl ImageCache {
             }
             return Ok(target);
         }
-        let response = client()
+        let mut response = client()
             .get(url)
             .send()
             .await
@@ -76,10 +82,20 @@ impl ImageCache {
         if !response.status().is_success() {
             return Err(format!("Image download failed (HTTP {}).", response.status().as_u16()));
         }
-        let bytes = response
-            .bytes()
+        if response.content_length().map(|length| length > MAX_IMAGE_BYTES).unwrap_or(false) {
+            return Err("The image is too large to cache.".to_string());
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| "The image download stopped early.".to_string())?;
+            .map_err(|_| "The image download stopped early.".to_string())?
+        {
+            if bytes.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
+                return Err("The image is too large to cache.".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if bytes.is_empty() {
             return Err("Steam sent an empty image.".to_string());
         }
@@ -98,17 +114,8 @@ impl ImageCache {
         if let Ok(mut map) = self.memory.lock() {
             map.insert(url.to_string(), target.clone());
         }
+        prune_disk_cache(&self.dir, &target, MAX_CACHE_BYTES).await;
         Ok(target)
-    }
-
-    /// True when the image is already on disk (no network needed).
-    pub fn cached_path(&self, url: &str) -> Option<PathBuf> {
-        let target = self.path_for(url);
-        if target.exists() {
-            Some(target)
-        } else {
-            None
-        }
     }
 
     fn path_for(&self, url: &str) -> PathBuf {
@@ -117,6 +124,42 @@ impl ImageCache {
         let hash = format!("{:016x}", hasher.finish());
         let ext = image_extension(url);
         self.dir.join(format!("{hash}.{ext}"))
+    }
+}
+
+/// Remove the oldest cached images when the folder grows past `max_bytes`.
+/// The image that was just saved and unfinished `.part` files are kept.
+async fn prune_disk_cache(dir: &Path, keep: &Path, max_bytes: u64) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) == Some("part") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let len = meta.len();
+        total += len;
+        if path != keep {
+            files.push((path, len, meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 
