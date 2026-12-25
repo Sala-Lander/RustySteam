@@ -33,10 +33,22 @@ install:
   - rustc --version
   - cargo --version
   - ps: |
-      # protoc is needed to compile the Steam .proto files.
-      if (!(Get-Command protoc -ErrorAction SilentlyContinue)) {
-        choco install protobuf -y --no-progress
+      # protoc is needed to compile the Steam .proto files. Download it directly
+      # so we do not depend on a Chocolatey package being on PATH.
+      $protocDir = "$env:USERPROFILE\protoc"
+      $protocExe = "$protocDir\bin\protoc.exe"
+      if (!(Test-Path $protocExe)) {
+        $zip = "$env:TEMP\protoc.zip"
+        Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v27.1/protoc-27.1-win64.zip' -OutFile $zip
+        if (Test-Path $protocDir) { Remove-Item -Recurse -Force $protocDir }
+        New-Item -ItemType Directory -Force -Path $protocDir | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $protocDir -Force
       }
+      if (!(Test-Path $protocExe)) {
+        throw "protoc not found at $protocExe"
+      }
+      $env:PROTOC = $protocExe
+      [Environment]::SetEnvironmentVariable("PROTOC", $protocExe, "Machine")
       $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
       if (!(Test-Path $iscc)) {
         choco install innosetup -y --no-progress
