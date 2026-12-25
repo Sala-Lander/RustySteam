@@ -21,11 +21,8 @@ use std::path::PathBuf;
 fn main() {
     // `prost-build` shells out to a real `protoc` binary. We rely on one being
     // available on PATH (or pointed to by the PROTOC env var). CI installs it
-    // (protobuf-compiler on Linux, the Chocolatey "protobuf" package on
-    // Windows); locally, install protoc the same way.
-    if env::var("PROTOC").is_err() {
-        // Leave PROTOC unset so prost-build searches PATH for `protoc`.
-    }
+    // (protobuf-compiler on Linux, the protobuf download in appveyor.yml).
+    // Locally, install protoc the same way.
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let proto_root = manifest_dir.join("proto").join("steam");
