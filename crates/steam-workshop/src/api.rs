@@ -5,21 +5,29 @@
 //!   items for one app.
 //! * `GetDetails`: details of known item ids.
 //! * `Subscribe` / `Unsubscribe` on the subscription list (`list_type` 1).
+//! * `Vote`, `GetUserVoteSummary` and `SetSubscriptionListFromCollection`
+//!   for votes and collections.
+//! * `Community.GetCommentThread` / `PostCommentToThread` for the comments
+//!   on a Workshop item.
 
 use std::time::Duration;
 
 use prost::Message;
 use steam_protos::{
-    published_file_details, CPublishedFileGetDetailsRequest, CPublishedFileGetDetailsResponse,
-    CPublishedFileGetUserFilesRequest, CPublishedFileGetUserFilesResponse, CPublishedFileQueryFilesRequest,
-    CPublishedFileQueryFilesResponse, CPublishedFileSubscribeRequest, CPublishedFileSubscribeResponse,
-    CPublishedFileUnsubscribeRequest, CPublishedFileUnsubscribeResponse, PublishedFileDetails,
+    published_file_details, CCommunityGetCommentThreadRequest, CCommunityGetCommentThreadResponse,
+    CCommunityPostCommentToThreadRequest, CCommunityPostCommentToThreadResponse, CPublishedFileGetDetailsRequest,
+    CPublishedFileGetDetailsResponse, CPublishedFileGetUserFilesRequest, CPublishedFileGetUserFilesResponse,
+    CPublishedFileGetUserVoteSummaryRequest, CPublishedFileGetUserVoteSummaryResponse, CPublishedFileQueryFilesRequest,
+    CPublishedFileQueryFilesResponse, CPublishedFileSetSubscriptionListFromCollectionRequest,
+    CPublishedFileSetSubscriptionListFromCollectionResponse, CPublishedFileSubscribeRequest, CPublishedFileSubscribeResponse,
+    CPublishedFileUnsubscribeRequest, CPublishedFileUnsubscribeResponse, CPublishedFileVoteRequest, CPublishedFileVoteResponse,
+    PublishedFileDetails,
 };
 use steam_session::{LoggedOnSession, SessionError};
 use steam_store::clean_text;
 
 use crate::error::WorkshopError;
-use crate::model::{WorkshopItem, WorkshopPage, WorkshopSort};
+use crate::model::{WorkshopComment, WorkshopComments, WorkshopItem, WorkshopPage, WorkshopSort};
 
 /// Items per browse page.
 pub const PAGE_SIZE: u32 = 30;
@@ -37,6 +45,15 @@ const METHOD_USER_FILES: &str = "PublishedFile.GetUserFiles#1";
 const METHOD_DETAILS: &str = "PublishedFile.GetDetails#1";
 const METHOD_SUBSCRIBE: &str = "PublishedFile.Subscribe#1";
 const METHOD_UNSUBSCRIBE: &str = "PublishedFile.Unsubscribe#1";
+const METHOD_VOTE: &str = "PublishedFile.Vote#1";
+const METHOD_USER_VOTES: &str = "PublishedFile.GetUserVoteSummary#1";
+const METHOD_COLLECTION: &str = "PublishedFile.SetSubscriptionListFromCollection#1";
+const METHOD_COMMENTS: &str = "Community.GetCommentThread#1";
+const METHOD_POST_COMMENT: &str = "Community.PostCommentToThread#1";
+/// `ECommentThreadType::k_ECommentThreadTypePublishedFile_Public`.
+const COMMENT_THREAD_PUBLISHED_FILE: i32 = 5;
+/// How many comments one request asks for.
+const COMMENT_PAGE: i32 = 50;
 
 async fn call<Req, Resp>(session: &mut LoggedOnSession, method: &str, request: &Req) -> Result<Resp, WorkshopError>
 where
@@ -77,11 +94,12 @@ pub async fn query_files(
         return_tags: Some(true),
         return_kv_tags: Some(false),
         return_previews: Some(true),
-        return_children: Some(false),
+        return_children: Some(sort == WorkshopSort::Collections),
         return_short_description: Some(true),
         return_for_sale_data: Some(false),
         return_metadata: Some(false),
         return_details: Some(true),
+        filetype: sort.file_type(),
         strip_description_bbcode: Some(false),
         ..Default::default()
     };
@@ -144,16 +162,16 @@ pub async fn fetch_subscribed(
     })
 }
 
-/// Details of the given item ids, in the order Steam sends them.
-pub async fn get_details(session: &mut LoggedOnSession, ids: &[u64]) -> Result<Vec<WorkshopItem>, WorkshopError> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
+async fn fetch_details_raw(
+    session: &mut LoggedOnSession,
+    ids: &[u64],
+    include_children: bool,
+) -> Result<Vec<PublishedFileDetails>, WorkshopError> {
     let request = CPublishedFileGetDetailsRequest {
         publishedfileids: ids.iter().copied().take(100).collect(),
         includetags: Some(true),
         includeadditionalpreviews: Some(true),
-        includechildren: Some(false),
+        includechildren: Some(include_children),
         includekvtags: Some(false),
         includevotes: Some(true),
         short_description: Some(true),
@@ -164,7 +182,89 @@ pub async fn get_details(session: &mut LoggedOnSession, ids: &[u64]) -> Result<V
         ..Default::default()
     };
     let response: CPublishedFileGetDetailsResponse = call(session, METHOD_DETAILS, &request).await?;
-    Ok(items_from_proto(&response.publishedfiledetails))
+    Ok(response.publishedfiledetails)
+}
+
+/// Details of the given item ids, in the order Steam sends them. A
+/// collection also brings the details of its items (up to 50).
+pub async fn get_details(session: &mut LoggedOnSession, ids: &[u64]) -> Result<Vec<WorkshopItem>, WorkshopError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let details = fetch_details_raw(session, &ids[..ids.len().min(100)], true).await?;
+    let mut child_ids: Vec<u64> = Vec::new();
+    for entry in &details {
+        for child in &entry.children {
+            let Some(id) = child.publishedfileid else {
+                continue;
+            };
+            if id != 0 && !ids.contains(&id) && !child_ids.contains(&id) {
+                child_ids.push(id);
+            }
+        }
+    }
+    child_ids.truncate(50);
+    let mut items = items_from_proto(&details);
+    if !child_ids.is_empty() {
+        if let Ok(extra) = fetch_details_raw(session, &child_ids, false).await {
+            for item in items_from_proto(&extra) {
+                if !items.iter().any(|existing| existing.id == item.id) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// Vote up (or take the vote back) on one Workshop item.
+pub async fn vote(session: &mut LoggedOnSession, item_id: u64, vote_up: bool) -> Result<(), WorkshopError> {
+    let request = CPublishedFileVoteRequest {
+        publishedfileid: Some(item_id),
+        vote_up: Some(vote_up),
+    };
+    let _: CPublishedFileVoteResponse = call(session, METHOD_VOTE, &request).await?;
+    Ok(())
+}
+
+/// The account's votes for these items as `(item id, voted up)`.
+pub async fn get_user_votes(session: &mut LoggedOnSession, ids: &[u64]) -> Result<Vec<(u64, bool)>, WorkshopError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request = CPublishedFileGetUserVoteSummaryRequest {
+        publishedfileids: ids.iter().copied().take(100).collect(),
+    };
+    let response: CPublishedFileGetUserVoteSummaryResponse = call(session, METHOD_USER_VOTES, &request).await?;
+    Ok(response
+        .summaries
+        .into_iter()
+        .filter_map(|summary| {
+            let id = summary.publishedfileid?;
+            if id == 0 || !summary.vote_for.unwrap_or(false) {
+                return None;
+            }
+            Some((id, true))
+        })
+        .collect())
+}
+
+/// Subscribe the account to every item of a collection (`add_only` keeps the
+/// items that are already in the subscription list).
+pub async fn subscribe_collection(
+    session: &mut LoggedOnSession,
+    app_id: u32,
+    collection_id: u64,
+    add_only: bool,
+) -> Result<(), WorkshopError> {
+    let request = CPublishedFileSetSubscriptionListFromCollectionRequest {
+        appid: Some(app_id),
+        list_type: Some(SUBSCRIBED_LIST),
+        publishedfileid: Some(collection_id),
+        add_only: Some(add_only),
+    };
+    let _: CPublishedFileSetSubscriptionListFromCollectionResponse = call(session, METHOD_COLLECTION, &request).await?;
+    Ok(())
 }
 
 /// Subscribe the account to one Workshop item.
@@ -189,6 +289,62 @@ pub async fn unsubscribe(session: &mut LoggedOnSession, app_id: u32, item_id: u6
         notify_client: Some(true),
     };
     let _: CPublishedFileUnsubscribeResponse = call(session, METHOD_UNSUBSCRIBE, &request).await?;
+    Ok(())
+}
+
+fn comments_from_proto(response: &CCommunityGetCommentThreadResponse) -> WorkshopComments {
+    let comments: Vec<WorkshopComment> = response
+        .comments
+        .iter()
+        .filter(|comment| !comment.deleted.unwrap_or(false) && !comment.hidden.unwrap_or(false))
+        .filter_map(|comment| {
+            let text = clean_text(comment.text.as_deref().unwrap_or(""));
+            if text.is_empty() {
+                return None;
+            }
+            Some(WorkshopComment {
+                id: comment.gidcomment.unwrap_or(0),
+                author: comment.steamid.unwrap_or(0),
+                timestamp: comment.timestamp.unwrap_or(0),
+                text,
+                upvotes: comment.upvotes.unwrap_or(0),
+            })
+        })
+        .collect();
+    WorkshopComments {
+        total: response.total_count.unwrap_or(0).max(comments.len() as i32) as u32,
+        comments,
+        can_post: response.can_post.unwrap_or(true),
+    }
+}
+
+/// Load the comment thread of one Workshop item.
+pub async fn fetch_comments(session: &mut LoggedOnSession, item: &WorkshopItem) -> Result<WorkshopComments, WorkshopError> {
+    let request = CCommunityGetCommentThreadRequest {
+        steamid: Some(item.creator),
+        comment_thread_type: Some(COMMENT_THREAD_PUBLISHED_FILE),
+        gidfeature: Some(item.id),
+        gidfeature2: Some(item.id),
+        start: Some(0),
+        count: Some(COMMENT_PAGE),
+        oldest_first: Some(false),
+        ..Default::default()
+    };
+    let response: CCommunityGetCommentThreadResponse = call(session, METHOD_COMMENTS, &request).await?;
+    Ok(comments_from_proto(&response))
+}
+
+/// Post a comment on one Workshop item.
+pub async fn post_comment(session: &mut LoggedOnSession, item: &WorkshopItem, text: &str) -> Result<(), WorkshopError> {
+    let request = CCommunityPostCommentToThreadRequest {
+        steamid: Some(item.creator),
+        comment_thread_type: Some(COMMENT_THREAD_PUBLISHED_FILE),
+        gidfeature: Some(item.id),
+        gidfeature2: Some(item.id),
+        text: Some(text.to_string()),
+        ..Default::default()
+    };
+    let _: CCommunityPostCommentToThreadResponse = call(session, METHOD_POST_COMMENT, &request).await?;
     Ok(())
 }
 
@@ -247,6 +403,17 @@ fn item_from_proto(details: &PublishedFileDetails) -> Option<WorkshopItem> {
         .filter(|text| !text.trim().is_empty())
         .or_else(|| details.short_description.clone())
         .unwrap_or_default();
+    let children: Vec<u64> = details
+        .children
+        .iter()
+        .filter_map(|child: &published_file_details::Child| child.publishedfileid)
+        .filter(|id| *id != 0)
+        .collect();
+    let (votes_up, votes_down) = details
+        .vote_data
+        .as_ref()
+        .map(|vote| (vote.votes_up.unwrap_or(0), vote.votes_down.unwrap_or(0)))
+        .unwrap_or((0, 0));
     Some(WorkshopItem {
         id,
         app_id: details.consumer_appid.unwrap_or(0),
@@ -262,6 +429,11 @@ fn item_from_proto(details: &PublishedFileDetails) -> Option<WorkshopItem> {
         subscriptions: details.subscriptions.unwrap_or(0),
         favorited: details.favorited.unwrap_or(0),
         views: details.views.unwrap_or(0),
+        file_type: details.file_type.unwrap_or(0),
+        children,
+        votes_up,
+        votes_down,
+        can_subscribe: details.can_subscribe.unwrap_or(true),
         time_created: details.time_created.unwrap_or(0),
         time_updated: details.time_updated.unwrap_or(0),
         legacy_url: details.file_url.clone().unwrap_or_default(),
@@ -335,5 +507,59 @@ mod tests {
         assert_eq!(WorkshopSort::MostSubscribed.query_type(), 9);
         assert_eq!(WorkshopSort::Recent.query_type(), 1);
         assert_eq!(WorkshopSort::TextSearch.query_type(), 12);
+        assert_eq!(WorkshopSort::Collections.file_type(), Some(2));
+        assert_eq!(WorkshopSort::Trend.file_type(), None);
+    }
+
+    #[test]
+    fn collection_children_and_votes_are_kept() {
+        let details = PublishedFileDetails {
+            result: Some(1),
+            publishedfileid: Some(500),
+            title: Some("My Collection".to_string()),
+            file_type: Some(2),
+            children: vec![
+                published_file_details::Child { publishedfileid: Some(1), ..Default::default() },
+                published_file_details::Child { publishedfileid: Some(2), ..Default::default() },
+            ],
+            vote_data: Some(published_file_details::VoteData {
+                votes_up: Some(12),
+                votes_down: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let item = item_from_proto(&details).unwrap();
+        assert!(item.is_collection());
+        assert_eq!(item.children, vec![1, 2]);
+        assert_eq!(item.votes_up, 12);
+        assert_eq!(item.votes_down, 1);
+    }
+
+    #[test]
+    fn comments_are_cleaned_and_empty_ones_skipped() {
+        let response = CCommunityGetCommentThreadResponse {
+            comments: vec![
+                steam_protos::CCommunityComment {
+                    gidcomment: Some(9),
+                    steamid: Some(76561198000000000),
+                    timestamp: Some(1700000000),
+                    text: Some("[b]Great[/b] mod".to_string()),
+                    upvotes: Some(3),
+                    ..Default::default()
+                },
+                steam_protos::CCommunityComment { gidcomment: Some(10), deleted: Some(true), ..Default::default() },
+                steam_protos::CCommunityComment { gidcomment: Some(11), text: Some("  ".to_string()), ..Default::default() },
+            ],
+            total_count: Some(4),
+            can_post: Some(true),
+            ..Default::default()
+        };
+        let comments = comments_from_proto(&response);
+        assert_eq!(comments.total, 4);
+        assert_eq!(comments.comments.len(), 1);
+        assert_eq!(comments.comments[0].text, "Great mod");
+        assert_eq!(comments.comments[0].upvotes, 3);
+        assert!(comments.can_post);
     }
 }

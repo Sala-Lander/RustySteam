@@ -13,7 +13,8 @@ use steam_backend::Command;
 
 use crate::data::art;
 use crate::data::model::{
-    fmt_disk_bytes, AppId, InstallStatus, InstalledWorkshopItem, WorkshopEvent, WorkshopItem, WorkshopSort,
+    fmt_disk_bytes, AppId, InstallStatus, InstalledWorkshopItem, WorkshopComments, WorkshopEvent, WorkshopItem,
+    WorkshopSort,
 };
 use crate::icons::{self, icon};
 use crate::screens::library;
@@ -40,6 +41,8 @@ struct DownloadUi {
     item_id: u64,
     title: String,
     preparing: bool,
+    /// The user paused the download; the files stay on disk.
+    paused: bool,
     bytes_done: u64,
     bytes_total: u64,
 }
@@ -80,18 +83,34 @@ pub enum Message {
     Subscribe(u64),
     Unsubscribe(u64),
     Download(u64),
+    PauseDownload,
+    ResumeDownload,
     CancelDownload,
+    /// Go back to the list of games.
+    OpenGamePicker,
+    /// Open the Workshop of one game from the list.
+    ChooseGame(AppId),
     Remove(u64),
     OpenUrl(String),
     RetryList,
     RetrySubscribed,
     RetryDetails(u64),
+    /// Load the comment thread of the open item.
+    LoadComments(u64),
+    CommentDraftChanged(String),
+    PostComment,
+    /// Vote up on an item, or take the vote back when `true` is sent again.
+    Vote(u64, bool),
+    /// Subscribe to every item in a collection.
+    SubscribeCollection(u64),
 }
 
 pub struct State {
     /// The game whose Workshop is shown.
     game: Option<AppId>,
     game_name: String,
+    /// True while the user picks a game from their library.
+    picking: bool,
     mode: Mode,
     /// Sort order of the browse list (not of search results).
     sort: WorkshopSort,
@@ -116,10 +135,23 @@ pub struct State {
     known: HashMap<u64, WorkshopItem>,
     detail: Option<u64>,
     subscription_busy: Option<u64>,
-    download: Option<DownloadUi>,
+    /// Running or starting downloads, one per game. They stay in this map
+    /// when the user opens the Workshop of another game.
+    downloads: HashMap<u32, DownloadUi>,
     download_error: Option<(u64, String)>,
     removing: Option<u64>,
     details_requested: HashSet<u64>,
+    /// The account's votes: item id -> voted up.
+    votes: HashMap<u64, bool>,
+    voting: Option<u64>,
+    /// Comment thread of the item whose page is open.
+    comments_for: Option<u64>,
+    comments: Option<WorkshopComments>,
+    comments_loading: bool,
+    comments_error: Option<String>,
+    pub comment_draft: String,
+    comment_posting: bool,
+    collection_busy: bool,
     images: HashMap<String, String>,
     images_requested: HashSet<String>,
     image_order: VecDeque<String>,
@@ -132,6 +164,7 @@ impl State {
         Self {
             game: None,
             game_name: String::new(),
+            picking: false,
             mode: Mode::Browse,
             sort: WorkshopSort::Trend,
             search: String::new(),
@@ -153,10 +186,19 @@ impl State {
             known: HashMap::new(),
             detail: None,
             subscription_busy: None,
-            download: None,
+            downloads: HashMap::new(),
             download_error: None,
             removing: None,
             details_requested: HashSet::new(),
+            votes: HashMap::new(),
+            voting: None,
+            comments_for: None,
+            comments: None,
+            comments_loading: false,
+            comments_error: None,
+            comment_draft: String::new(),
+            comment_posting: false,
+            collection_busy: false,
             images: HashMap::new(),
             images_requested: HashSet::new(),
             image_order: VecDeque::new(),
@@ -169,12 +211,13 @@ impl State {
     pub fn reset_account(&mut self) {
         self.game = None;
         self.game_name.clear();
+        self.picking = false;
         self.mode = Mode::Browse;
         self.sort = WorkshopSort::Trend;
         self.search.clear();
         self.submitted_query = None;
         self.detail = None;
-        self.download = None;
+        self.downloads.clear();
         self.download_error = None;
         self.removing = None;
         self.subscription_busy = None;
@@ -194,6 +237,15 @@ impl State {
         self.installed_error = None;
         self.known.clear();
         self.details_requested.clear();
+        self.votes.clear();
+        self.voting = None;
+        self.comments_for = None;
+        self.comments = None;
+        self.comments_loading = false;
+        self.comments_error = None;
+        self.comment_draft.clear();
+        self.comment_posting = false;
+        self.collection_busy = false;
         self.images_failed.clear();
     }
 
@@ -204,7 +256,44 @@ impl State {
             || self.subscribed_loading
             || self.subscription_busy.is_some()
             || self.removing.is_some()
-            || self.download.is_some()
+            || self.voting.is_some()
+            || self.comments_loading
+            || self.comment_posting
+            || self.collection_busy
+            || !self.downloads.is_empty()
+    }
+
+    /// The download of the game whose Workshop is shown, if any.
+    fn current_download(&self) -> Option<&DownloadUi> {
+        self.game.and_then(|id| self.downloads.get(&id.0))
+    }
+
+    /// The download that runs anywhere, if any.
+    fn any_download(&self) -> Option<&DownloadUi> {
+        self.downloads.values().next()
+    }
+
+    /// True when the Workshop already has a chosen game.
+    pub fn has_game(&self) -> bool {
+        self.game.is_some()
+    }
+
+    /// The chosen game and its name, for a refresh.
+    pub fn chosen_game(&self) -> Option<(AppId, String)> {
+        self.game.map(|id| (id, self.game_name.clone()))
+    }
+
+    /// Go back to the list with the games of the library.
+    pub fn open_game_picker(&mut self) {
+        self.picking = true;
+        self.detail = None;
+    }
+
+    /// Open the Workshop of one game from the game list. Loads the first
+    /// browse page, the subscribed items and the installed items of that game.
+    pub fn choose_game(&mut self, game: Option<(AppId, String)>) -> Vec<Command> {
+        self.picking = false;
+        self.ensure_loaded(game)
     }
 
     /// Open the Workshop of the game selected in the Library. Loads the first
@@ -229,11 +318,11 @@ impl State {
     fn reset_game(&mut self, app_id: AppId, name: String) {
         self.game = Some(app_id);
         self.game_name = name;
+        self.picking = false;
         self.mode = Mode::Browse;
         self.search.clear();
         self.submitted_query = None;
         self.detail = None;
-        self.download = None;
         self.download_error = None;
         self.removing = None;
         self.subscription_busy = None;
@@ -253,6 +342,15 @@ impl State {
         self.installed_error = None;
         self.known.clear();
         self.details_requested.clear();
+        self.votes.clear();
+        self.voting = None;
+        self.comments_for = None;
+        self.comments = None;
+        self.comments_loading = false;
+        self.comments_error = None;
+        self.comment_draft.clear();
+        self.comment_posting = false;
+        self.collection_busy = false;
         self.images_failed.clear();
     }
 
@@ -293,6 +391,7 @@ impl State {
         self.list_loading_more = false;
         self.list_error = None;
         self.detail = None;
+        self.images_failed.clear();
         Some(Command::WorkshopBrowse { app_id, sort, search: query })
     }
 
@@ -363,6 +462,7 @@ impl State {
 
     pub fn open_item(&mut self, item_id: u64) -> Vec<Command> {
         self.detail = Some(item_id);
+        self.images_failed.clear();
         let mut commands = Vec::new();
         if self.download_error.as_ref().map(|(id, _)| *id != item_id).unwrap_or(false) {
             self.download_error = None;
@@ -372,7 +472,59 @@ impl State {
                 commands.push(command);
             }
         }
+        self.comments_for = Some(item_id);
+        self.comments = None;
+        self.comments_error = None;
+        self.comments_loading = true;
+        self.comment_draft.clear();
+        self.comment_posting = false;
+        commands.push(Command::WorkshopComments { item_id });
         commands
+    }
+
+    pub fn load_comments(&mut self, item_id: u64) -> Option<Command> {
+        if self.comments_loading {
+            return None;
+        }
+        self.comments_for = Some(item_id);
+        self.comments_loading = true;
+        self.comments_error = None;
+        Some(Command::WorkshopComments { item_id })
+    }
+
+    pub fn comment_draft_changed(&mut self, value: String) {
+        self.comment_draft = value;
+    }
+
+    pub fn post_comment(&mut self) -> Option<Command> {
+        let item_id = self.comments_for?;
+        let text = self.comment_draft.trim().to_string();
+        if text.is_empty() || self.comment_posting {
+            return None;
+        }
+        self.comment_posting = true;
+        self.comment_draft.clear();
+        Some(Command::WorkshopPostComment { item_id, text })
+    }
+
+    /// Vote up on an item; when the account already voted up, take the vote back.
+    pub fn vote(&mut self, item_id: u64, vote_up: bool) -> Option<Command> {
+        if self.voting.is_some() {
+            return None;
+        }
+        let already_up = self.votes.get(&item_id).copied().unwrap_or(false);
+        let target = vote_up && !already_up;
+        self.voting = Some(item_id);
+        Some(Command::WorkshopVote { item_id, vote_up: target })
+    }
+
+    pub fn subscribe_collection(&mut self, item_id: u64) -> Option<Command> {
+        let app_id = self.game?;
+        if self.collection_busy {
+            return None;
+        }
+        self.collection_busy = true;
+        Some(Command::WorkshopCollectionSubscribe { app_id, item_id })
     }
 
     fn request_details(&mut self, item_id: u64) -> Option<Command> {
@@ -390,6 +542,7 @@ impl State {
 
     pub fn back(&mut self) {
         self.detail = None;
+        self.images_failed.clear();
     }
 
     pub fn retry_list(&mut self) -> Option<Command> {
@@ -457,7 +610,7 @@ impl State {
 
     pub fn download(&mut self, item_id: u64) -> Option<Command> {
         let app_id = self.game?;
-        if self.download.is_some() {
+        if self.any_download().is_some() {
             return None;
         }
         if self.download_error.as_ref().map(|(id, _)| *id != item_id).unwrap_or(false) {
@@ -468,18 +621,38 @@ impl State {
             .get(&item_id)
             .map(|item| item.title.clone())
             .unwrap_or_else(|| format!("Workshop item {item_id}"));
-        self.download = Some(DownloadUi {
-            item_id,
-            title,
-            preparing: true,
-            bytes_done: 0,
-            bytes_total: 0,
-        });
+        self.downloads.insert(
+            app_id.0,
+            DownloadUi {
+                item_id,
+                title,
+                preparing: true,
+                paused: false,
+                bytes_done: 0,
+                bytes_total: 0,
+            },
+        );
         Some(Command::WorkshopDownload { app_id, item_id })
     }
 
+    pub fn pause_download(&mut self) -> Option<Command> {
+        let download = self.current_download()?;
+        if download.paused || download.preparing {
+            return None;
+        }
+        Some(Command::WorkshopPauseDownload)
+    }
+
+    pub fn resume_download(&mut self) -> Option<Command> {
+        let download = self.current_download()?;
+        if !download.paused {
+            return None;
+        }
+        Some(Command::WorkshopResumeDownload)
+    }
+
     pub fn cancel_download(&mut self) -> Option<Command> {
-        self.download.as_ref()?;
+        self.current_download()?;
         Some(Command::WorkshopCancelDownload)
     }
 
@@ -549,6 +722,9 @@ impl State {
             }
         }
         let mut out = Vec::new();
+        // A preview that failed once gets a new try when the user moves
+        // around (for example switches between Browse and Subscribed).
+        self.images_failed.retain(|url| self.images_requested.contains(url));
         for url in self.view_image_urls() {
             self.want_image(&url, &mut out);
         }
@@ -649,15 +825,99 @@ impl State {
                     }
                 }
             }
-            WorkshopEvent::Details { result } => {
-                self.details_requested.clear();
+            WorkshopEvent::Details { ids, result } => {
+                for id in ids {
+                    self.details_requested.remove(&id);
+                }
                 match result {
                     Ok(items) => {
+                        let mut child_ids: Vec<u64> = Vec::new();
                         for item in items {
+                            if item.file_type == 2 {
+                                for child in &item.children {
+                                    if !self.known.contains_key(child) && !child_ids.contains(child) {
+                                        child_ids.push(*child);
+                                    }
+                                }
+                            }
                             self.known.insert(item.id, item);
+                        }
+                        for id in child_ids {
+                            if let Some(Command::WorkshopDetails { ids }) = self.request_details(id) {
+                                details.extend(ids);
+                            }
                         }
                     }
                     Err(error) => snackbar = Some(error),
+                }
+            }
+            WorkshopEvent::Votes { votes } => {
+                for (item_id, voted_up) in votes {
+                    if voted_up {
+                        self.votes.insert(item_id, true);
+                    } else {
+                        self.votes.remove(&item_id);
+                    }
+                }
+            }
+            WorkshopEvent::Voted { item_id, vote_up, failed } => {
+                if self.voting == Some(item_id) {
+                    self.voting = None;
+                }
+                match failed {
+                    Some(error) => snackbar = Some(error),
+                    None => {
+                        let was_up = self.votes.get(&item_id).copied().unwrap_or(false);
+                        if vote_up {
+                            self.votes.insert(item_id, true);
+                        } else {
+                            self.votes.remove(&item_id);
+                        }
+                        if let Some(item) = self.known.get_mut(&item_id) {
+                            if vote_up && !was_up {
+                                item.votes_up = item.votes_up.saturating_add(1);
+                            } else if !vote_up && was_up {
+                                item.votes_up = item.votes_up.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
+            WorkshopEvent::Comments { item_id, result } => {
+                if self.comments_for == Some(item_id) {
+                    self.comments_loading = false;
+                    match result {
+                        Ok(comments) => {
+                            self.comments = Some(comments);
+                            self.comments_error = None;
+                        }
+                        Err(error) => {
+                            self.comments_error = Some(error.clone());
+                            snackbar = Some(error);
+                        }
+                    }
+                }
+            }
+            WorkshopEvent::CommentPosted { item_id, failed } => {
+                if self.comments_for == Some(item_id) {
+                    self.comment_posting = false;
+                }
+                match failed {
+                    Some(error) => snackbar = Some(error),
+                    None => snackbar = Some("Comment posted".to_string()),
+                }
+            }
+            WorkshopEvent::CollectionSubscribed { app_id, item_id: _, failed } => {
+                self.collection_busy = false;
+                match failed {
+                    Some(error) => snackbar = Some(error),
+                    None => {
+                        if self.game == Some(AppId(app_id)) {
+                            // Subscriptions changed: reload them next time.
+                            self.subscribed_loaded = false;
+                        }
+                        snackbar = Some("Subscribed to every item in this collection".to_string());
+                    }
                 }
             }
             WorkshopEvent::Subscription {
@@ -718,15 +978,24 @@ impl State {
                 }
             }
             WorkshopEvent::Preparing { app_id, item_id, title } => {
-                if self.game == Some(AppId(app_id)) {
-                    self.download = Some(DownloadUi {
+                if let Some(download) = self.downloads.get_mut(&app_id) {
+                    if download.item_id == item_id {
+                        download.preparing = true;
+                        download.paused = false;
+                        return Applied::default();
+                    }
+                }
+                self.downloads.insert(
+                    app_id,
+                    DownloadUi {
                         item_id,
                         title,
                         preparing: true,
+                        paused: false,
                         bytes_done: 0,
                         bytes_total: 0,
-                    });
-                }
+                    },
+                );
             }
             WorkshopEvent::Progress {
                 app_id,
@@ -734,14 +1003,32 @@ impl State {
                 bytes_done,
                 bytes_total,
             } => {
-                if self.game == Some(AppId(app_id)) {
-                    if let Some(download) = self.download.as_mut() {
-                        if download.item_id == item_id {
-                            download.preparing = false;
-                            download.bytes_done = bytes_done;
-                            download.bytes_total = bytes_total;
-                        }
+                // Keep progress for every game, also when another game is shown.
+                if let Some(download) = self.downloads.get_mut(&app_id) {
+                    if download.item_id == item_id {
+                        download.preparing = false;
+                        download.paused = false;
+                        download.bytes_done = bytes_done;
+                        download.bytes_total = bytes_total;
                     }
+                }
+            }
+            WorkshopEvent::DownloadPaused {
+                app_id,
+                item_id,
+                bytes_done,
+                bytes_total,
+            } => {
+                if let Some(download) = self.downloads.get_mut(&app_id) {
+                    if download.item_id == item_id {
+                        download.preparing = false;
+                        download.paused = true;
+                        download.bytes_done = bytes_done;
+                        download.bytes_total = bytes_total;
+                    }
+                }
+                if self.game == Some(AppId(app_id)) {
+                    snackbar = Some("Workshop download paused".to_string());
                 }
             }
             WorkshopEvent::InstalledItem {
@@ -750,11 +1037,11 @@ impl State {
                 title,
                 item,
             } => {
+                if self.downloads.get(&app_id).map(|d| d.item_id == item_id).unwrap_or(false) {
+                    self.downloads.remove(&app_id);
+                }
                 if self.game != Some(AppId(app_id)) {
                     return Applied::default();
-                }
-                if self.download.as_ref().map(|d| d.item_id == item_id).unwrap_or(false) {
-                    self.download = None;
                 }
                 self.download_error = None;
                 snackbar = Some(format!("Installed “{title}” · {}", fmt_disk_bytes(item.size)));
@@ -764,20 +1051,20 @@ impl State {
                 item_id,
                 message,
             } => {
+                if self.downloads.get(&app_id).map(|d| d.item_id == item_id).unwrap_or(false) {
+                    self.downloads.remove(&app_id);
+                }
                 if self.game != Some(AppId(app_id)) {
                     return Applied::default();
-                }
-                if self.download.as_ref().map(|d| d.item_id == item_id).unwrap_or(false) {
-                    self.download = None;
                 }
                 self.download_error = Some((item_id, message.clone()));
                 snackbar = Some(message);
             }
             WorkshopEvent::DownloadCancelled { app_id, item_id } => {
+                if self.downloads.get(&app_id).map(|d| d.item_id == item_id).unwrap_or(false) {
+                    self.downloads.remove(&app_id);
+                }
                 if self.game == Some(AppId(app_id)) {
-                    if self.download.as_ref().map(|d| d.item_id == item_id).unwrap_or(false) {
-                        self.download = None;
-                    }
                     snackbar = Some("Workshop download cancelled".to_string());
                 }
             }
@@ -796,8 +1083,8 @@ impl State {
                     Some(error) => snackbar = Some(error),
                     None => {
                         self.installed.retain(|entry| entry.item_id != item_id);
-                        if self.download.as_ref().map(|d| d.item_id == item_id).unwrap_or(false) {
-                            self.download = None;
+                        if self.downloads.get(&app_id).map(|d| d.item_id == item_id).unwrap_or(false) {
+                            self.downloads.remove(&app_id);
                         }
                         let title = self
                             .known
@@ -825,8 +1112,9 @@ pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -
     let game_title = game
         .map(|game| game.name.clone())
         .unwrap_or_else(|| state.game_name.clone());
-    let subtitle = if state.game.is_none() {
-        "Steam Workshop".to_string()
+    let show_picker = state.game.is_none() || state.picking;
+    let subtitle = if show_picker {
+        "Choose a game".to_string()
     } else {
         format!("{game_title} · Steam Workshop")
     };
@@ -854,16 +1142,35 @@ pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -
     ]
     .spacing(3)
     .width(Length::Fill);
+    let mut header_actions: Vec<Element<'a, Message>> = Vec::new();
+    if !show_picker {
+        let games_btn = AnimatedButton::new(
+            row![
+                icon(icons::BACK, 16.0, move |_t| tokens.on_secondary_container()),
+                text("Games").size(13).font(medium()),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(8.0, 14.0, 8.0, 14.0))
+        .clip_radius(8.0)
+        .on_press(Message::OpenGamePicker)
+        .style(theme::button_style::tonal(tokens));
+        header_actions.push(games_btn.into());
+        header_actions.push(browse_btn);
+        header_actions.push(subscribed_btn);
+        header_actions.push(installed_btn);
+    }
     let header = container(
-        row![title_col, row![browse_btn, subscribed_btn, installed_btn].spacing(8).align_y(Alignment::Center)]
+        row![title_col, row(header_actions).spacing(8).align_y(Alignment::Center)]
             .spacing(14)
             .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .padding(theme::padding4(24.0, 28.0, 12.0, 28.0));
 
-    let body: Element<'a, Message> = if state.game.is_none() {
-        empty_note("Pick a game in your Library to open its Steam Workshop.", tokens)
+    let body: Element<'a, Message> = if show_picker {
+        game_picker(library, state.game, tokens)
     } else if let Some(item_id) = state.detail {
         detail_view(state, library, item_id, tokens)
     } else {
@@ -905,6 +1212,7 @@ fn browse_view<'a>(state: &'a State, _library: &'a library::State, tokens: Token
         (WorkshopSort::Trend, "Popular"),
         (WorkshopSort::MostSubscribed, "Most subscribed"),
         (WorkshopSort::Recent, "Newest"),
+        (WorkshopSort::Collections, "Collections"),
     ] {
         let active = !searching && state.sort == sort;
         sort_chips.push(
@@ -932,6 +1240,7 @@ fn browse_view<'a>(state: &'a State, _library: &'a library::State, tokens: Token
         None => match state.sort {
             WorkshopSort::MostSubscribed => "Most subscribed items".to_string(),
             WorkshopSort::Recent => "Newest items".to_string(),
+            WorkshopSort::Collections => "Collections".to_string(),
             _ => "Popular items".to_string(),
         },
     };
@@ -1142,15 +1451,7 @@ fn installed_view<'a>(state: &'a State, _library: &'a library::State, tokens: To
 fn installed_card<'a>(state: &'a State, entry: &'a InstalledWorkshopItem, tokens: Tokens) -> Element<'a, Message> {
     let mut children: Vec<Element<'a, Message>> = Vec::new();
     if let Some(item) = state.known.get(&entry.item_id) {
-        let image_el: Element<'a, Message> = match state.images.get(&item.preview_url).map(|path| state.art.file(path)) {
-            Some(handle) => image(handle)
-                .width(Length::Fill)
-                .height(Length::Fixed(104.0))
-                .content_fit(ContentFit::Cover)
-                .border_radius(10.0)
-                .into(),
-            None => placeholder(Length::Fill, 104.0),
-        };
+        let image_el: Element<'a, Message> = preview_slot(state, &item.preview_url, Length::Fill, 104.0, tokens);
         let open = mouse_area(
             column![
                 image_el,
@@ -1292,16 +1593,7 @@ fn detail_view<'a>(
     };
 
     // Hero preview image.
-    let hero: Element<'a, Message> = match state.images.get(&item.preview_url).map(|path| state.art.file(path)) {
-        Some(handle) => image(handle)
-            .width(Length::Fill)
-            .height(Length::Fixed(240.0))
-            .content_fit(ContentFit::Cover)
-            .border_radius(16.0)
-            .into(),
-        None => placeholder(Length::Fill, 240.0),
-    };
-    children.push(hero);
+    children.push(preview_slot(state, &item.preview_url, Length::Fill, 240.0, tokens));
 
     let app_id = state.game.unwrap_or(AppId(item.app_id));
     let installed_entry = state.installed_entry(item.id);
@@ -1376,13 +1668,38 @@ fn detail_view<'a>(
     let mut actions: Vec<Element<'a, Message>> = vec![sub_btn.into()];
 
     let game_installed = game_installed(library, app_id);
-    let downloading_this = state
-        .download
-        .as_ref()
-        .map(|download| download.item_id == item.id)
-        .unwrap_or(false);
+    let current_download = state.current_download().filter(|download| download.item_id == item.id);
     let downloadable = item.manifest_id != 0 || !item.legacy_url.trim().is_empty();
-    if downloading_this {
+    if let Some(download) = current_download {
+        if download.paused {
+            let resume = AnimatedButton::new(
+                row![
+                    icon(icons::PLAY, 17.0, move |_t| tokens.on_primary()),
+                    text("Resume download").size(14).font(medium()),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::ResumeDownload)
+            .style(theme::button_style::filled(tokens));
+            actions.push(resume.into());
+        } else if !download.preparing {
+            let pause = AnimatedButton::new(
+                row![
+                    icon(icons::PAUSE, 17.0, move |_t| tokens.on_secondary_container()),
+                    text("Pause download").size(14).font(medium()),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::PauseDownload)
+            .style(theme::button_style::tonal(tokens));
+            actions.push(pause.into());
+        }
         let cancel = AnimatedButton::new(text("Cancel download").size(14).font(medium()))
             .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
             .clip_radius(theme::PILL)
@@ -1395,7 +1712,7 @@ fn detail_view<'a>(
             Some(_) => "Reinstall",
             None => "Download",
         };
-        let disabled = state.download.is_some();
+        let disabled = state.any_download().is_some();
         let download_btn = AnimatedButton::new(
             row![
                 icon(icons::DOWNLOADS, 17.0, move |_t| tokens.on_primary()),
@@ -1411,9 +1728,46 @@ fn detail_view<'a>(
         .style(theme::button_style::filled(tokens));
         actions.push(download_btn.into());
     }
-    if let Some(entry) = installed_entry {
-        let _ = entry;
+    if installed_entry.is_some() {
         actions.push(remove_button(state, item.id, tokens));
+    }
+    // Vote up (a second click takes the vote back).
+    let voted_up = state.votes.get(&item.id).copied().unwrap_or(false);
+    let voting = state.voting == Some(item.id);
+    let vote_btn = AnimatedButton::new(
+        row![
+            icon(
+                icons::THUMB_UP,
+                17.0,
+                move |_t| if voted_up { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT },
+            ),
+            text(if voted_up {
+                format!("Voted up · {}", item.votes_up)
+            } else {
+                format!("Vote up · {}", item.votes_up)
+            })
+            .size(14),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding(theme::padding4(10.0, 18.0, 10.0, 18.0))
+    .clip_radius(theme::PILL)
+    .on_press_maybe(if voting { None } else { Some(Message::Vote(item.id, true)) })
+    .disabled(voting)
+    .style(theme::button_style::tonal(tokens));
+    actions.push(vote_btn.into());
+    // A collection can be subscribed to at once.
+    if item.file_type == 2 && !item.children.is_empty() {
+        let busy = state.collection_busy;
+        let label = format!("Subscribe to all ({})", item.children.len());
+        let collection_btn = AnimatedButton::new(text(label).size(14))
+            .padding(theme::padding4(10.0, 18.0, 10.0, 18.0))
+            .clip_radius(theme::PILL)
+            .on_press_maybe(if busy { None } else { Some(Message::SubscribeCollection(item.id)) })
+            .disabled(busy)
+            .style(theme::button_style::filled(tokens));
+        actions.push(collection_btn.into());
     }
     let open_btn = AnimatedButton::new(
         row![
@@ -1431,9 +1785,17 @@ fn detail_view<'a>(
     children.push(FlowRow::new(actions, 8.0).line_spacing(8.0).width(Length::Fill).into());
 
     // Download state of this item.
-    if let Some(download) = state.download.as_ref().filter(|download| download.item_id == item.id) {
+    if let Some(download) = state.current_download().filter(|download| download.item_id == item.id) {
         let mut progress_children: Vec<Element<'a, Message>> = Vec::new();
-        let line = if download.preparing || download.bytes_total == 0 {
+        let line = if download.paused {
+            format!(
+                "Paused “{}” · {} of {} · {}%",
+                download.title,
+                fmt_disk_bytes(download.bytes_done),
+                fmt_disk_bytes(download.bytes_total),
+                (download.fraction() * 100.0).floor() as u32
+            )
+        } else if download.preparing || download.bytes_total == 0 {
             format!("Preparing “{}”…", download.title)
         } else {
             format!(
@@ -1520,6 +1882,39 @@ fn detail_view<'a>(
         ));
     }
 
+    // Items of a collection: compact cards that open the item.
+    if item.file_type == 2 && !item.children.is_empty() {
+        let cards: Vec<Element<'a, Message>> = item
+            .children
+            .iter()
+            .map(|child| {
+                let child_item = state.known.get(child);
+                let title = child_item
+                    .map(|known| known.title.clone())
+                    .unwrap_or_else(|| format!("Workshop item {child}"));
+                let meta = child_item
+                    .map(|known| format!("{} subscribers", known.subscriptions))
+                    .unwrap_or_default();
+                let content = column![
+                    text(title).size(13).font(medium()).width(Length::Fixed(220.0)),
+                    text(meta).size(11).style(text_color(theme::ON_SURFACE_VARIANT)),
+                ]
+                .spacing(2);
+                AnimatedButton::new(content)
+                    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
+                    .clip_radius(20.0)
+                    .on_press(Message::OpenItem(*child))
+                    .style(theme::button_style::card)
+                    .into()
+            })
+            .collect();
+        children.push(section_card(
+            format!("Items in this collection ({})", item.children.len()),
+            FlowRow::new(cards, 10.0).line_spacing(10.0).width(Length::Fill).into(),
+            tokens,
+        ));
+    }
+
     // Extra preview images.
     let previews: Vec<&String> = item
         .previews
@@ -1530,7 +1925,7 @@ fn detail_view<'a>(
     if !previews.is_empty() {
         let shots: Vec<Element<'a, Message>> = previews
             .iter()
-            .map(|url| preview_img(state, url))
+            .map(|url| preview_img(state, url, tokens))
             .collect();
         children.push(section_card(
             "Preview images",
@@ -1539,7 +1934,93 @@ fn detail_view<'a>(
         ));
     }
 
+    // Comments from the Steam Community.
+    children.push(section_card(
+        "Comments",
+        comments_block(state, item, tokens),
+        tokens,
+    ));
+
     column(children).spacing(14).width(Length::Fill).into()
+}
+
+fn comments_block<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> Element<'a, Message> {
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
+    if state.comments_loading && state.comments.is_none() {
+        return loading("Loading comments…", tokens);
+    }
+    if let Some(error) = &state.comments_error {
+        if state.comments.is_none() {
+            children.push(error_box(error, "Try again", Message::LoadComments(item.id), tokens));
+            return column(children).spacing(10).width(Length::Fill).into();
+        }
+    }
+    let Some(comments) = state.comments.as_ref() else {
+        return AnimatedButton::new(text("Load comments").size(13))
+            .padding(theme::padding4(8.0, 16.0, 8.0, 16.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::LoadComments(item.id))
+            .style(theme::button_style::tonal(tokens))
+            .into();
+    };
+    let count = comments.total.max(comments.comments.len() as u32);
+    children.push(
+        text(format!("{count} comments")).size(12).style(text_color(theme::ON_SURFACE_VARIANT)).into(),
+    );
+    if comments.can_post {
+        let can_post = !state.comment_draft.trim().is_empty() && !state.comment_posting;
+        let input = text_input("Write a comment…", &state.comment_draft)
+            .on_input(Message::CommentDraftChanged)
+            .on_submit(Message::PostComment)
+            .padding(theme::padding4(10.0, 14.0, 10.0, 14.0))
+            .size(13)
+            .width(Length::Fill)
+            .style(theme::input_style::normal(tokens));
+        let post = AnimatedButton::new(text(if state.comment_posting { "Posting…" } else { "Post" }).size(13))
+            .padding(theme::padding4(9.0, 18.0, 9.0, 18.0))
+            .clip_radius(theme::PILL)
+            .on_press_maybe(if can_post { Some(Message::PostComment) } else { None })
+            .disabled(!can_post)
+            .style(theme::button_style::filled(tokens));
+        children.push(row![input, post].spacing(8).align_y(Alignment::Center).width(Length::Fill).into());
+    } else {
+        children.push(
+            text("You cannot post comments on this item.")
+                .size(12)
+                .style(text_color(theme::ON_SURFACE_VARIANT))
+                .into(),
+        );
+    }
+    if comments.comments.is_empty() {
+        children.push(text("No comments yet.").size(13).style(text_color(theme::ON_SURFACE_VARIANT)).into());
+    } else {
+        for comment in &comments.comments {
+            let mut header: Vec<Element<'a, Message>> = vec![
+                text(format!("Steam user {}", comment.author)).size(12).font(medium()).into(),
+                text(format_date(comment.timestamp))
+                    .size(11)
+                    .style(text_color(theme::ON_SURFACE_VARIANT))
+                    .into(),
+            ];
+            if comment.upvotes != 0 {
+                header.push(
+                    text(format!("+{}", comment.upvotes))
+                        .size(11)
+                        .style(text_color(theme::ON_SURFACE_VARIANT))
+                        .into(),
+                );
+            }
+            children.push(
+                container(theme::space(Length::Fill, Length::Fixed(1.0)))
+                    .width(Length::Fill)
+                    .style(theme::surface::divider)
+                    .into(),
+            );
+            children.push(row(header).spacing(10).align_y(Alignment::Center).into());
+            children.push(text(comment.text.clone()).size(13).width(Length::Fill).into());
+        }
+    }
+    column(children).spacing(8).width(Length::Fill).into()
 }
 
 fn remove_button<'a>(state: &'a State, item_id: u64, tokens: Tokens) -> Element<'a, Message> {
@@ -1573,16 +2054,51 @@ fn remove_button<'a>(state: &'a State, item_id: u64, tokens: Tokens) -> Element<
         .into()
 }
 
-fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> Element<'a, Message> {
-    let image_el: Element<'a, Message> = match state.images.get(&item.preview_url).map(|path| state.art.file(path)) {
-        Some(handle) => image(handle)
-            .width(Length::Fill)
-            .height(Length::Fixed(104.0))
+/// A preview image: the loaded picture, a spinner while it downloads, or a
+/// clear "No preview" tile when Steam has no image or the download failed.
+fn preview_slot<'a>(state: &'a State, url: &str, width: Length, height: f32, tokens: Tokens) -> Element<'a, Message> {
+    if let Some(handle) = state.images.get(url).map(|path| state.art.file(path)) {
+        return image(handle)
+            .width(width)
+            .height(Length::Fixed(height))
             .content_fit(ContentFit::Cover)
             .border_radius(10.0)
-            .into(),
-        None => placeholder(Length::Fill, 104.0),
+            .into();
+    }
+    let failed = url.trim().is_empty() || state.images_failed.contains(url);
+    let body: Element<'a, Message> = if failed {
+        column![
+            icon(icons::INFO, 20.0, move |_t| theme::ON_SURFACE_VARIANT),
+            text("No preview").size(11).style(text_color(theme::ON_SURFACE_VARIANT)),
+        ]
+        .spacing(4)
+        .align_x(Alignment::Center)
+        .into()
+    } else {
+        column![
+            Spinner::new(18.0, tokens.primary()).track_visible(false).thickness(2.0).view(),
+            text("Loading preview…").size(11).style(text_color(theme::ON_SURFACE_VARIANT)),
+        ]
+        .spacing(4)
+        .align_x(Alignment::Center)
+        .into()
     };
+    container(body)
+        .width(width)
+        .height(Length::Fixed(height))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(theme::SURFACE_HIGH)),
+            border: Border { radius: 10.0.into(), ..Border::default() },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> Element<'a, Message> {
+    let image_el: Element<'a, Message> = preview_slot(state, &item.preview_url, Length::Fill, 104.0, tokens);
     let open = mouse_area(
         column![
             image_el,
@@ -1624,7 +2140,7 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
     let sub_label = if busy {
         "…".to_string()
     } else if subscribed {
-        "Subscribed".to_string()
+        "Unsubscribe".to_string()
     } else {
         "Subscribe".to_string()
     };
@@ -1647,8 +2163,7 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
         sub_button.style(theme::button_style::filled(tokens))
     };
     let downloading = state
-        .download
-        .as_ref()
+        .current_download()
         .map(|download| download.item_id == item.id)
         .unwrap_or(false);
     let mut footer: Vec<Element<'a, Message>> = vec![sub_button.into()];
@@ -1706,16 +2221,82 @@ fn search_bar<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
         .into()
 }
 
-fn preview_img<'a>(state: &'a State, url: &str) -> Element<'a, Message> {
-    match state.images.get(url).map(|path| state.art.file(path)) {
-        Some(handle) => image(handle)
-            .width(Length::Fixed(236.0))
-            .height(Length::Fixed(133.0))
-            .content_fit(ContentFit::Cover)
-            .border_radius(10.0)
-            .into(),
-        None => placeholder(Length::Fixed(236.0), 133.0),
+fn preview_img<'a>(state: &'a State, url: &str, tokens: Tokens) -> Element<'a, Message> {
+    preview_slot(state, url, Length::Fixed(236.0), 133.0, tokens)
+}
+
+/// The list of games in the library, installed games first.
+fn game_picker<'a>(library: &'a library::State, current: Option<AppId>, tokens: Tokens) -> Element<'a, Message> {
+    let mut installed: Vec<&crate::data::model::Game> = Vec::new();
+    let mut others: Vec<&crate::data::model::Game> = Vec::new();
+    for game in library.games() {
+        match game.status {
+            InstallStatus::Installed { .. } | InstallStatus::Launching | InstallStatus::Running => installed.push(game),
+            _ => others.push(game),
+        }
     }
+    let by_name = |a: &&crate::data::model::Game, b: &&crate::data::model::Game| a.name.to_lowercase().cmp(&b.name.to_lowercase());
+    installed.sort_by(by_name);
+    others.sort_by(by_name);
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
+    children.push(
+        text("Choose a game to open its Steam Workshop. Installed games are listed first.")
+            .size(13)
+            .style(text_color(theme::ON_SURFACE_VARIANT))
+            .into(),
+    );
+    if installed.is_empty() && others.is_empty() {
+        children.push(empty_note("Your library is empty. Sign in and load your games first.", tokens));
+        return column(children).spacing(14).width(Length::Fill).into();
+    }
+    if !installed.is_empty() {
+        children.push(game_picker_section("Installed games", &installed, current, tokens));
+    }
+    if !others.is_empty() {
+        children.push(game_picker_section("Other games in your library", &others, current, tokens));
+    }
+    column(children).spacing(14).width(Length::Fill).into()
+}
+
+fn game_picker_section<'a>(
+    title: &'static str,
+    games: &[&'a crate::data::model::Game],
+    current: Option<AppId>,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    let rows: Vec<Element<'a, Message>> = games
+        .iter()
+        .map(|game| {
+            let status = match &game.status {
+                InstallStatus::Installed { .. } => "Installed",
+                InstallStatus::Running | InstallStatus::Launching => "Running",
+                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Updating { .. } => {
+                    "Installing"
+                }
+                InstallStatus::Verifying { .. } => "Checking files",
+                InstallStatus::Queued => "Queued",
+                InstallStatus::NotInstalled | InstallStatus::Failed { .. } => "Not installed",
+            };
+            let selected = current == Some(game.app_id);
+            let content = row![
+                text(game.name.clone()).size(14).font(medium()),
+                theme::space(Length::Fill, Length::Shrink),
+                text(if selected { format!("{status} · Open now") } else { status.to_string() })
+                    .size(11)
+                    .style(text_color(theme::ON_SURFACE_VARIANT)),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+            AnimatedButton::new(content)
+                .width(Length::Fill)
+                .padding(theme::padding4(10.0, 16.0, 10.0, 16.0))
+                .clip_radius(10.0)
+                .on_press(Message::ChooseGame(game.app_id))
+                .style(theme::button_style::tonal(tokens))
+                .into()
+        })
+        .collect();
+    section_card(title, column(rows).spacing(6).width(Length::Fill).into(), tokens)
 }
 
 // -- small helpers ------------------------------------------------------------
@@ -1976,6 +2557,52 @@ mod tests {
     }
 
     #[test]
+    fn progress_survives_switching_to_another_game() {
+        let mut state = State::new();
+        state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
+        state.on_event(WorkshopEvent::Browse {
+            app_id: 4000,
+            page: 1,
+            result: Ok(page(1, &[7])),
+        });
+        state.download(7).unwrap();
+        state.on_event(WorkshopEvent::Progress {
+            app_id: 4000,
+            item_id: 7,
+            bytes_done: 40,
+            bytes_total: 100,
+        });
+        // Open the Workshop of another game, then come back.
+        state.ensure_loaded(Some((AppId(5000), "Other Game".to_string())));
+        assert!(state.current_download().is_none());
+        state.on_event(WorkshopEvent::Progress {
+            app_id: 4000,
+            item_id: 7,
+            bytes_done: 75,
+            bytes_total: 100,
+        });
+        state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
+        let download = state.current_download().unwrap();
+        assert_eq!(download.bytes_done, 75);
+        assert_eq!(download.fraction(), 0.75);
+        assert!(state.any_download().is_some());
+    }
+
+    #[test]
+    fn a_details_answer_only_clears_its_own_request() {
+        let mut state = State::new();
+        state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
+        state.request_details(7).unwrap();
+        state.request_details(8).unwrap();
+        state.on_event(WorkshopEvent::Details {
+            ids: vec![7],
+            result: Ok(Vec::new()),
+        });
+        assert!(!state.details_requested.contains(&7));
+        assert!(state.details_requested.contains(&8));
+    }
+
+    #[test]
     fn download_and_remove_change_the_installed_list() {
         let mut state = State::new();
         state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
@@ -1986,14 +2613,14 @@ mod tests {
         });
         let command = state.download(7).unwrap();
         assert!(matches!(command, Command::WorkshopDownload { item_id: 7, .. }));
-        assert!(state.download.is_some());
+        assert!(state.current_download().is_some());
         state.on_event(WorkshopEvent::Progress {
             app_id: 4000,
             item_id: 7,
             bytes_done: 50,
             bytes_total: 100,
         });
-        let download = state.download.as_ref().unwrap();
+        let download = state.current_download().unwrap();
         assert!(!download.preparing);
         assert_eq!(download.fraction(), 0.5);
         let entry = InstalledWorkshopItem {
@@ -2008,7 +2635,7 @@ mod tests {
             title: "Item 7".to_string(),
             item: entry.clone(),
         });
-        assert!(state.download.is_none());
+        assert!(state.current_download().is_none());
         state.on_event(WorkshopEvent::Installed {
             app_id: 4000,
             items: vec![entry],
@@ -2024,5 +2651,58 @@ mod tests {
             failed: None,
         });
         assert!(state.installed_entry(7).is_none());
+    }
+
+    #[test]
+    fn the_workshop_starts_with_the_game_list() {
+        let mut state = State::new();
+        // No game chosen yet: the view shows the list of games.
+        assert!(state.game.is_none());
+        assert!(state.ensure_loaded(None).is_empty());
+        assert!(state.chosen_game().is_none());
+        let commands = state.choose_game(Some((AppId(620), "Portal 2".to_string())));
+        assert_eq!(commands.len(), 3);
+        assert!(!state.picking);
+        assert_eq!(state.chosen_game(), Some((AppId(620), "Portal 2".to_string())));
+        // Going back to the list keeps the game choice for a refresh.
+        state.open_game_picker();
+        assert!(state.picking);
+        assert_eq!(state.chosen_game(), Some((AppId(620), "Portal 2".to_string())));
+    }
+
+    #[test]
+    fn a_workshop_download_shows_its_paused_state() {
+        let mut state = State::new();
+        state.choose_game(Some((AppId(4000), "Test Game".to_string())));
+        let _ = state.download(9);
+        state.on_event(WorkshopEvent::Preparing {
+            app_id: 4000,
+            item_id: 9,
+            title: "Item 9".to_string(),
+        });
+        state.on_event(WorkshopEvent::Progress {
+            app_id: 4000,
+            item_id: 9,
+            bytes_done: 400,
+            bytes_total: 1000,
+        });
+        state.on_event(WorkshopEvent::DownloadPaused {
+            app_id: 4000,
+            item_id: 9,
+            bytes_done: 400,
+            bytes_total: 1000,
+        });
+        let download = state.current_download().expect("download");
+        assert!(download.paused);
+        assert_eq!(download.bytes_done, 400);
+        // Resume re-uses the same entry and clears the paused flag.
+        let _ = state.resume_download();
+        state.on_event(WorkshopEvent::Preparing {
+            app_id: 4000,
+            item_id: 9,
+            title: "Item 9".to_string(),
+        });
+        let download = state.current_download().expect("download");
+        assert!(!download.paused);
     }
 }

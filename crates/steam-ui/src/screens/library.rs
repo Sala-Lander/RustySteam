@@ -228,6 +228,11 @@ impl State {
         &self.games
     }
 
+    /// Every game in the library (used by pickers on other screens).
+    pub fn all_games(&self) -> &[Game] {
+        &self.games
+    }
+
     pub fn game(&self, id: AppId) -> Option<&Game> {
         self.games.iter().find(|g| g.app_id == id)
     }
@@ -452,15 +457,14 @@ impl State {
                     }
                 }
             }
-            Message::GameSelected(id) => {
-                if id != self.selected {
-                    if let Some(kind) = self.game(id).map(|g| status_kind(&g.status)) {
-                        self.selected = id;
-                        self.detail_started = Instant::now();
-                        self.last_detail_kind = kind;
-                    }
+            Message::GameSelected(id) if id != self.selected => {
+                if let Some(kind) = self.game(id).map(|g| status_kind(&g.status)) {
+                    self.selected = id;
+                    self.detail_started = Instant::now();
+                    self.last_detail_kind = kind;
                 }
             }
+            Message::GameSelected(_) => {}
             _ => {}
         }
     }
@@ -706,7 +710,7 @@ impl State {
 
                 let mut body: Vec<Element<'_, Message>> = Vec::new();
                 let mut cursor_y = 0.0_f32;
-                for index in first..count {
+                for (index, game) in filtered.iter().enumerate().skip(first) {
                     let top = index as f32 * pitch - offset;
                     if top >= view_h - 0.01 {
                         break;
@@ -722,7 +726,6 @@ impl State {
                     if visible_top > cursor_y + 0.01 {
                         body.push(theme::space(Length::Fill, Length::Fixed(visible_top - cursor_y)).into());
                     }
-                    let game = &filtered[index];
                     let row = library_row(
                         &self.art,
                         game,

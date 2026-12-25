@@ -15,13 +15,18 @@ use iced::widget::{column, container, mouse_area, progress_bar, row, scrollable,
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
 use crate::backend::{self, Bridge};
-use crate::data::model::{fmt_bytes_mb, fmt_disk_bytes, Account, AppId, Game, InstallStatus};
+use crate::data::model::{
+    fmt_bytes_mb, fmt_disk_bytes, Account, AppId, Game, InstallStatus, Notification, NotificationKind, SpeedSchedule,
+};
 use crate::icons::{self, icon};
+use crate::logging;
+use crate::update;
 use crate::motion::{
     self, Curve, DIALOG_IN, DIALOG_MORPH, DIALOG_OUT, SNACK_IN, SNACK_OUT, VIEW_DELAY, VIEW_IN, VIEW_NAV, VIEW_OUT,
 };
 use crate::screens::settings::SpeedLimit;
-use crate::screens::{achievements, cloud, downloads, friends, library, login, settings, store, workshop};
+use crate::screens::{achievements, cloud, downloads, friends, library, login, screenshots, settings, store, workshop};
+use crate::screenshots as capture;
 use crate::theme::{self, Accent, Tokens};
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::game_tile;
@@ -39,16 +44,18 @@ pub enum NavDestination {
     Store,
     Workshop,
     Friends,
+    Screenshots,
     Downloads,
     Settings,
 }
 
 impl NavDestination {
-    const ALL: [NavDestination; 6] = [
+    const ALL: [NavDestination; 7] = [
         NavDestination::Library,
         NavDestination::Store,
         NavDestination::Workshop,
         NavDestination::Friends,
+        NavDestination::Screenshots,
         NavDestination::Downloads,
         NavDestination::Settings,
     ];
@@ -59,6 +66,7 @@ impl NavDestination {
             NavDestination::Store => "Store",
             NavDestination::Workshop => "Workshop",
             NavDestination::Friends => "Friends",
+            NavDestination::Screenshots => "Screenshots",
             NavDestination::Downloads => "Downloads",
             NavDestination::Settings => "Settings",
         }
@@ -70,6 +78,7 @@ impl NavDestination {
             NavDestination::Store => icons::STORE,
             NavDestination::Workshop => icons::WORKSHOP,
             NavDestination::Friends => icons::FRIENDS,
+            NavDestination::Screenshots => icons::SCREENSHOT,
             NavDestination::Downloads => icons::DOWNLOADS,
             NavDestination::Settings => icons::SETTINGS,
         }
@@ -170,6 +179,14 @@ pub struct App {
     store: store::State,
     /// Steam Workshop screen state (browse, subscriptions, downloads).
     workshop: workshop::State,
+    /// Local screenshots of a game.
+    screenshots: screenshots::State,
+    /// In-app notifications, newest first.
+    notifications: Vec<Notification>,
+    notifications_open: bool,
+    notifications_opened_at: Instant,
+    /// Lower speed limit during a time window.
+    speed_schedule: SpeedSchedule,
     /// The game whose achievements were last requested for the library.
     ach_requested: Option<AppId>,
     /// The installed game whose Steam-library check was last requested.
@@ -203,13 +220,18 @@ pub struct App {
     /// The achievement change that waits for confirmation: app, internal
     /// name, display name, and the new unlocked state.
     pending_achievement: Option<(AppId, String, String, bool)>,
+    /// What the app knows about a newer RustySteam release.
+    update: update::State,
+    /// True while the user asked for the update check (so failures show).
+    update_manual: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(iced::window::Id),
     Frame,
-    Backend(backend::Event),
+    // Boxed: backend events are much larger than the other messages.
+    Backend(Box<backend::Event>),
     TitleBar(title_bar::Message),
     NavSelected(NavDestination),
     Login(login::Message),
@@ -219,6 +241,15 @@ pub enum Message {
     Achievements(achievements::Message),
     Store(store::Message),
     Workshop(workshop::Message),
+    Screenshots(screenshots::Message),
+    /// Show or hide the notification panel.
+    NotificationsToggle,
+    NotificationsMarkRead,
+    NotificationsClear(Option<u64>),
+    /// Swallow clicks on the notification panel itself.
+    NotificationsNoop,
+    /// Check the F12 screenshot hotkey while a game runs (Windows).
+    CapturePoll,
     Downloads(downloads::Message),
     Settings(settings::Message),
     /// The window was asked to close (Alt+F4, taskbar, title bar button).
@@ -248,6 +279,8 @@ pub enum Message {
     UninstallConfirm(AppId),
     /// Confirm the pending achievement unlock/lock.
     AchievementToggleConfirm,
+    /// The update check finished: a newer release, no newer release, or an error.
+    UpdateChecked(Result<Option<update::UpdateInfo>, String>),
     // Profile popup
     ProfileToggle,
     SetPresence(Presence),
@@ -274,6 +307,11 @@ impl App {
             achievements: achievements::State::new(),
             store: store::State::new(),
             workshop: workshop::State::new(),
+            screenshots: screenshots::State::new(),
+            notifications: Vec::new(),
+            notifications_open: false,
+            notifications_opened_at: Instant::now(),
+            speed_schedule: saved.speed_schedule,
             ach_requested: None,
             steam_link_checked: None,
             props_tab: PropsTab::General,
@@ -297,14 +335,29 @@ impl App {
             snack: None,
             details_for: None,
             pending_achievement: None,
+            update: update::State::Checking,
+            update_manual: false,
         };
 
         let capture_window_id = iced::window::oldest().map(|id| {
             Message::WindowOpened(id.expect("the application's own main window should already be open"))
         });
+        // Check for a newer RustySteam release in the background.
+        let update_check = Task::perform(update::check(), Message::UpdateChecked);
         // The backend actor runs as a startup task for the whole app run. It
         // also reads a saved session (if any) and signs in with its token.
-        (app, Task::batch([capture_window_id, run_backend.discard()]))
+        (app, Task::batch([capture_window_id, run_backend.discard(), update_check]))
+    }
+
+    /// Ask GitHub for the latest release. `manual` checks show a snackbar
+    /// when the build is current or when the check fails.
+    fn start_update_check(&mut self, manual: bool) -> Task<Message> {
+        if matches!(self.update, update::State::Checking) {
+            return Task::none();
+        }
+        self.update = update::State::Checking;
+        self.update_manual = manual;
+        Task::perform(update::check(), Message::UpdateChecked)
     }
 
     pub fn title(&self) -> String {
@@ -339,11 +392,17 @@ impl App {
         } else {
             Subscription::none()
         };
+        let capture_poll = if cfg!(windows) && self.library.playing().is_some() {
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::CapturePoll)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
-            self.backend.subscription().map(Message::Backend),
+            self.backend.subscription().map(|event| Message::Backend(Box::new(event))),
             frames,
             close_requests,
             tray_poll,
+            capture_poll,
         ])
     }
 
@@ -365,6 +424,8 @@ impl App {
                 None => now.saturating_duration_since(snack.shown_at) < SNACK_IN,
                 Some(closing_at) => now.saturating_duration_since(closing_at) < SNACK_OUT,
             })
+            || (self.notifications_open
+                && now.saturating_duration_since(self.notifications_opened_at) < SNACK_IN)
             || (self.screen == ScreenKind::Login && self.login.as_ref().is_some_and(|state| state.is_animating(now)))
             || (self.screen == ScreenKind::Main && self.library.is_animating(now))
             || (self.screen == ScreenKind::Main && self.store.is_animating())
@@ -414,7 +475,7 @@ impl App {
                 Task::none()
             }
             Message::Backend(event) => {
-                self.handle_backend(event);
+                self.handle_backend(*event);
                 Task::none()
             }
             Message::TitleBar(msg) => self.handle_title_bar(msg),
@@ -457,12 +518,55 @@ impl App {
                 self.handle_workshop(msg);
                 Task::none()
             }
+            Message::Screenshots(msg) => {
+                self.handle_screenshots(msg);
+                Task::none()
+            }
+            Message::NotificationsToggle => {
+                if self.notifications_open {
+                    self.notifications_open = false;
+                } else {
+                    self.notifications_open = true;
+                    self.notifications_opened_at = Instant::now();
+                    if self.notifications.iter().any(|item| !item.read) {
+                        self.backend.send(Command::NotificationsMarkRead);
+                    }
+                }
+                Task::none()
+            }
+            Message::NotificationsNoop => Task::none(),
+            Message::NotificationsMarkRead => {
+                self.backend.send(Command::NotificationsMarkRead);
+                Task::none()
+            }
+            Message::NotificationsClear(id) => {
+                self.backend.send(Command::NotificationsClear { id });
+                Task::none()
+            }
+            Message::CapturePoll => {
+                let playing = self.library.playing().map(|game| game.app_id.0);
+                if let Some((app_id, path)) = capture::maybe_capture(playing) {
+                    self.show_snack(format!("Screenshot saved · {}", path), None);
+                    if self.screenshots.game == Some(AppId(app_id)) {
+                        self.screenshots.loading = true;
+                        self.backend.send(Command::ScreenshotsList { app_id: AppId(app_id) });
+                    }
+                }
+                Task::none()
+            }
             Message::Downloads(msg) => {
                 self.handle_downloads(msg);
                 Task::none()
             }
             Message::Settings(msg) => {
+                if matches!(msg, settings::Message::CheckUpdateRequested) {
+                    return self.start_update_check(true);
+                }
                 self.handle_settings(msg);
+                Task::none()
+            }
+            Message::UpdateChecked(result) => {
+                self.on_update_checked(result);
                 Task::none()
             }
             Message::DialogClose | Message::DialogScrim => {
@@ -714,6 +818,9 @@ impl App {
         self.achievements.reset();
         self.store.reset_account();
         self.workshop.reset_account();
+        self.screenshots = screenshots::State::new();
+        self.notifications.clear();
+        self.notifications_open = false;
         self.library.clear_steamworks();
         self.nav = NavDestination::Library;
         self.view_transition = None;
@@ -839,6 +946,30 @@ impl App {
                 self.show_snack("Install folder updated", None);
             }
             backend::Event::Friends(snapshot) => self.friends.apply(snapshot),
+            backend::Event::Profile(profile) => {
+                if !profile.avatar_url.is_empty() {
+                    self.backend.send(Command::StoreImage { url: profile.avatar_url.clone() });
+                }
+                self.friends.apply_profile(*profile);
+            }
+            backend::Event::Blocked { friend_id, blocked, failed } => {
+                let name = self
+                    .friends
+                    .snapshot
+                    .friends
+                    .iter()
+                    .find(|friend| friend.steam_id == friend_id)
+                    .map(|friend| friend.name.clone())
+                    .unwrap_or_else(|| "Friend".to_string());
+                match failed {
+                    Some(message) => self.show_snack(format!("{name}: {message}"), None),
+                    None if blocked => self.show_snack(format!("{name} is blocked on Steam"), None),
+                    None => self.show_snack(format!("{name} is unblocked"), None),
+                }
+            }
+            backend::Event::GroupFailed { group_id: _, message } => self.show_snack(message, None),
+            backend::Event::Notifications(list) => self.notifications = list,
+            backend::Event::Screenshots { app_id, items } => self.screenshots.apply(app_id, items),
             backend::Event::ChatFailed { friend_id, message } => {
                 let name = self
                     .friends
@@ -921,6 +1052,7 @@ impl App {
                 // takes the ones it asked for.
                 if let steam_backend::StoreEvent::Image { url, path } = &event {
                     self.workshop.on_image(url, path.as_deref());
+                    self.friends.on_image(url, path.as_deref());
                 }
                 let applied = self.store.on_event(event);
                 for url in applied.image_urls {
@@ -952,11 +1084,13 @@ impl App {
         let Some(game) = self.library.selected() else {
             return;
         };
-        if game.developer.is_empty() && game.genre.is_empty() && game.description.is_empty() {
-            if self.details_for != Some(game.app_id) {
-                self.details_for = Some(game.app_id);
-                self.backend.send(Command::RequestDetails { app_id: game.app_id });
-            }
+        if game.developer.is_empty()
+            && game.genre.is_empty()
+            && game.description.is_empty()
+            && self.details_for != Some(game.app_id)
+        {
+            self.details_for = Some(game.app_id);
+            self.backend.send(Command::RequestDetails { app_id: game.app_id });
         }
     }
 
@@ -996,6 +1130,9 @@ impl App {
         self.achievements.reset();
         self.store.reset_account();
         self.workshop.reset_account();
+        self.screenshots = screenshots::State::new();
+        self.notifications.clear();
+        self.notifications_open = false;
         self.library.clear_steamworks();
         self.presence = Presence::Online;
         self.dialog = None;
@@ -1031,6 +1168,11 @@ impl App {
             library::Message::OpenWorkshop(id) => {
                 self.library.update(library::Message::GameSelected(id));
                 self.go_nav(NavDestination::Workshop);
+                // The game page asks for the Workshop of this game.
+                let game = self.library.game(id).map(|game| (id, game.name.clone()));
+                for command in self.workshop.choose_game(game) {
+                    self.backend.send(command);
+                }
             }
             library::Message::Achievements(msg) => self.handle_achievements(msg),
             other => self.library.update(other),
@@ -1083,6 +1225,108 @@ impl App {
             }
             friends::Message::SortChanged(sort) => self.friends.set_sort(sort),
             friends::Message::ToggleSortMenu => self.friends.toggle_sort_menu(),
+            friends::Message::TabSelected(tab) => {
+                self.friends.select_tab(tab);
+                if tab == friends::FriendsTab::Groups {
+                    self.backend.send(Command::GroupList);
+                }
+            }
+            friends::Message::LoadProfile(id) => {
+                self.friends.profile_for = Some(id);
+                self.friends.profile_loading = true;
+                self.friends.profile = None;
+                self.friends.avatar_path = None;
+                self.backend.send(Command::FriendProfile { friend_id: id });
+            }
+            friends::Message::CloseProfile => {
+                self.friends.profile = None;
+                self.friends.profile_for = None;
+                self.friends.profile_loading = false;
+            }
+            friends::Message::Block(id, block) => {
+                self.backend.send(if block {
+                    Command::FriendBlock { friend_id: id }
+                } else {
+                    Command::FriendUnblock { friend_id: id }
+                });
+            }
+            friends::Message::GroupSelected(id) => {
+                self.friends.group_invite_open = false;
+                self.friends.group_create_open = false;
+                self.backend.send(Command::GroupOpen { group_id: id });
+            }
+            friends::Message::GroupDraftChanged(text) => self.friends.group_draft = text,
+            friends::Message::GroupSend => {
+                if let Some((group_id, text)) = self.friends.take_group_draft() {
+                    self.backend.send(Command::GroupSend { group_id, text });
+                }
+            }
+            friends::Message::GroupCreateToggle => {
+                self.friends.group_create_open = !self.friends.group_create_open;
+                self.friends.group_invite_open = false;
+                if self.friends.group_create_open {
+                    self.friends.group_create_name.clear();
+                    self.friends.group_create_friends.clear();
+                }
+            }
+            friends::Message::GroupCreateName(value) => self.friends.group_create_name = value,
+            friends::Message::GroupCreateFriend(id) => {
+                if let Some(pos) = self.friends.group_create_friends.iter().position(|friend| *friend == id) {
+                    self.friends.group_create_friends.remove(pos);
+                } else {
+                    self.friends.group_create_friends.push(id);
+                }
+            }
+            friends::Message::GroupCreateSubmit => {
+                let name = self.friends.group_create_name.trim().to_string();
+                if !name.is_empty() {
+                    let friends = self.friends.group_create_friends.clone();
+                    self.backend.send(Command::GroupCreate { name, friends });
+                    self.friends.group_create_open = false;
+                    self.friends.group_create_name.clear();
+                    self.friends.group_create_friends.clear();
+                }
+            }
+            friends::Message::GroupLeave(id) => {
+                self.backend.send(Command::GroupLeave { group_id: id });
+            }
+            friends::Message::GroupInviteToggle => {
+                self.friends.group_invite_open = !self.friends.group_invite_open;
+            }
+            friends::Message::GroupInvite(id) => {
+                let group_id = self.friends.snapshot.open_group;
+                if group_id != 0 {
+                    self.backend.send(Command::GroupInvite { group_id, friend_id: id });
+                }
+                self.friends.group_invite_open = false;
+            }
+            friends::Message::GroupReload => self.backend.send(Command::GroupList),
+        }
+    }
+
+    fn handle_screenshots(&mut self, msg: screenshots::Message) {
+        match msg {
+            screenshots::Message::ChooseGame(app_id) => {
+                self.screenshots.game = Some(app_id);
+                self.screenshots.items.clear();
+                self.screenshots.selected = 0;
+                self.screenshots.loading = true;
+                self.backend.send(Command::ScreenshotsList { app_id });
+            }
+            screenshots::Message::Refresh => {
+                if let Some(app_id) = self.screenshots.game {
+                    self.screenshots.loading = true;
+                    self.backend.send(Command::ScreenshotsList { app_id });
+                }
+            }
+            screenshots::Message::Select(index) => self.screenshots.selected = index,
+            screenshots::Message::OpenFolder => {
+                if let Some(app_id) = self.screenshots.game {
+                    let dir = steam_backend::screenshots_dir(app_id.0);
+                    let _ = std::fs::create_dir_all(&dir);
+                    open_folder(&dir.to_string_lossy());
+                }
+            }
         }
     }
 
@@ -1186,6 +1430,10 @@ impl App {
                 self.speed_limit = limit;
                 self.backend.send(Command::SetSpeedLimit(limit));
             }
+            settings::Message::SpeedScheduleChanged(schedule) => {
+                self.speed_schedule = schedule;
+                self.backend.send(Command::SetSpeedSchedule(schedule));
+            }
             settings::Message::DirEditRequested => {
                 self.dir_input = self.install_dir.clone();
                 self.open_dialog(DialogKind::DirEdit);
@@ -1210,6 +1458,49 @@ impl App {
                 self.backend.send(Command::SetDeveloperMode { enabled: value });
             }
             settings::Message::ClearCacheRequested => self.backend.send(Command::ClearCache),
+            settings::Message::CheckUpdateRequested => {
+                // Handled in `App::update`, because it starts a task.
+            }
+            settings::Message::InstallUpdateRequested => match &self.update {
+                update::State::Available(info) => {
+                    let url = info.installer_url.clone().unwrap_or_else(|| info.release_url.clone());
+                    open_browser(&url);
+                }
+                _ => open_browser(update::RELEASES_PAGE),
+            },
+            settings::Message::OpenReleasesRequested => open_browser(update::RELEASES_PAGE),
+            settings::Message::ReportBugRequested => open_browser(&update::bug_report_url()),
+            settings::Message::OpenLogsRequested => {
+                let dir = logging::log_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_folder(&dir.to_string_lossy());
+            }
+        }
+    }
+
+    /// Apply the result of an update check.
+    fn on_update_checked(&mut self, result: Result<Option<update::UpdateInfo>, String>) {
+        let manual = self.update_manual;
+        match result {
+            Ok(Some(info)) => {
+                logging::log_line(&format!("update available: {}", info.version));
+                let version = info.version.clone();
+                self.update = update::State::Available(info);
+                self.show_snack(format!("RustySteam {version} is available. See Settings > About."), None);
+            }
+            Ok(None) => {
+                self.update = update::State::UpToDate;
+                if manual {
+                    self.show_snack(format!("RustySteam {} is the newest version.", update::CURRENT_VERSION), None);
+                }
+            }
+            Err(error) => {
+                logging::log_line(&format!("update check failed: {error}"));
+                self.update = update::State::Failed(error.clone());
+                if manual {
+                    self.show_snack(format!("Update check failed: {error}"), None);
+                }
+            }
         }
     }
 
@@ -1228,6 +1519,21 @@ impl App {
             }
             store::Message::SearchClear => self.store.clear_search(),
             store::Message::OpenBrowse => self.store.open_browse(),
+            store::Message::BrowseFilter(filter) => {
+                if let Some(command) = self.store.select_browse_filter(filter) {
+                    self.backend.send(command);
+                }
+            }
+            store::Message::BrowseShowMore => {
+                if let Some(command) = self.store.show_more_browse() {
+                    self.backend.send(command);
+                }
+            }
+            store::Message::BrowseRetry => {
+                if let Some(command) = self.store.retry_browse() {
+                    self.backend.send(command);
+                }
+            }
             store::Message::OpenWishlist => {
                 for command in self.store.open_wishlist() {
                     self.backend.send(command);
@@ -1279,6 +1585,9 @@ impl App {
                     self.backend.send(command);
                 }
             }
+            store::Message::MediaPrev => self.store.media_prev(),
+            store::Message::MediaNext => self.store.media_next(),
+            store::Message::MediaSelect(index) => self.store.media_select(index),
         }
         // After a view change, load images that were dropped to save memory.
         for url in self.store.sync_images() {
@@ -1307,12 +1616,29 @@ impl App {
                 command = self.workshop.toggle_subscription(id)
             }
             workshop::Message::Download(id) => command = self.workshop.download(id),
+            workshop::Message::PauseDownload => command = self.workshop.pause_download(),
+            workshop::Message::ResumeDownload => command = self.workshop.resume_download(),
             workshop::Message::CancelDownload => command = self.workshop.cancel_download(),
+            workshop::Message::OpenGamePicker => self.workshop.open_game_picker(),
+            workshop::Message::ChooseGame(app_id) => {
+                let game = self
+                    .library
+                    .game(app_id)
+                    .map(|game| (app_id, game.name.clone()));
+                for chosen in self.workshop.choose_game(game) {
+                    self.backend.send(chosen);
+                }
+            }
             workshop::Message::Remove(id) => command = self.workshop.remove(id),
             workshop::Message::OpenUrl(url) => open_browser(&url),
             workshop::Message::RetryList => command = self.workshop.retry_list(),
             workshop::Message::RetrySubscribed => command = self.workshop.retry_subscribed(),
             workshop::Message::RetryDetails(id) => command = self.workshop.retry_details(id),
+            workshop::Message::LoadComments(id) => command = self.workshop.load_comments(id),
+            workshop::Message::CommentDraftChanged(value) => self.workshop.comment_draft_changed(value),
+            workshop::Message::PostComment => command = self.workshop.post_comment(),
+            workshop::Message::Vote(id, vote_up) => command = self.workshop.vote(id, vote_up),
+            workshop::Message::SubscribeCollection(id) => command = self.workshop.subscribe_collection(id),
         }
         if let Some(command) = command {
             self.backend.send(command);
@@ -1418,20 +1744,30 @@ impl App {
         if self.profile.is_some() {
             self.close_profile();
         }
+        self.notifications_open = false;
         if self.nav == dest {
             return;
         }
         self.view_transition = Some(ViewTransition { started: Instant::now() });
         self.nav = dest;
+        if dest == NavDestination::Screenshots {
+            if let Some(app_id) = self.screenshots.game {
+                self.screenshots.loading = true;
+                self.backend.send(Command::ScreenshotsList { app_id });
+            }
+        }
         if dest == NavDestination::Store {
             for command in self.store.ensure_loaded() {
                 self.backend.send(command);
             }
         }
-        if dest == NavDestination::Workshop {
-            let game = self.library.selected().map(|game| (game.app_id, game.name.clone()));
-            for command in self.workshop.ensure_loaded(game) {
-                self.backend.send(command);
+        if dest == NavDestination::Workshop && self.workshop.has_game() {
+            // The Workshop keeps its own game choice. Go back to the game list
+            // with the "Games" button.
+            if let Some((app_id, name)) = self.workshop.chosen_game() {
+                for command in self.workshop.ensure_loaded(Some((app_id, name))) {
+                    self.backend.send(command);
+                }
             }
         }
     }
@@ -1460,6 +1796,9 @@ impl App {
             .style(theme::surface::base);
 
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+        if self.notifications_open && self.screen == ScreenKind::Main {
+            layers.push(self.notifications_panel(tokens, now));
+        }
         if let Some(dialog) = self.dialog_element(tokens, now) {
             layers.push(dialog);
         }
@@ -1471,6 +1810,128 @@ impl App {
         } else {
             stack(layers).width(Length::Fill).height(Length::Fill).into()
         }
+    }
+
+    /// The notification panel that drops down from the top right corner.
+    fn notifications_panel(&self, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+        let mut header: Vec<Element<'_, Message>> = vec![
+            text("Notifications")
+                .size(16)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .into(),
+            theme::space(Length::Fill, Length::Shrink).into(),
+        ];
+        if !self.notifications.is_empty() {
+            header.push(
+                AnimatedButton::new(text("Clear all").size(12))
+                    .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+                    .clip_radius(theme::PILL)
+                    .on_press(Message::NotificationsClear(None))
+                    .style(theme::button_style::text(tokens))
+                    .into(),
+            );
+        }
+        header.push(
+            AnimatedButton::new(text("Close").size(12))
+                .padding(theme::padding4(5.0, 10.0, 5.0, 10.0))
+                .clip_radius(theme::PILL)
+                .on_press(Message::NotificationsToggle)
+                .style(theme::button_style::tonal(tokens))
+                .into(),
+        );
+        let mut list: Vec<Element<'_, Message>> = Vec::new();
+        if self.notifications.is_empty() {
+            list.push(
+                text("No notifications yet.")
+                    .size(13)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .into(),
+            );
+        }
+        for item in &self.notifications {
+            let (glyph, color) = match item.kind {
+                NotificationKind::FriendOnline => (icons::FRIENDS, theme::SUCCESS),
+                NotificationKind::Achievement => (icons::TROPHY, theme::hex(0xffd166)),
+                NotificationKind::DownloadDone => (icons::DOWNLOADS, tokens.primary()),
+                NotificationKind::GameUpdate => (icons::SYNC, theme::hex(0xffd166)),
+                NotificationKind::ChatMessage | NotificationKind::GroupMessage => (icons::SEND, tokens.primary()),
+            };
+            let dot = if item.read {
+                iced::Color::TRANSPARENT
+            } else {
+                tokens.primary()
+            };
+            let remove_btn = AnimatedButton::new(text("×").size(14))
+                .padding(theme::padding4(2.0, 8.0, 2.0, 8.0))
+                .clip_radius(theme::PILL)
+                .on_press(Message::NotificationsClear(Some(item.id)))
+                .style(theme::button_style::text(tokens));
+            list.push(
+                container(
+                    row![
+                        icon(glyph, 17.0, move |_| color),
+                        column![
+                            text(item.title.clone()).size(13).font(iced::Font {
+                                weight: iced::font::Weight::Medium,
+                                ..iced::Font::DEFAULT
+                            }),
+                            text(item.body.clone())
+                                .size(11)
+                                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        container(theme::space(Length::Fixed(7.0), Length::Fixed(7.0))).style(move |_t: &Theme| container::Style {
+                            background: Some(iced::Background::Color(dot)),
+                            border: iced::Border { radius: 4.0.into(), ..iced::Border::default() },
+                            ..container::Style::default()
+                        }),
+                        remove_btn,
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
+                .style(theme::surface::low)
+                .into(),
+            );
+        }
+        let body = scrollable(column(list).spacing(6).width(Length::Fill))
+            .height(Length::Fixed(360.0))
+            .width(Length::Fill)
+            .style(theme::scrollable_style);
+        let t = motion::eased(self.notifications_opened_at, SNACK_IN, Curve::EmphDecel, now).clamp(0.0, 1.0);
+        let panel = container(
+            column![row(header).spacing(6).align_y(Alignment::Center).width(Length::Fill), body]
+                .spacing(10)
+                .width(Length::Fill),
+        )
+        .width(Length::Fixed(380.0))
+        .padding(theme::padding4(16.0, 16.0, 16.0, 16.0))
+        .style(move |_t| theme::surface::popover(t));
+        // Clicks on the panel stay inside; a click beside it closes it.
+        let panel = mouse_area(panel).on_press(Message::NotificationsNoop);
+        let animated = Zoom::new(panel)
+            .scale(0.97 + 0.03 * t)
+            .shift(0.0, -10.0 * (1.0 - t))
+            .fade(t, theme::SURFACE)
+            .overlay_radius(16.0)
+            .clip_pad(80.0);
+        let sheet = container(animated)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .padding(theme::padding4(64.0, 16.0, 16.0, 16.0));
+        let scrim = mouse_area(
+            container(theme::space(Length::Fill, Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::NotificationsToggle);
+        stack![scrim, sheet].width(Length::Fill).height(Length::Fill).into()
     }
 
     fn body_with_transition(&self, tokens: Tokens, now: Instant) -> Element<'_, Message> {
@@ -1564,6 +2025,7 @@ impl App {
             NavDestination::Store => store::view(&self.store, &self.library, tokens).map(Message::Store),
             NavDestination::Workshop => workshop::view(&self.workshop, &self.library, tokens).map(Message::Workshop),
             NavDestination::Friends => friends::view(&self.friends, tokens).map(Message::Friends),
+            NavDestination::Screenshots => screenshots::view(&self.screenshots, &self.library, tokens).map(Message::Screenshots),
             NavDestination::Downloads => downloads::view(&self.library, tokens).map(Message::Downloads),
             NavDestination::Settings => {
                 settings::view(
@@ -1571,10 +2033,12 @@ impl App {
                     self.remember_me,
                     self.accent,
                     self.speed_limit,
+                    self.speed_schedule,
                     &self.install_dir,
                     self.minimize_to_tray,
                     self.start_with_windows,
                     self.developer_mode,
+                    &self.update,
                     tokens,
                 )
                 .map(Message::Settings)
@@ -1653,11 +2117,38 @@ impl App {
             ..iced::widget::button::Style::default()
         });
 
-        let base = column![column(nav_items).spacing(4), theme::space(Length::Shrink, Length::Fill), chip]
-            .spacing(10)
+        // Notification bell with the unread count, just above the profile chip.
+        let unread = self.notifications.iter().filter(|item| !item.read).count();
+        let bell_active = self.notifications_open;
+        let bell_color: iced::Color = if bell_active { tokens.primary() } else { theme::ON_SURFACE_VARIANT };
+        let mut bell_content: Vec<Element<'_, Message>> = vec![
+            icon(icons::BELL, 19.0, move |_| bell_color).into(),
+            text("Notifications")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .into(),
+        ];
+        if unread > 0 {
+            bell_content.push(theme::space(Length::Fill, Length::Shrink).into());
+            bell_content.push(badge(unread, tokens));
+        }
+        let bell = AnimatedButton::new(row(bell_content).spacing(14).align_y(Alignment::Center).width(Length::Fill))
             .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(theme::padding4(16.0, 12.0, 12.0, 12.0));
+            .padding(theme::padding4(14.0, 16.0, 14.0, 16.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::NotificationsToggle)
+            .style(theme::button_style::nav_rail(bell_active, tokens));
+
+        let base = column![
+            column(nav_items).spacing(4),
+            theme::space(Length::Shrink, Length::Fill),
+            bell,
+            chip
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(theme::padding4(16.0, 12.0, 12.0, 12.0));
 
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
         if let Some(profile) = &self.profile {

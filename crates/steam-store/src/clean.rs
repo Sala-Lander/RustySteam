@@ -30,10 +30,17 @@ fn strip_html(input: &str) -> String {
             .to_ascii_lowercase();
         let self_closing = tag.trim_end().ends_with('/');
         match name.as_str() {
-            "br" => out.push('\n'),
+            "br" => {
+                // A closing tag such as </br> adds no extra line.
+                if !closing {
+                    push_break(&mut out);
+                }
+            }
             "p" | "div" | "li" | "ul" | "ol" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
-                out.push('\n');
-                if name == "li" {
+                push_break(&mut out);
+                // Only an opening <li> gets a bullet. A closing </li> only
+                // starts a new line, so there are no empty bullets.
+                if name == "li" && !closing {
                     out.push_str("• ");
                 }
             }
@@ -57,6 +64,15 @@ fn strip_html(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Start a new line, unless the text already ends with a line break (or is
+/// still empty). This keeps `<li>...</li><li>...` on clean separate lines
+/// without empty lines between the items.
+fn push_break(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
 }
 
 fn strip_bbcode(input: &str) -> String {
@@ -204,6 +220,10 @@ fn tidy_lines(input: &str) -> String {
             }
         }
         let line = line.trim().to_string();
+        // Drop a bullet with no text behind it (for example from an empty <li>).
+        if line == "•" {
+            continue;
+        }
         if line.is_empty() {
             if !lines.is_empty() && lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
                 lines.push(String::new());
@@ -248,6 +268,14 @@ mod tests {
         assert!(clean.contains("• OS: Windows 7"));
         assert!(clean.contains("\"Hi\" & bye"));
         assert!(!clean.contains("<"));
+    }
+
+    #[test]
+    fn a_list_gets_one_bullet_per_item_and_no_empty_bullets() {
+        let raw = "<ul><li>Requires a 64-bit processor</li><li>OS: Windows 10</li></ul>";
+        let clean = clean_text(raw);
+        assert_eq!(clean, "• Requires a 64-bit processor\n• OS: Windows 10");
+        assert!(!clean.lines().any(|line| line.trim() == "•"));
     }
 
     #[test]

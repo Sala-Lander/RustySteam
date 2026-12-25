@@ -4,10 +4,11 @@
 
 pub use steam_backend::{
     Account, Achievement, AchievementsSnapshot, AppId, ChatMessage, CloudFile, CloudFileAction, CloudFileState, CloudPhase,
-    CloudSnapshot, CompletedItem, ConflictChoice, Friend, FriendPresence, FriendsSnapshot, Game, InstallStatus,
-    LibrarySnapshot, Progress, StoreEvent, StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePrice,
-    StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, InstalledWorkshopItem,
-    WorkshopEvent, WorkshopItem, WorkshopSort,
+    CloudSnapshot, CompletedItem, ConflictChoice, Friend, FriendPresence, FriendProfile, FriendsSnapshot, Game, GroupChat,
+    GroupChatMessage, InstallStatus, LibrarySnapshot, Notification, NotificationKind, Progress, Screenshot, SpeedSchedule,
+    StoreBrowseBy, StoreEvent, StoreFeatured, StoreGameDetails, StoreGuide, StoreListing, StoreMovie, StoreNewsItem,
+    StorePrice, StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, InstalledWorkshopItem,
+    WorkshopComments, WorkshopEvent, WorkshopItem, WorkshopSort, STORE_CATEGORIES, STORE_GENRES, STORE_TAGS,
 };
 
 use steam_backend::bytes_as_mb;
@@ -40,8 +41,13 @@ pub fn fmt_disk_bytes(bytes: u64) -> String {
         format!("{:.1} TB", mb / (1024.0 * 1024.0))
     } else if mb >= 1024.0 {
         format!("{:.0} GB", mb / 1024.0)
+    } else if mb >= 1.0 {
+        format!("{:.0} MB", mb)
+    } else if bytes > 0 {
+        // Small files (for example a Workshop item of 300 KB) must not show "0 MB".
+        format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
     } else {
-        format!("{:.0} MB", mb.max(0.0))
+        "0 MB".to_string()
     }
 }
 
@@ -69,4 +75,17 @@ pub fn metrics_text(progress: &Progress, size_label: &str, paused: bool) -> Stri
         format!("{} min {} s left", total / 60, total % 60)
     };
     format!("{done} of {size_label} · {} MB/s · {rest}", fmt_num(speed, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_disk_bytes;
+
+    #[test]
+    fn small_sizes_show_kb_and_not_zero_mb() {
+        assert_eq!(fmt_disk_bytes(0), "0 MB");
+        assert_eq!(fmt_disk_bytes(300 * 1024), "300 KB");
+        assert_eq!(fmt_disk_bytes(26 * 1024 * 1024), "26 MB");
+        assert_eq!(fmt_disk_bytes(2 * 1024 * 1024 * 1024), "2 GB");
+    }
 }

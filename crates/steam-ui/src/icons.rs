@@ -218,6 +218,16 @@ svg_icon!(
 );
 // Open in another program: opens the official Steam client.
 svg_icon!(
+    BELL,
+    r#"<path d="M12 4a5 5 0 0 0-5 5v3.2L5 15.5h14l-2-3.3V9a5 5 0 0 0-5-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 18.2a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#
+);
+
+svg_icon!(
+    SCREENSHOT,
+    r#"<rect x="3" y="6" width="18" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12.5" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#
+);
+
+svg_icon!(
     EXTERNAL,
     r#"<path d="M13.5 4.5h6v6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
        <path d="M19.5 4.5L11 13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>

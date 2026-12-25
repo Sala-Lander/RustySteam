@@ -182,7 +182,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     // -- queue -------------------------------------------------------------
     if !queued.is_empty() {
-        body.push(section_title(format!("In the queue ({})", queued.len())).into());
+        body.push(section_title(format!("In the queue ({})", queued.len())));
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         let queue_len = queued.len();
         for (index, game) in queued.iter().enumerate() {
@@ -226,7 +226,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     // -- completed -----------------------------------------------------------
     if !completed.is_empty() {
-        body.push(section_title("Completed".to_string()).into());
+        body.push(section_title("Completed".to_string()));
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         for item in completed {
             let done_icon = container(icon(icons::CHECK, 16.0, |_t| theme::SUCCESS))

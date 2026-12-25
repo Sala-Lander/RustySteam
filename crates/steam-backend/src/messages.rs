@@ -1,7 +1,7 @@
 //! The protocol between the UI and the backend: what the UI can ask for
 //! ([`Command`]) and what the backend reports back ([`Event`]).
 
-use crate::model::{Account, AppId, CloudFileAction, ConflictChoice, LibrarySnapshot, SpeedLimit};
+use crate::model::{Account, AppId, CloudFileAction, ConflictChoice, LibrarySnapshot, SpeedLimit, SpeedSchedule};
 
 /// A request from the UI. The backend answers with zero or more [`Event`]s.
 #[derive(Debug, Clone)]
@@ -40,6 +40,8 @@ pub enum Command {
     QueueMoveUp { app_id: AppId },
     QueueMoveDown { app_id: AppId },
     SetSpeedLimit(SpeedLimit),
+    /// Lower the download speed limit during a time window.
+    SetSpeedSchedule(SpeedSchedule),
     SetInstallDir(String),
     /// Hide the window to the tray instead of closing it.
     SetMinimizeToTray { enabled: bool },
@@ -56,6 +58,33 @@ pub enum Command {
     ChatOpen { friend_id: u64 },
     /// Send a chat message to a friend.
     ChatSend { friend_id: u64, text: String },
+    /// Load the Steam profile of a friend (avatar, status, games, hours).
+    FriendProfile { friend_id: u64 },
+    /// Block a friend on Steam. Blocked friends cannot send messages.
+    FriendBlock { friend_id: u64 },
+    /// Remove a block from a friend.
+    FriendUnblock { friend_id: u64 },
+    // -- group chat --
+    /// Load the account's group chats.
+    GroupList,
+    /// Make a new group chat and invite these friends into it.
+    GroupCreate { name: String, friends: Vec<u64> },
+    /// Open a group chat: join it, load its members and recent messages.
+    GroupOpen { group_id: u64 },
+    /// Send a message in a group chat.
+    GroupSend { group_id: u64, text: String },
+    /// Invite a friend into a group chat.
+    GroupInvite { group_id: u64, friend_id: u64 },
+    /// Leave a group chat.
+    GroupLeave { group_id: u64 },
+    // -- notifications --
+    /// Mark every notification as read.
+    NotificationsMarkRead,
+    /// Remove one notification (`id`) or all of them (`None`).
+    NotificationsClear { id: Option<u64> },
+    // -- screenshots --
+    /// List the local screenshots of a game.
+    ScreenshotsList { app_id: AppId },
     // -- cloud saves --
     /// Look at the Steam Cloud saves of one game (config, local files, cloud
     /// files) and report what a sync would do.
@@ -91,6 +120,12 @@ pub enum Command {
     StoreNews { app_id: u32 },
     /// Load the review score and top reviews of one app.
     StoreReviews { app_id: u32 },
+    /// Browse the Store by genre, tag or category, starting at `start`.
+    StoreBrowse { filter: steam_store::StoreBrowseBy, start: usize },
+    /// Load \"More like this\" games of one app.
+    StoreMoreLike { app_id: u32 },
+    /// Load the Steam Community guides of one app.
+    StoreGuides { app_id: u32 },
     /// Download (or take from the cache) one Store image; the answer is
     /// `Event::Store(StoreEvent::Image)`.
     StoreImage { url: String },
@@ -124,10 +159,22 @@ pub enum Command {
     WorkshopUnsubscribe { app_id: AppId, item_id: u64 },
     /// Download (or update) one Workshop item into the game's library folder.
     WorkshopDownload { app_id: AppId, item_id: u64 },
+    /// Pause the running Workshop download. The files stay on disk.
+    WorkshopPauseDownload,
+    /// Continue a paused Workshop download.
+    WorkshopResumeDownload,
     /// Cancel the running Workshop download.
     WorkshopCancelDownload,
     /// Remove an installed Workshop item from disk and from the record.
     WorkshopRemove { app_id: AppId, item_id: u64 },
+    /// Load the comments of one Workshop item.
+    WorkshopComments { item_id: u64 },
+    /// Post a comment on one Workshop item.
+    WorkshopPostComment { item_id: u64, text: String },
+    /// Vote up (or take the vote back) on one Workshop item.
+    WorkshopVote { item_id: u64, vote_up: bool },
+    /// Subscribe to all items of a Workshop collection.
+    WorkshopCollectionSubscribe { app_id: AppId, item_id: u64 },
 }
 
 /// Whether the backend has a working connection to Steam.
@@ -230,6 +277,16 @@ pub enum Event {
     Friends(crate::model::FriendsSnapshot),
     /// A chat action failed (`message` is ready to show to the user).
     ChatFailed { friend_id: u64, message: String },
+    /// A friend profile was loaded (or failed; see `error`).
+    Profile(Box<crate::model::FriendProfile>),
+    /// A block or unblock finished; `failed` says why it did not.
+    Blocked { friend_id: u64, blocked: bool, failed: Option<String> },
+    /// A group chat action failed (`message` is ready to show to the user).
+    GroupFailed { group_id: Option<u64>, message: String },
+    /// The in-app notification list changed.
+    Notifications(Vec<crate::model::Notification>),
+    /// The local screenshots of one game.
+    Screenshots { app_id: AppId, items: Vec<crate::model::Screenshot> },
     /// The cloud-save state of the inspected game changed.
     Cloud(crate::model::CloudSnapshot),
     /// The achievements of a game were read (or a read started or failed).

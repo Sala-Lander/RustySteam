@@ -692,7 +692,7 @@ pub async fn download_file(
         .map_err(|error| CloudError::Http(error.to_string()))?
         .to_vec();
     if let Some(expected) = response.sha_file.as_ref().filter(|sha| !sha.is_empty()) {
-        if &Sha1::digest(&bytes)[..] != &expected[..] {
+        if Sha1::digest(&bytes)[..] != expected[..] {
             return Err(CloudError::Http(format!("{name} arrived damaged (checksum mismatch).")));
         }
     }
@@ -1438,6 +1438,7 @@ pub async fn sync(
 
 /// Sync one save file: upload the local copy, download the cloud copy, or
 /// delete the copy in Steam Cloud. Returns the new snapshot of the game.
+#[allow(clippy::too_many_arguments)] // one call site; every input is part of the sync request.
 pub async fn sync_file(
     session: &mut LoggedOnSession,
     http: &reqwest::Client,

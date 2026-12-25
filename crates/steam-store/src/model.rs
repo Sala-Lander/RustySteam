@@ -47,6 +47,16 @@ pub struct StoreScreenshot {
     pub full: String,
 }
 
+/// One trailer of a game page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreMovie {
+    pub name: String,
+    pub thumbnail: String,
+    /// A video file the browser can play (mp4 or webm). Empty when Steam
+    /// only gives a stream link; the app then opens the Store page.
+    pub video_url: String,
+}
+
 /// The full native game page data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreGameDetails {
@@ -58,7 +68,11 @@ pub struct StoreGameDetails {
     pub developers: Vec<String>,
     pub publishers: Vec<String>,
     pub header_image: String,
+    /// Large background image for the top of the game page.
+    pub hero_image: String,
     pub screenshots: Vec<StoreScreenshot>,
+    /// Trailers, in Steam's order (the first one is shown first).
+    pub movies: Vec<StoreMovie>,
     pub platforms: StorePlatforms,
     pub requirements_minimum: String,
     pub requirements_recommended: String,
@@ -84,7 +98,7 @@ impl StoreGameDetails {
     }
 }
 
-/// Result of one page of a Store search.
+/// Result of one page of a Store search or browse list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreSearch {
     /// Total number of results Steam reports for the search.
@@ -92,6 +106,100 @@ pub struct StoreSearch {
     pub items: Vec<StoreListing>,
     /// Start index of the next page. Equal to `total` when there is no next page.
     pub next_start: usize,
+}
+
+/// Browse the Store by genre, tag or category instead of a search term.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreBrowseBy {
+    Genre(String),
+    Tag { id: u32, name: String },
+    Category { id: u32, name: String },
+}
+
+impl StoreBrowseBy {
+    pub fn genre(name: &str) -> Self {
+        StoreBrowseBy::Genre(name.to_string())
+    }
+
+    pub fn tag(id: u32, name: &str) -> Self {
+        StoreBrowseBy::Tag { id, name: name.to_string() }
+    }
+
+    pub fn category(id: u32, name: &str) -> Self {
+        StoreBrowseBy::Category { id, name: name.to_string() }
+    }
+
+    /// Text shown on the heading and on the browse chip.
+    pub fn label(&self) -> String {
+        match self {
+            StoreBrowseBy::Genre(name) | StoreBrowseBy::Tag { name, .. } | StoreBrowseBy::Category { name, .. } => {
+                name.clone()
+            }
+        }
+    }
+
+    /// The Steam `search/results` query parameter for this choice.
+    pub fn query_param(&self) -> (&'static str, String) {
+        match self {
+            StoreBrowseBy::Genre(name) => ("genre", name.clone()),
+            StoreBrowseBy::Tag { id, .. } => ("tags", id.to_string()),
+            StoreBrowseBy::Category { id, .. } => ("category2", id.to_string()),
+        }
+    }
+}
+
+/// Store genres offered on the browse panel (Steam's `genre` names).
+pub const STORE_GENRES: &[&str] = &[
+    "Action",
+    "Adventure",
+    "Casual",
+    "Indie",
+    "Massively Multiplayer",
+    "Racing",
+    "RPG",
+    "Simulation",
+    "Sports",
+    "Strategy",
+    "Early Access",
+    "Free to Play",
+];
+
+/// Popular Store tags (Steam tag ids).
+pub const STORE_TAGS: &[(u32, &str)] = &[
+    (492, "Indie"),
+    (19, "Action"),
+    (21, "Adventure"),
+    (597, "Casual"),
+    (4182, "Singleplayer"),
+    (599, "Simulation"),
+    (9, "Strategy"),
+    (122, "RPG"),
+    (3871, "2D"),
+    (493, "Early Access"),
+    (1742, "Story Rich"),
+    (3859, "Multiplayer"),
+    (113, "Free to Play"),
+    (1684, "Fantasy"),
+    (3964, "Pixel Graphics"),
+    (3839, "First-Person"),
+];
+
+/// Feature categories offered on the browse panel (Steam `category2` ids).
+pub const STORE_CATEGORIES: &[(u32, &str)] = &[
+    (2, "Single-player"),
+    (1, "Multi-player"),
+    (9, "Co-op"),
+    (38, "Online Co-op"),
+    (22, "Steam Achievements"),
+];
+
+/// One Steam Community guide of a game.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoreGuide {
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub image_url: String,
 }
 
 /// The featured categories of the Store home page.
@@ -177,7 +285,8 @@ pub enum StoreEvent {
     },
     Details {
         app_id: u32,
-        result: Result<StoreGameDetails, String>,
+        // Boxed: the details are much larger than the other events.
+        result: Box<Result<StoreGameDetails, String>>,
     },
     News {
         app_id: u32,
@@ -186,6 +295,22 @@ pub enum StoreEvent {
     Reviews {
         app_id: u32,
         result: Result<StoreReviews, String>,
+    },
+    /// One page of a browse list (genre, tag or category).
+    Browse {
+        filter: StoreBrowseBy,
+        start: usize,
+        result: Result<StoreSearch, String>,
+    },
+    /// Games Steam recommends to players of this game ("More like this").
+    MoreLike {
+        app_id: u32,
+        result: Result<Vec<StoreListing>, String>,
+    },
+    /// Steam Community guides of a game.
+    Guides {
+        app_id: u32,
+        result: Result<Vec<StoreGuide>, String>,
     },
     Image {
         url: String,

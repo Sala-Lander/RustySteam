@@ -2,10 +2,12 @@
 //! (wishlist, free licences, product keys) using `steam-store`.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use steam_session::{LoggedOnSession, RawMessage, SessionError};
-use steam_store::{self, StoreEvent, StoreWishlist};
+use steam_store::{self, StoreBrowseBy, StoreEvent, StoreWishlist};
+use tokio::sync::mpsc;
 
 use crate::library;
 
@@ -14,15 +16,81 @@ pub enum StoreHttpJob {
     Featured,
     /// One page of a Store search, starting at `start`.
     Search { query: String, start: usize },
+    /// One page of a browse list (genre, tag or category).
+    Browse { filter: StoreBrowseBy, start: usize },
     Details(u32),
     News(u32),
     Reviews(u32),
-    Image(String),
+    MoreLike(u32),
+    Guides(u32),
     /// Store cards for a set of apps (a wishlist page or a new wishlist game).
     Listings(Vec<u32>),
 }
 
 pub type StoreFuture = Pin<Box<dyn Future<Output = StoreEvent> + Send>>;
+
+/// How many Store / Workshop preview images download at the same time.
+const IMAGE_WORKERS: usize = 6;
+
+/// Download preview images for the Store and Workshop screens with a small
+/// worker pool, so a grid of previews fills in a few seconds instead of one
+/// image at a time. Results go to `done` as `(url, result)`. Runs until the
+/// URL channel is closed.
+pub async fn image_worker(
+    mut urls: mpsc::UnboundedReceiver<String>,
+    done: mpsc::UnboundedSender<(String, Result<PathBuf, String>)>,
+) {
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        while jobs.len() < IMAGE_WORKERS {
+            match urls.try_recv() {
+                Ok(url) => {
+                    jobs.spawn(async move {
+                        let result = steam_store::fetch_image(&url).await;
+                        (url, result)
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+        if jobs.is_empty() {
+            match urls.recv().await {
+                Some(url) => {
+                    jobs.spawn(async move {
+                        let result = steam_store::fetch_image(&url).await;
+                        (url, result)
+                    });
+                }
+                None => break,
+            }
+            continue;
+        }
+        tokio::select! {
+            joined = jobs.join_next() => {
+                if let Some(Ok((url, result))) = joined {
+                    let _ = done.send((url, result));
+                }
+            }
+            next = urls.recv() => {
+                match next {
+                    Some(url) => {
+                        jobs.spawn(async move {
+                            let result = steam_store::fetch_image(&url).await;
+                            (url, result)
+                        });
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    // Let the images that are already downloading finish.
+    while let Some(joined) = jobs.join_next().await {
+        if let Ok((url, result)) = joined {
+            let _ = done.send((url, result));
+        }
+    }
+}
 
 /// Run one HTTP job and turn its result into a [`StoreEvent`].
 pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
@@ -32,9 +100,21 @@ pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
             let result = steam_store::fetch_search_page(&query, start, steam_store::SEARCH_PAGE_SIZE).await;
             StoreEvent::Search { query, start, result }
         }
+        StoreHttpJob::Browse { filter, start } => {
+            let result = steam_store::fetch_browse_page(&filter, start, steam_store::SEARCH_PAGE_SIZE).await;
+            StoreEvent::Browse { filter, start, result }
+        }
         StoreHttpJob::Details(app_id) => {
             let result = steam_store::fetch_details(app_id).await;
-            StoreEvent::Details { app_id, result }
+            StoreEvent::Details { app_id, result: Box::new(result) }
+        }
+        StoreHttpJob::MoreLike(app_id) => {
+            let result = steam_store::fetch_more_like(app_id).await;
+            StoreEvent::MoreLike { app_id, result }
+        }
+        StoreHttpJob::Guides(app_id) => {
+            let result = steam_store::fetch_guides(app_id).await;
+            StoreEvent::Guides { app_id, result }
         }
         StoreHttpJob::News(app_id) => {
             let result = steam_store::fetch_news(app_id).await;
@@ -43,13 +123,6 @@ pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
         StoreHttpJob::Reviews(app_id) => {
             let result = steam_store::fetch_reviews(app_id).await;
             StoreEvent::Reviews { app_id, result }
-        }
-        StoreHttpJob::Image(url) => {
-            let path = match steam_store::fetch_image(&url).await {
-                Ok(path) => path.to_str().map(|text| text.to_string()),
-                Err(_) => None,
-            };
-            StoreEvent::Image { url, path }
         }
         StoreHttpJob::Listings(app_ids) => {
             let result = steam_store::fetch_listings(&app_ids).await;

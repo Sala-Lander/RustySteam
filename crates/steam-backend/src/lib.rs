@@ -30,10 +30,12 @@
 
 mod achievements;
 mod art;
+mod chatroom;
 mod cloud;
 mod connect;
 mod details;
 mod disk;
+mod errors;
 mod friends;
 mod install;
 mod installed;
@@ -42,19 +44,26 @@ mod login;
 mod messages;
 mod model;
 mod paths;
+mod profile;
 pub mod settings;
 mod session_store;
+mod screenshots;
 mod store;
 mod workshop;
 
+pub use errors::{download_error, launch_error};
 pub use messages::*;
 pub use model::*;
 pub use paths::default_install_dir;
+pub use screenshots::rustysteam_dir as screenshots_dir;
 pub use steam_store::{
-    StoreEvent, StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePlatforms, StorePrice,
-    StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, StoreWishlist,
+    StoreBrowseBy, StoreEvent, StoreFeatured, StoreGameDetails, StoreGuide, StoreListing, StoreMovie, StoreNewsItem, StorePlatforms,
+    StorePrice, StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, StoreWishlist, STORE_CATEGORIES,
+    STORE_GENRES, STORE_TAGS,
 };
-pub use steam_workshop::{InstalledWorkshopItem, WorkshopEvent, WorkshopItem, WorkshopPage, WorkshopSort};
+pub use steam_workshop::{
+    InstalledWorkshopItem, WorkshopComment, WorkshopComments, WorkshopEvent, WorkshopItem, WorkshopPage, WorkshopSort,
+};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -148,24 +157,32 @@ struct SocialEnd {
     persona_sent: bool,
 }
 
-/// One chat job: open a conversation (load history) or send a message.
+/// One chat job: a friend conversation, a profile, a block, or a group chat.
 enum ChatJob {
     Open(u64),
     Send(u64, String),
-}
-
-impl ChatJob {
-    fn friend_id(&self) -> u64 {
-        match self {
-            ChatJob::Open(friend_id) | ChatJob::Send(friend_id, _) => *friend_id,
-        }
-    }
+    Profile(u64),
+    Block { friend_id: u64, unblock: bool },
+    GroupList,
+    GroupCreate { name: String, friends: Vec<u64> },
+    GroupOpen(u64),
+    GroupSend { group_id: u64, chat_id: u64, text: String },
+    GroupInvite { group_id: u64, friend_id: u64 },
+    GroupLeave(u64),
 }
 
 enum ChatOutcome {
     Opened { friend_id: u64, messages: Vec<ChatMessage> },
     Sent { friend_id: u64, message: ChatMessage },
     Failed { friend_id: u64, message: String },
+    Profile(Box<FriendProfile>),
+    Blocked { friend_id: u64, blocked: bool, failed: Option<String> },
+    Groups(Vec<GroupChat>),
+    GroupOpened(Box<GroupChat>),
+    GroupSent { group_id: u64, message: GroupChatMessage },
+    GroupInvited { group_id: u64, failed: Option<String> },
+    GroupLeft { group_id: u64, failed: Option<String> },
+    GroupFailed { group_id: Option<u64>, message: String },
 }
 
 /// The end of one chat job.
@@ -286,6 +303,7 @@ enum Step {
     AchIcons(Option<AchIconMsg>),
     AchIconsJob,
     StoreHttp(StoreEvent),
+    StoreImage(Option<(String, Result<PathBuf, String>)>),
     StoreCm(store::StoreCmEnd),
     WorkshopCm(workshop::WorkshopCmEnd),
     WorkshopDownload(workshop::WorkshopDownloadEnd),
@@ -389,6 +407,7 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             let ach_icons_task = &mut actor.ach_icons_task;
             let ach_icons_rx = &mut actor.ach_icons_rx;
             let store_http_task = &mut actor.store_http_task;
+            let store_image_done_rx = &mut actor.store_image_done_rx;
             let store_cm_task = &mut actor.store_cm_task;
             let workshop_cm_task = &mut actor.workshop_cm_task;
             let workshop_download_task = &mut actor.workshop_download_task;
@@ -498,6 +517,7 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                         None => std::future::pending::<StoreEvent>().await,
                     }
                 };
+                let store_image_done = store_image_done_rx.recv();
                 let store_cm = async {
                     match store_cm_task.as_mut() {
                         Some(job) => job.await,
@@ -542,6 +562,7 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
                     message = ach_icon_message => Step::AchIcons(message),
                     _ = ach_icons_job => Step::AchIconsJob,
                     event = store_http => Step::StoreHttp(event),
+                    image = store_image_done => Step::StoreImage(image),
                     end = store_cm => Step::StoreCm(end),
                     end = workshop_cm => Step::WorkshopCm(end),
                     end = workshop_download => Step::WorkshopDownload(end),
@@ -575,6 +596,8 @@ pub async fn run(mut commands: mpsc::Receiver<Command>, events: mpsc::Sender<Eve
             Step::AchIcons(message) => actor.on_ach_icons(message).await,
             Step::AchIconsJob => actor.on_ach_icons_job().await,
             Step::StoreHttp(event) => actor.on_store_http_end(event).await,
+            Step::StoreImage(Some((url, result))) => actor.on_store_image(url, result).await,
+            Step::StoreImage(None) => {}
             Step::StoreCm(end) => actor.on_store_cm_end(end).await,
             Step::WorkshopCm(end) => actor.on_workshop_cm_end(end).await,
             Step::WorkshopDownload(end) => actor.on_workshop_download_end(end).await,
@@ -621,6 +644,8 @@ struct Actor {
     completed: Vec<CompletedItem>,
     install_dir: String,
     speed_limit: SpeedLimit,
+    /// A lower speed limit during a time window (Settings > Downloads).
+    speed_schedule: SpeedSchedule,
     /// Settings kept between runs (see `settings.rs`).
     minimize_to_tray: bool,
     start_with_windows: bool,
@@ -692,8 +717,10 @@ struct Actor {
     store_http_task: Option<store::StoreFuture>,
     /// Store API calls waiting (they go before waiting images).
     pending_store_http: VecDeque<store::StoreHttpJob>,
-    /// Store image URLs waiting for their download.
-    pending_store_images: VecDeque<String>,
+    /// Preview image URLs go to a small worker pool in the background.
+    store_image_tx: mpsc::UnboundedSender<String>,
+    /// Finished image downloads come back here.
+    store_image_done_rx: mpsc::UnboundedReceiver<(String, Result<PathBuf, String>)>,
     /// Image URLs that are queued or downloading right now (one download per URL).
     store_images_requested: HashSet<String>,
     /// Native Store CM work (wishlist, free licences, product keys).
@@ -716,6 +743,10 @@ struct Actor {
     workshop_download_info: Option<workshop::WorkshopDownloadInfo>,
     /// A cancel arrived while Steam was still preparing the download.
     workshop_cancel_prepare: bool,
+    /// The Workshop download is paused; its files stay on disk.
+    workshop_download_paused: bool,
+    /// The last progress report of the Workshop download (for a pause).
+    workshop_progress: Option<steam_workshop::DownloadProgress>,
     /// A new licence was added: rebuild the library from Steam.
     rebuild_library_pending: bool,
     /// The cloud snapshot of the game the Cloud saves screen shows.
@@ -741,12 +772,23 @@ struct Actor {
     pending_launch: Option<AppId>,
     /// Last time the backend made a call on the session (keep-alive).
     last_session_ping: Instant,
+    /// In-app notifications, newest first.
+    notifications: Vec<Notification>,
+    next_notification_id: u64,
+    /// Friends that were online at the last snapshot (for "is online" notices).
+    online_friends: HashSet<u64>,
+    /// False until the first full friends list was seen (no notice storm).
+    online_initialized: bool,
 }
 
 impl Actor {
     fn new(events: mpsc::Sender<Event>) -> Self {
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let (workshop_progress_tx, workshop_progress_rx) = mpsc::unbounded_channel();
+        let (store_image_tx, store_image_rx) = mpsc::unbounded_channel();
+        let (store_image_done_tx, store_image_done_rx) = mpsc::unbounded_channel();
+        // The worker pool runs on the tokio runtime of the actor.
+        tokio::spawn(store::image_worker(store_image_rx, store_image_done_tx));
         let saved = settings::load();
         Self {
             events,
@@ -767,6 +809,7 @@ impl Actor {
             completed: Vec::new(),
             install_dir: default_install_dir(),
             speed_limit: SpeedLimit::Unlimited,
+            speed_schedule: saved.speed_schedule,
             minimize_to_tray: saved.minimize_to_tray,
             start_with_windows: saved.start_with_windows,
             developer_mode: saved.developer_mode,
@@ -806,7 +849,8 @@ impl Actor {
             ach_icons_wanted: None,
             store_http_task: None,
             pending_store_http: VecDeque::new(),
-            pending_store_images: VecDeque::new(),
+            store_image_tx,
+            store_image_done_rx,
             store_images_requested: HashSet::new(),
             store_cm_task: None,
             store_cm_running: None,
@@ -821,6 +865,8 @@ impl Actor {
             workshop_download_task: None,
             workshop_download_info: None,
             workshop_cancel_prepare: false,
+            workshop_download_paused: false,
+            workshop_progress: None,
             rebuild_library_pending: false,
             pending_cloud: None,
             pending_auto_cloud: VecDeque::new(),
@@ -835,6 +881,10 @@ impl Actor {
             pending_install: None,
             pending_launch: None,
             last_session_ping: Instant::now(),
+            notifications: Vec::new(),
+            next_notification_id: 1,
+            online_friends: HashSet::new(),
+            online_initialized: false,
         }
     }
 
@@ -870,7 +920,62 @@ impl Actor {
 
     async fn emit_friends(&mut self) {
         let snapshot = self.social.snapshot();
+        let online: HashSet<u64> = snapshot
+            .friends
+            .iter()
+            .filter(|friend| friend.presence.is_online())
+            .map(|friend| friend.steam_id)
+            .collect();
+        if snapshot.loaded && self.online_initialized {
+            let fresh: Vec<String> = snapshot
+                .friends
+                .iter()
+                .filter(|friend| friend.presence.is_online() && !self.online_friends.contains(&friend.steam_id))
+                .map(|friend| friend.name.clone())
+                .collect();
+            self.online_friends = online;
+            self.emit(Event::Friends(snapshot)).await;
+            for name in fresh {
+                self.notify(
+                    NotificationKind::FriendOnline,
+                    format!("{name} is online"),
+                    format!("{name} just signed in to Steam."),
+                )
+                .await;
+            }
+            return;
+        }
+        if snapshot.loaded && !self.online_initialized {
+            self.online_initialized = true;
+            self.online_friends = online;
+        }
         self.emit(Event::Friends(snapshot)).await;
+    }
+
+    async fn emit_notifications(&mut self) {
+        let list = self.notifications.clone();
+        self.emit(Event::Notifications(list)).await;
+    }
+
+    /// Add one notification at the top of the list and tell the UI.
+    async fn notify(&mut self, kind: NotificationKind, title: impl Into<String>, body: impl Into<String>) {
+        let id = self.next_notification_id;
+        self.next_notification_id += 1;
+        self.notifications.insert(
+            0,
+            Notification {
+                id,
+                kind,
+                title: title.into(),
+                body: body.into(),
+                time_unix: library::unix_now() as u32,
+                read: false,
+            },
+        );
+        if self.notifications.len() > 50 {
+            self.notifications.truncate(50);
+        }
+        self.emit_notifications().await;
     }
 
     // -- friends & chat -----------------------------------------------------
@@ -1028,9 +1133,74 @@ impl Actor {
             ChatOutcome::Failed { friend_id, message } => {
                 self.emit(Event::ChatFailed { friend_id, message }).await;
             }
+            ChatOutcome::Profile(profile) => self.emit(Event::Profile(profile)).await,
+            ChatOutcome::Blocked { friend_id, blocked, failed } => {
+                if failed.is_none() {
+                    self.social.mark_blocked(friend_id, blocked, None);
+                }
+                self.emit(Event::Blocked { friend_id, blocked, failed }).await;
+            }
+            ChatOutcome::Groups(groups) => {
+                self.social.set_groups(groups);
+            }
+            ChatOutcome::GroupOpened(group) => {
+                let group_id = group.id;
+                self.social.open_group(group_id);
+                self.social.apply_group(*group);
+            }
+            ChatOutcome::GroupSent { group_id, message } => {
+                self.social.add_group_message(group_id, message);
+            }
+            ChatOutcome::GroupInvited { group_id, failed } => {
+                if let Some(message) = failed {
+                    self.emit(Event::GroupFailed { group_id: Some(group_id), message }).await;
+                }
+            }
+            ChatOutcome::GroupLeft { group_id, failed } => {
+                match failed {
+                    Some(message) => {
+                        self.emit(Event::GroupFailed { group_id: Some(group_id), message }).await;
+                    }
+                    None => {
+                        self.social.remove_group(group_id);
+                    }
+                }
+            }
+            ChatOutcome::GroupFailed { group_id, message } => {
+                self.emit(Event::GroupFailed { group_id, message }).await;
+            }
         }
         self.emit_friends().await;
         self.resume_pending().await;
+    }
+
+    /// Put one chat, profile, block or group job on the queue.
+    fn queue_chat_job(&mut self, job: ChatJob) {
+        if self.pending_chat.len() < 64 {
+            self.pending_chat.push_back(job);
+        }
+        self.start_next_chat();
+    }
+
+    /// The speed limit right now: the chosen limit, lowered by the schedule
+    /// when its time window is active.
+    fn effective_speed_limit(&self) -> u64 {
+        let normal = self.speed_limit.bytes_per_sec();
+        let scheduled = if self.speed_schedule.active_now() {
+            self.speed_schedule.limit.bytes_per_sec()
+        } else {
+            None
+        };
+        match (normal, scheduled) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 0,
+        }
+    }
+
+    fn apply_speed_limit(&mut self) {
+        self.speed_limit_bytes.store(self.effective_speed_limit(), Ordering::Relaxed);
     }
 
     /// Ask Steam for chat sessions, unread counts and pending pushes.
@@ -1326,9 +1496,24 @@ impl Actor {
                         updated_unix: 0,
                     });
                 snapshot.loading = false;
+                let had_snapshot = snapshot.updated_unix != 0 && !snapshot.achievements.is_empty();
+                let before: Vec<String> = snapshot
+                    .achievements
+                    .iter()
+                    .filter(|achievement| achievement.unlocked)
+                    .map(|achievement| achievement.internal_name.clone())
+                    .collect();
+                let mut fresh_achievements: Vec<String> = Vec::new();
                 match result {
                     Ok(list) => {
                         start_icons = !list.is_empty();
+                        if had_snapshot {
+                            fresh_achievements = list
+                                .iter()
+                                .filter(|achievement| achievement.unlocked && !before.contains(&achievement.internal_name))
+                                .map(|achievement| achievement.name.clone())
+                                .collect();
+                        }
                         snapshot.achievements = list;
                         snapshot.error = None;
                         snapshot.updated_unix = library::unix_now();
@@ -1337,6 +1522,15 @@ impl Actor {
                 }
                 let snapshot = snapshot.clone();
                 self.emit(Event::Achievements(snapshot)).await;
+                for name in fresh_achievements {
+                    let game = self.game_name(app_id);
+                    self.notify(
+                        NotificationKind::Achievement,
+                        format!("Achievement unlocked: {name}"),
+                        format!("{game} · {name}"),
+                    )
+                    .await;
+                }
                 if start_icons {
                     self.start_ach_icons(app_id);
                 }
@@ -1358,8 +1552,33 @@ impl Actor {
                 if let Some(snapshot) = updated {
                     self.emit(Event::Achievements(snapshot)).await;
                 }
-                self.emit(Event::AchievementSet { app_id, internal_name, unlocked, failed: None })
+                self.emit(Event::AchievementSet {
+                    app_id,
+                    internal_name: internal_name.clone(),
+                    unlocked,
+                    failed: None,
+                })
+                .await;
+                if unlocked {
+                    let name = self
+                        .ach_snapshots
+                        .get(&app_id)
+                        .and_then(|snapshot| {
+                            snapshot
+                                .achievements
+                                .iter()
+                                .find(|achievement| achievement.internal_name == internal_name)
+                                .map(|achievement| achievement.name.clone())
+                        })
+                        .unwrap_or_else(|| internal_name.clone());
+                    let game = self.game_name(app_id);
+                    self.notify(
+                        NotificationKind::Achievement,
+                        format!("Achievement unlocked: {name}"),
+                        format!("{game} · {name}"),
+                    )
                     .await;
+                }
             }
             AchOutcome::SaveFailed { app_id, internal_name, unlocked, message } => {
                 self.emit(Event::AchievementSet {
@@ -1537,7 +1756,12 @@ impl Actor {
             Command::Stop { app_id } => self.on_stop(app_id).await,
             Command::SetSpeedLimit(limit) => {
                 self.speed_limit = limit;
-                self.speed_limit_bytes.store(limit.bytes_per_sec().unwrap_or(0), Ordering::Relaxed);
+                self.apply_speed_limit();
+            }
+            Command::SetSpeedSchedule(schedule) => {
+                self.speed_schedule = schedule;
+                self.apply_speed_limit();
+                self.save_settings();
             }
             Command::SetInstallDir(dir) => self.on_set_install_dir(dir).await,
             Command::Verify { app_id } => self.on_verify(app_id).await,
@@ -1557,6 +1781,70 @@ impl Actor {
             Command::ClearCache => self.on_clear_cache().await,
             Command::ChatOpen { friend_id } => self.on_chat_open(friend_id).await,
             Command::ChatSend { friend_id, text } => self.on_chat_send(friend_id, text).await,
+            Command::FriendProfile { friend_id } => self.queue_chat_job(ChatJob::Profile(friend_id)),
+            Command::FriendBlock { friend_id } => self.queue_chat_job(ChatJob::Block { friend_id, unblock: false }),
+            Command::FriendUnblock { friend_id } => self.queue_chat_job(ChatJob::Block { friend_id, unblock: true }),
+            Command::GroupList => self.queue_chat_job(ChatJob::GroupList),
+            Command::GroupCreate { name, friends } => {
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    let friends: Vec<u64> = friends.into_iter().take(32).collect();
+                    self.queue_chat_job(ChatJob::GroupCreate { name, friends });
+                }
+            }
+            Command::GroupOpen { group_id } => {
+                if group_id != 0 {
+                    if self.social.open_group(group_id) {
+                        self.emit_friends().await;
+                    }
+                    self.queue_chat_job(ChatJob::GroupOpen(group_id));
+                }
+            }
+            Command::GroupSend { group_id, text } => {
+                let text = text.trim().to_string();
+                if !text.is_empty() && group_id != 0 {
+                    let chat_id = self.social.group_chat_id(group_id);
+                    self.queue_chat_job(ChatJob::GroupSend { group_id, chat_id, text });
+                }
+            }
+            Command::GroupInvite { group_id, friend_id } => {
+                if group_id != 0 && friend_id != 0 {
+                    self.queue_chat_job(ChatJob::GroupInvite { group_id, friend_id });
+                }
+            }
+            Command::GroupLeave { group_id } => {
+                if group_id != 0 {
+                    self.queue_chat_job(ChatJob::GroupLeave(group_id));
+                }
+            }
+            Command::NotificationsMarkRead => {
+                let mut changed = false;
+                for item in &mut self.notifications {
+                    if !item.read {
+                        item.read = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.emit_notifications().await;
+                }
+            }
+            Command::NotificationsClear { id } => {
+                match id {
+                    Some(id) => self.notifications.retain(|item| item.id != id),
+                    None => self.notifications.clear(),
+                }
+                self.emit_notifications().await;
+            }
+            Command::ScreenshotsList { app_id } => {
+                let account_id = self
+                    .account
+                    .as_ref()
+                    .map(|account| account_id_from_steam_id(account.steam_id))
+                    .unwrap_or(0);
+                let items = screenshots::list_screenshots(app_id.0, account_id);
+                self.emit(Event::Screenshots { app_id, items }).await;
+            }
             Command::CloudInspect { app_id } => self.on_cloud_inspect(app_id).await,
             Command::CloudSync { app_id, conflicts } => self.on_cloud_sync(app_id, conflicts).await,
             Command::CloudSyncFile { app_id, name, action } => self.on_cloud_sync_file(app_id, name, action).await,
@@ -1579,9 +1867,12 @@ impl Actor {
                     self.queue_store_http(store::StoreHttpJob::Search { query, start });
                 }
             }
+            Command::StoreBrowse { filter, start } => self.queue_store_http(store::StoreHttpJob::Browse { filter, start }),
             Command::StoreDetails { app_id } => self.queue_store_http(store::StoreHttpJob::Details(app_id)),
             Command::StoreNews { app_id } => self.queue_store_http(store::StoreHttpJob::News(app_id)),
             Command::StoreReviews { app_id } => self.queue_store_http(store::StoreHttpJob::Reviews(app_id)),
+            Command::StoreMoreLike { app_id } => self.queue_store_http(store::StoreHttpJob::MoreLike(app_id)),
+            Command::StoreGuides { app_id } => self.queue_store_http(store::StoreHttpJob::Guides(app_id)),
             Command::StoreImage { url } => self.queue_store_image(url),
             Command::StoreWishlistLoad => self.queue_store_cm(store::StoreCmJob::WishlistLoad),
             Command::StoreWishlistAdd { app_id } => self.queue_store_cm(store::StoreCmJob::WishlistAdd(app_id)),
@@ -1611,8 +1902,16 @@ impl Actor {
             Command::WorkshopSubscribe { app_id, item_id } => self.on_workshop_subscribe(app_id, item_id).await,
             Command::WorkshopUnsubscribe { app_id, item_id } => self.on_workshop_unsubscribe(app_id, item_id).await,
             Command::WorkshopDownload { app_id, item_id } => self.on_workshop_download(app_id, item_id).await,
+            Command::WorkshopPauseDownload => self.on_workshop_pause_download().await,
+            Command::WorkshopResumeDownload => self.on_workshop_resume_download().await,
             Command::WorkshopCancelDownload => self.on_workshop_cancel_download().await,
             Command::WorkshopRemove { app_id, item_id } => self.on_workshop_remove(app_id, item_id).await,
+            Command::WorkshopComments { item_id } => self.on_workshop_comments(item_id).await,
+            Command::WorkshopPostComment { item_id, text } => self.on_workshop_post_comment(item_id, text).await,
+            Command::WorkshopVote { item_id, vote_up } => self.on_workshop_vote(item_id, vote_up).await,
+            Command::WorkshopCollectionSubscribe { app_id, item_id } => {
+                self.on_workshop_collection_subscribe(app_id, item_id).await
+            }
         }
     }
 
@@ -1630,27 +1929,31 @@ impl Actor {
         if url.trim().is_empty() || self.store_images_requested.contains(&url) {
             return;
         }
-        // One image downloads at a time. API calls go before waiting images,
-        // so a list of images never delays a search or a game page. There is
-        // no fixed ceiling on the number of images per session: the UI asks
-        // only for the images of the screen it shows.
+        // Up to six images download at the same time in the worker pool. API
+        // calls (search, game page) use their own queue, so images never
+        // delay them.
         self.store_images_requested.insert(url.clone());
-        self.pending_store_images.push_back(url);
-        self.start_store_http();
+        let _ = self.store_image_tx.send(url);
     }
 
     fn start_store_http(&mut self) {
         if self.store_http_task.is_some() {
             return;
         }
-        let job = match self.pending_store_http.pop_front() {
-            Some(job) => job,
-            None => match self.pending_store_images.pop_front() {
-                Some(url) => store::StoreHttpJob::Image(url),
-                None => return,
-            },
+        let Some(job) = self.pending_store_http.pop_front() else {
+            return;
         };
         self.store_http_task = Some(Box::pin(store::run_http(job)));
+    }
+
+    /// One preview image finished (or failed) in the worker pool.
+    async fn on_store_image(&mut self, url: String, result: Result<PathBuf, String>) {
+        self.store_images_requested.remove(&url);
+        let path = match result {
+            Ok(path) => path.to_str().map(|text| text.to_string()),
+            Err(_) => None,
+        };
+        self.emit(Event::Store(StoreEvent::Image { url, path })).await;
     }
 
     async fn on_store_http_end(&mut self, event: StoreEvent) {
@@ -1670,7 +1973,18 @@ impl Actor {
                 }
             }
         }
+        // A game page with DLC gets cards (name, price) for its DLC list too.
+        let dlc_ids: Vec<u32> = match &event {
+            StoreEvent::Details { result, .. } => match result.as_ref() {
+                Ok(details) if !details.dlc.is_empty() => details.dlc.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
         self.emit(Event::Store(event)).await;
+        if !dlc_ids.is_empty() {
+            self.queue_store_http(store::StoreHttpJob::Listings(dlc_ids));
+        }
         self.start_store_http();
     }
 
@@ -2437,7 +2751,6 @@ impl Actor {
         self.ach_icons_wanted = None;
         self.store_http_task = None;
         self.pending_store_http.clear();
-        self.pending_store_images.clear();
         self.store_images_requested.clear();
         self.store_cm_task = None;
         self.store_cm_running = None;
@@ -2448,6 +2761,10 @@ impl Actor {
         self.verify_app = None;
         self.verify_restore = None;
         self.social.clear();
+        self.notifications.clear();
+        self.online_friends.clear();
+        self.online_initialized = false;
+        self.emit_notifications().await;
         // Stop the real game process that is still running, if any.
         self.kill_running();
         self.launching = None;
@@ -2681,8 +2998,22 @@ impl Actor {
         // Only a game that is installed (and not being updated) can have an update.
         updates.retain(|id| matches!(self.game(*id).map(|game| &game.status), Some(InstallStatus::Installed { .. })));
         if updates != self.updates {
+            let fresh: Vec<AppId> = updates
+                .iter()
+                .copied()
+                .filter(|id| !self.updates.contains(id))
+                .collect();
             self.updates = updates;
             self.emit_library().await;
+            for id in fresh {
+                let name = self.game_name(id);
+                self.notify(
+                    NotificationKind::GameUpdate,
+                    format!("Update available for {name}"),
+                    format!("A newer version of {name} is ready on Steam. Open the game page to update."),
+                )
+                .await;
+            }
         }
         self.resume_pending().await;
     }
@@ -2705,6 +3036,7 @@ impl Actor {
             start_with_windows: self.start_with_windows,
             developer_mode: self.developer_mode,
             launch_options: self.launch_options.clone(),
+            speed_schedule: self.speed_schedule,
         };
         settings::save(&saved);
     }
@@ -2740,7 +3072,6 @@ impl Actor {
         let icons_dir = paths::achievement_icon_dir();
         // Drop waiting images too; the UI asks for the visible ones again
         // when it hears that the cache is empty.
-        self.pending_store_images.clear();
         self.store_images_requested.clear();
         let store_bytes = steam_store::clear_cache().await;
         let bytes = settings::dir_size(&art_dir) + settings::dir_size(&details_dir) + settings::dir_size(&icons_dir) + store_bytes;
@@ -2805,6 +3136,7 @@ impl Actor {
         };
         self.rate = None;
         self.last_progress_emit = Instant::now();
+        self.apply_speed_limit();
         self.emit_library().await;
 
         let base_dir = PathBuf::from(&self.install_dir);
@@ -2901,10 +3233,13 @@ impl Actor {
                         if self.pause_after_prepare == Some(app_id) {
                             self.pause_after_prepare = None;
                             if let Some(game) = self.game_mut(app_id) {
-                                if let InstallStatus::Installing { progress } = &game.status {
-                                    game.status = InstallStatus::Paused {
-                                        progress: progress.clone(),
-                                    };
+                                match &game.status {
+                                    InstallStatus::Installing { progress } | InstallStatus::Updating { progress } => {
+                                        game.status = InstallStatus::Paused {
+                                            progress: progress.clone(),
+                                        };
+                                    }
+                                    _ => {}
                                 }
                             }
                             self.emit_library().await;
@@ -2973,7 +3308,7 @@ impl Actor {
                         }
                         self.install_retry = None;
                         self.pause_after_prepare = None;
-                        self.fail_install(app_id, message).await;
+                        self.fail_install(app_id, errors::download_error(&message)).await;
                     }
                 }
             }
@@ -2984,7 +3319,7 @@ impl Actor {
                         self.finish_install(app_id, install_dir, size_bytes).await;
                     }
                     install::DownloadEnd::Failed { message } => {
-                        self.fail_install(app_id, message).await;
+                        self.fail_install(app_id, errors::download_error(&message)).await;
                     }
                 }
             }
@@ -3050,6 +3385,13 @@ impl Actor {
             }
             self.emit_library().await;
             self.emit(Event::UpdateEnded { app_id, failed: None }).await;
+            let name = self.game_name(app_id);
+            self.notify(
+                NotificationKind::GameUpdate,
+                format!("{name} is updated"),
+                format!("{name} now has the newest version."),
+            )
+            .await;
             self.promote_next().await;
             return;
         }
@@ -3098,6 +3440,13 @@ impl Actor {
         }
         self.emit_library().await;
         self.emit(Event::DownloadCompleted { app_id }).await;
+        let name = self.game_name(app_id);
+        self.notify(
+            NotificationKind::DownloadDone,
+            format!("{name} is ready to play"),
+            format!("{name} finished downloading."),
+        )
+        .await;
         self.promote_next().await;
     }
 
@@ -3165,7 +3514,7 @@ impl Actor {
             return;
         };
         match &game.status {
-            InstallStatus::Installing { .. } => {
+            InstallStatus::Installing { .. } | InstallStatus::Updating { .. } => {
                 let preparing = matches!(&self.install_run, Some(run) if run.app_id() == id && matches!(run, InstallRun::Preparing { .. }));
                 if preparing {
                     // The plan is still being fetched: pause as soon as it is ready.
@@ -3177,11 +3526,17 @@ impl Actor {
                     // written stay on disk and are reused on resume.
                     self.install_run = None;
                 }
+                // An update keeps its `update_restore`: the game stays at the
+                // old build until the update finishes, and a resume continues
+                // it as an update.
                 if let Some(game) = self.game_mut(id) {
-                    if let InstallStatus::Installing { progress } = &game.status {
-                        game.status = InstallStatus::Paused {
-                            progress: progress.clone(),
-                        };
+                    match &game.status {
+                        InstallStatus::Installing { progress } | InstallStatus::Updating { progress } => {
+                            game.status = InstallStatus::Paused {
+                                progress: progress.clone(),
+                            };
+                        }
+                        _ => {}
                     }
                 }
                 self.rate = None;
@@ -3193,8 +3548,13 @@ impl Actor {
                     return;
                 }
                 let progress = progress.clone();
+                let is_update = self.update_restore.as_ref().is_some_and(|(app, ..)| *app == id);
                 if let Some(game) = self.game_mut(id) {
-                    game.status = InstallStatus::Installing { progress };
+                    game.status = if is_update {
+                        InstallStatus::Updating { progress }
+                    } else {
+                        InstallStatus::Installing { progress }
+                    };
                 }
                 self.start_install(id).await;
             }
@@ -3206,7 +3566,7 @@ impl Actor {
         let installing: Vec<AppId> = self
             .games
             .iter()
-            .filter(|game| matches!(game.status, InstallStatus::Installing { .. }))
+            .filter(|game| matches!(game.status, InstallStatus::Installing { .. } | InstallStatus::Updating { .. }))
             .map(|game| game.app_id)
             .collect();
         if !installing.is_empty() {
@@ -3259,7 +3619,9 @@ impl Actor {
             self.promote_next().await;
             return;
         }
-        if matches!(&game.status, InstallStatus::Updating { .. }) {
+        let paused_update = matches!(&game.status, InstallStatus::Paused { .. })
+            && self.update_restore.as_ref().is_some_and(|(app, ..)| *app == id);
+        if matches!(&game.status, InstallStatus::Updating { .. }) || paused_update {
             // Stopping an update keeps the game installed.
             let preparing = matches!(&self.install_run, Some(run) if run.app_id() == id && matches!(run, InstallRun::Preparing { .. }));
             if preparing {
@@ -3554,6 +3916,7 @@ impl Actor {
                     return;
                 }
                 self.launch_retry = None;
+                let message = errors::launch_error(&message);
                 self.emit(Event::LaunchFailed { app_id, message }).await;
             }
         }
@@ -3682,6 +4045,8 @@ impl Actor {
     }
 
     async fn on_timer(&mut self, _now: Instant) {
+        // The speed schedule follows the clock while a download runs.
+        self.apply_speed_limit();
         self.tick_running().await;
         // Retry a silent re-login that could not reach Steam yet.
         if self.after_relogin.is_some()
@@ -3793,41 +4158,113 @@ async fn run_social_poll(
     }
 }
 
-/// One chat job: load recent messages for a friend, or send a message.
-async fn run_chat_job(mut session: LoggedOnSession, my_id: u64, job: ChatJob) -> ChatEnd {
-    let friend_id = job.friend_id();
-    let result = match &job {
-        ChatJob::Open(friend_id) => friends::load_recent_messages(&mut session, my_id, *friend_id)
-            .await
-            .map(|messages| ChatOutcome::Opened {
-                friend_id: *friend_id,
-                messages,
-            }),
-        ChatJob::Send(friend_id, text) => friends::send_message(&mut session, *friend_id, text)
-            .await
-            .map(|message| ChatOutcome::Sent {
-                friend_id: *friend_id,
-                message,
-            }),
-    };
-    let pushes = session.take_unsolicited();
-    match result {
-        Ok(outcome) => ChatEnd {
-            session: Some(session),
-            outcome,
-            pushes,
-            dead: false,
+/// The outcome for a job that failed at the Steam call itself.
+fn chat_failed(job: &ChatJob, message: String) -> ChatOutcome {
+    match job {
+        ChatJob::Open(friend_id) | ChatJob::Send(friend_id, _) | ChatJob::Profile(friend_id) => {
+            ChatOutcome::Failed { friend_id: *friend_id, message }
+        }
+        ChatJob::Block { friend_id, unblock } => ChatOutcome::Blocked {
+            friend_id: *friend_id,
+            blocked: !*unblock,
+            failed: Some(message),
         },
-        Err(error) => {
-            let dead = library::session_dead(&error);
-            let message = chat_error(&error);
-            ChatEnd {
-                session: if dead { None } else { Some(session) },
-                outcome: ChatOutcome::Failed { friend_id, message },
-                pushes,
-                dead,
+        ChatJob::GroupList => ChatOutcome::GroupFailed { group_id: None, message },
+        ChatJob::GroupCreate { .. } => ChatOutcome::GroupFailed { group_id: None, message },
+        ChatJob::GroupOpen(group_id) => ChatOutcome::GroupFailed { group_id: Some(*group_id), message },
+        ChatJob::GroupSend { group_id, .. } => ChatOutcome::GroupFailed { group_id: Some(*group_id), message },
+        ChatJob::GroupInvite { group_id, .. } => ChatOutcome::GroupInvited {
+            group_id: *group_id,
+            failed: Some(message),
+        },
+        ChatJob::GroupLeave(group_id) => ChatOutcome::GroupLeft { group_id: *group_id, failed: Some(message) },
+    }
+}
+
+/// One chat job: a friend conversation, profile, block, or group chat.
+async fn run_chat_job(mut session: LoggedOnSession, my_id: u64, job: ChatJob) -> ChatEnd {
+    let mut dead = false;
+    let outcome = match &job {
+        ChatJob::Open(friend_id) => match friends::load_recent_messages(&mut session, my_id, *friend_id).await {
+            Ok(messages) => ChatOutcome::Opened { friend_id: *friend_id, messages },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+        ChatJob::Send(friend_id, text) => match friends::send_message(&mut session, *friend_id, text).await {
+            Ok(message) => ChatOutcome::Sent { friend_id: *friend_id, message },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+        ChatJob::Profile(friend_id) => {
+            let (profile, profile_dead) = profile::fetch_profile(&mut session, *friend_id).await;
+            dead = profile_dead;
+            ChatOutcome::Profile(Box::new(profile))
+        }
+        ChatJob::Block { friend_id, unblock } => match friends::ignore_friend(&mut session, *friend_id, *unblock).await {
+            Ok(()) => ChatOutcome::Blocked { friend_id: *friend_id, blocked: !*unblock, failed: None },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+        ChatJob::GroupList => match chatroom::fetch_my_groups(&mut session).await {
+            Ok(groups) => ChatOutcome::Groups(groups),
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+        ChatJob::GroupCreate { name, friends } => match chatroom::create_group(&mut session, name, friends).await {
+            Ok(group) => ChatOutcome::GroupOpened(Box::new(group)),
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+        ChatJob::GroupOpen(group_id) => match chatroom::open_group(&mut session, my_id, *group_id).await {
+            Ok(group) => ChatOutcome::GroupOpened(Box::new(group)),
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+        ChatJob::GroupSend { group_id, chat_id, text } => {
+            let chat = if *chat_id != 0 { *chat_id } else { *group_id };
+            match chatroom::send_group_message(&mut session, my_id, *group_id, chat, text).await {
+                Ok(message) => ChatOutcome::GroupSent { group_id: *group_id, message },
+                Err(error) => {
+                    dead = library::session_dead(&error);
+                    chat_failed(&job, chat_error(&error))
+                }
             }
         }
+        ChatJob::GroupInvite { group_id, friend_id } => {
+            match chatroom::invite_friend(&mut session, *group_id, *friend_id).await {
+                Ok(()) => ChatOutcome::GroupInvited { group_id: *group_id, failed: None },
+                Err(error) => {
+                    dead = library::session_dead(&error);
+                    chat_failed(&job, chat_error(&error))
+                }
+            }
+        }
+        ChatJob::GroupLeave(group_id) => match chatroom::leave_group(&mut session, *group_id).await {
+            Ok(()) => ChatOutcome::GroupLeft { group_id: *group_id, failed: None },
+            Err(error) => {
+                dead = library::session_dead(&error);
+                chat_failed(&job, chat_error(&error))
+            }
+        },
+    };
+    let pushes = session.take_unsolicited();
+    ChatEnd {
+        session: if dead { None } else { Some(session) },
+        outcome,
+        pushes,
+        dead,
     }
 }
 

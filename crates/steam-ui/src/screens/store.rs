@@ -13,8 +13,9 @@ use steam_backend::Command;
 
 use crate::data::art;
 use crate::data::model::{
-    AppId, StoreEvent, StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePrice, StoreReview,
-    StoreReviewSummary, StoreReviews, StoreSearch, StoreScreenshot,
+    AppId, StoreBrowseBy, StoreEvent, StoreFeatured, StoreGameDetails, StoreGuide, StoreListing, StoreMovie, StoreNewsItem,
+    StorePrice, StoreReview, StoreReviewSummary, StoreReviews, StoreSearch, StoreScreenshot, STORE_CATEGORIES, STORE_GENRES,
+    STORE_TAGS,
 };
 use crate::icons::{self, icon};
 use crate::screens::library;
@@ -24,7 +25,9 @@ use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::spinner::Spinner;
 
 const CARD_WIDTH: f32 = 240.0;
-const MAX_SCREENSHOTS: usize = 6;
+const MAX_SCREENSHOTS: usize = 10;
+/// Height of the big media viewer on a game page.
+const MEDIA_HEIGHT: f32 = 360.0;
 /// How many wishlist games one extra page loads.
 const WISHLIST_PAGE: usize = 24;
 /// How many loaded images the Store screen keeps at once. Older images that
@@ -55,6 +58,12 @@ pub enum Message {
     OpenBrowse,
     OpenWishlist,
     OpenGame(u32),
+    /// Browse by a genre, tag or category.
+    BrowseFilter(StoreBrowseBy),
+    /// Load the next page of the browse list.
+    BrowseShowMore,
+    /// Try the browse list again after an error.
+    BrowseRetry,
     Back,
     WishlistToggle(u32),
     /// Load the next page of wishlist games with cards.
@@ -69,6 +78,11 @@ pub enum Message {
     RetryFeatured,
     RetryDetail,
     RetryWishlist,
+    /// Show the previous or next trailer / screenshot.
+    MediaPrev,
+    MediaNext,
+    /// Show the trailer or screenshot at this index.
+    MediaSelect(usize),
 }
 
 pub fn page_url(app_id: u32) -> String {
@@ -85,6 +99,21 @@ pub struct State {
     /// Start index of the next page of search results.
     search_next_start: usize,
     search_more_loading: bool,
+    /// Browse list (genre, tag or category) shown instead of the home page.
+    browse_filter: Option<StoreBrowseBy>,
+    browse_result: Option<StoreSearch>,
+    browse_loading: bool,
+    browse_error: Option<String>,
+    browse_next_start: usize,
+    browse_more_loading: bool,
+    /// "More like this" games of the open game page.
+    more_like: Vec<StoreListing>,
+    more_like_loading: bool,
+    more_like_error: Option<String>,
+    /// Steam Community guides of the open game page.
+    guides: Vec<StoreGuide>,
+    guides_loading: bool,
+    guides_error: Option<String>,
     featured: Option<StoreFeatured>,
     featured_loading: bool,
     featured_error: Option<String>,
@@ -93,6 +122,8 @@ pub struct State {
     detail: Option<StoreGameDetails>,
     detail_loading: bool,
     detail_error: Option<String>,
+    /// Index in the media bar of the game page: trailers first, then screenshots.
+    media: usize,
     news: Vec<StoreNewsItem>,
     news_loading: bool,
     news_error: Option<String>,
@@ -110,6 +141,8 @@ pub struct State {
     wishlist_loading: bool,
     wishlist_error: Option<String>,
     wishlist_busy: Option<u32>,
+    /// DLC cards (name, price) of the game page that is open.
+    dlc_cards: HashMap<u32, StoreListing>,
     claiming: Option<u32>,
     images: HashMap<String, String>,
     images_requested: HashSet<String>,
@@ -133,6 +166,18 @@ impl State {
             search_error: None,
             search_next_start: 0,
             search_more_loading: false,
+            browse_filter: None,
+            browse_result: None,
+            browse_loading: false,
+            browse_error: None,
+            browse_next_start: 0,
+            browse_more_loading: false,
+            more_like: Vec::new(),
+            more_like_loading: false,
+            more_like_error: None,
+            guides: Vec::new(),
+            guides_loading: false,
+            guides_error: None,
             featured: None,
             featured_loading: false,
             featured_error: None,
@@ -141,6 +186,7 @@ impl State {
             detail: None,
             detail_loading: false,
             detail_error: None,
+            media: 0,
             news: Vec::new(),
             news_loading: false,
             news_error: None,
@@ -156,6 +202,7 @@ impl State {
             wishlist_loading: false,
             wishlist_error: None,
             wishlist_busy: None,
+            dlc_cards: HashMap::new(),
             claiming: None,
             images: HashMap::new(),
             images_requested: HashSet::new(),
@@ -179,11 +226,25 @@ impl State {
         self.search_error = None;
         self.search_next_start = 0;
         self.search_more_loading = false;
+        self.browse_filter = None;
+        self.browse_result = None;
+        self.browse_loading = false;
+        self.browse_error = None;
+        self.browse_next_start = 0;
+        self.browse_more_loading = false;
+        self.more_like.clear();
+        self.more_like_loading = false;
+        self.more_like_error = None;
+        self.guides.clear();
+        self.guides_loading = false;
+        self.guides_error = None;
         self.wishlist_only = false;
         self.detail_app = None;
         self.detail = None;
         self.detail_loading = false;
         self.detail_error = None;
+        self.media = 0;
+        self.dlc_cards.clear();
         self.news.clear();
         self.news_loading = false;
         self.news_error = None;
@@ -212,6 +273,8 @@ impl State {
         self.featured_loading
             || self.search_loading
             || self.search_more_loading
+            || self.browse_loading
+            || self.browse_more_loading
             || self.detail_loading
             || self.news_loading
             || self.reviews_loading
@@ -248,6 +311,10 @@ impl State {
         self.search_next_start = 0;
         self.search_more_loading = false;
         self.search_loading = false;
+        self.browse_filter = None;
+        self.browse_result = None;
+        self.browse_error = None;
+        self.browse_loading = false;
         self.view = View::Browse;
     }
 
@@ -287,6 +354,49 @@ impl State {
         self.view = View::Browse;
         self.wishlist_only = false;
         self.submitted_query = None;
+        self.browse_filter = None;
+        self.browse_result = None;
+        self.browse_error = None;
+        self.browse_loading = false;
+        self.browse_more_loading = false;
+    }
+
+    /// Show the Store list of one genre, tag or category.
+    pub fn select_browse_filter(&mut self, filter: StoreBrowseBy) -> Option<Command> {
+        self.view = View::Browse;
+        self.wishlist_only = false;
+        self.submitted_query = None;
+        self.search.clear();
+        self.browse_filter = Some(filter.clone());
+        self.browse_result = None;
+        self.browse_error = None;
+        self.browse_loading = true;
+        self.browse_next_start = 0;
+        self.browse_more_loading = false;
+        Some(Command::StoreBrowse { filter, start: 0 })
+    }
+
+    pub fn show_more_browse(&mut self) -> Option<Command> {
+        let filter = self.browse_filter.clone()?;
+        if self.browse_loading || self.browse_more_loading {
+            return None;
+        }
+        let result = self.browse_result.as_ref()?;
+        if self.browse_next_start >= result.total as usize {
+            return None;
+        }
+        let start = self.browse_next_start;
+        self.browse_more_loading = true;
+        Some(Command::StoreBrowse { filter, start })
+    }
+
+    pub fn retry_browse(&mut self) -> Option<Command> {
+        let filter = self.browse_filter.clone()?;
+        self.browse_loading = true;
+        self.browse_error = None;
+        self.browse_result = None;
+        self.browse_next_start = 0;
+        Some(Command::StoreBrowse { filter, start: 0 })
     }
 
     pub fn open_wishlist(&mut self) -> Vec<Command> {
@@ -308,17 +418,27 @@ impl State {
         self.detail = None;
         self.detail_loading = true;
         self.detail_error = None;
+        self.media = 0;
+        self.dlc_cards.clear();
         self.news.clear();
         self.news_loading = true;
         self.news_error = None;
         self.reviews = None;
         self.reviews_loading = true;
         self.reviews_error = None;
+        self.more_like.clear();
+        self.more_like_loading = true;
+        self.more_like_error = None;
+        self.guides.clear();
+        self.guides_loading = true;
+        self.guides_error = None;
         self.activate_open = false;
         vec![
             Command::StoreDetails { app_id },
             Command::StoreNews { app_id },
             Command::StoreReviews { app_id },
+            Command::StoreMoreLike { app_id },
+            Command::StoreGuides { app_id },
         ]
     }
 
@@ -342,6 +462,30 @@ impl State {
     pub fn back(&mut self) {
         self.view = View::Browse;
         self.detail_app = None;
+        self.media = 0;
+    }
+
+    /// Number of trailers and screenshots on the open game page.
+    fn media_count(&self) -> usize {
+        self.detail
+            .as_ref()
+            .map(|detail| {
+                detail.movies.len().min(MAX_SCREENSHOTS) + detail.screenshots.len().min(MAX_SCREENSHOTS)
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn media_prev(&mut self) {
+        self.media = self.media.saturating_sub(1);
+    }
+
+    pub fn media_next(&mut self) {
+        let last = self.media_count().saturating_sub(1);
+        self.media = (self.media + 1).min(last);
+    }
+
+    pub fn media_select(&mut self, index: usize) {
+        self.media = index.min(self.media_count().saturating_sub(1));
     }
 
     pub fn toggle_wishlist(&mut self, app_id: u32) -> Option<Command> {
@@ -453,15 +597,27 @@ impl State {
         if self.view == View::Detail {
             if let Some(detail) = &self.detail {
                 if self.detail_app == Some(detail.app_id) {
+                    // Header capsule, the media thumbnails and the big image of
+                    // the trailer or screenshot that is shown now.
                     urls.push(detail.header_image.clone());
-                    urls.extend(
-                        detail
-                            .screenshots
-                            .iter()
-                            .take(MAX_SCREENSHOTS)
-                            .map(|shot| shot.thumbnail.clone()),
-                    );
+                    let movies: Vec<&StoreMovie> = detail.movies.iter().take(MAX_SCREENSHOTS).collect();
+                    urls.extend(movies.iter().map(|movie| movie.thumbnail.clone()));
+                    let shots: Vec<&StoreScreenshot> = detail.screenshots.iter().take(MAX_SCREENSHOTS).collect();
+                    urls.extend(shots.iter().map(|shot| shot.thumbnail.clone()));
+                    if self.media >= movies.len() {
+                        if let Some(shot) = shots.get(self.media - movies.len()) {
+                            urls.push(shot.full.clone());
+                        }
+                    }
                 }
+            }
+            urls.extend(self.more_like.iter().map(|listing| listing.image_url.clone()));
+            urls.extend(self.guides.iter().map(|guide| guide.image_url.clone()));
+            return urls;
+        }
+        if self.browse_filter.is_some() {
+            if let Some(result) = &self.browse_result {
+                urls.extend(result.items.iter().map(|listing| listing.image_url.clone()));
             }
             return urls;
         }
@@ -574,16 +730,93 @@ impl State {
                     }
                 }
             }
+            StoreEvent::Browse { filter, start, result } => {
+                if self.browse_filter.as_ref() != Some(&filter) {
+                    return Applied { image_urls: Vec::new(), snackbar: None };
+                }
+                if start == 0 {
+                    self.browse_loading = false;
+                    self.browse_more_loading = false;
+                    match result {
+                        Ok(page) => {
+                            self.want_listing_images(page.items.iter(), &mut images);
+                            self.browse_next_start = page.next_start;
+                            self.browse_result = Some(page);
+                            self.browse_error = None;
+                        }
+                        Err(error) => self.browse_error = Some(error),
+                    }
+                } else {
+                    self.browse_more_loading = false;
+                    match result {
+                        Ok(page) => {
+                            let Some(current) = self.browse_result.as_mut() else {
+                                return Applied { image_urls: Vec::new(), snackbar: None };
+                            };
+                            let mut fresh: Vec<StoreListing> = Vec::new();
+                            for item in page.items {
+                                if !current.items.iter().any(|existing| existing.app_id == item.app_id) {
+                                    fresh.push(item);
+                                }
+                            }
+                            current.total = current.total.max(page.total);
+                            current.items.extend(fresh.iter().cloned());
+                            self.browse_next_start = page.next_start.max(start).min(current.total as usize);
+                            self.want_listing_images(fresh.iter(), &mut images);
+                        }
+                        Err(_) => snackbar = Some("Could not load more games. Try again.".to_string()),
+                    }
+                }
+            }
+            StoreEvent::MoreLike { app_id, result } => {
+                if self.detail_app == Some(app_id) {
+                    self.more_like_loading = false;
+                    match result {
+                        Ok(list) => {
+                            self.want_listing_images(list.iter(), &mut images);
+                            self.more_like = list;
+                            self.more_like_error = None;
+                        }
+                        Err(error) => self.more_like_error = Some(error),
+                    }
+                }
+            }
+            StoreEvent::Guides { app_id, result } => {
+                if self.detail_app == Some(app_id) {
+                    self.guides_loading = false;
+                    match result {
+                        Ok(list) => {
+                            for guide in &list {
+                                self.want_image(&guide.image_url, &mut images);
+                            }
+                            self.guides = list;
+                            self.guides_error = None;
+                        }
+                        Err(error) => self.guides_error = Some(error),
+                    }
+                }
+            }
             StoreEvent::Details { app_id, result } => {
                 if self.detail_app != Some(app_id) {
                     return Applied { image_urls: Vec::new(), snackbar: None };
                 }
                 self.detail_loading = false;
-                match result {
+                match *result {
                     Ok(details) => {
+                        self.media = 0;
                         self.want_image(&details.header_image, &mut images);
+                        for movie in details.movies.iter().take(MAX_SCREENSHOTS) {
+                            self.want_image(&movie.thumbnail, &mut images);
+                        }
                         for shot in details.screenshots.iter().take(MAX_SCREENSHOTS) {
                             self.want_image(&shot.thumbnail, &mut images);
+                        }
+                        // The first media item is a trailer when there is one;
+                        // otherwise it is the first screenshot (big image).
+                        if details.movies.is_empty() {
+                            if let Some(first) = details.screenshots.first() {
+                                self.want_image(&first.full, &mut images);
+                            }
                         }
                         self.detail = Some(details);
                         self.detail_error = None;
@@ -661,14 +894,16 @@ impl State {
                 self.wishlist_cards_loading = false;
                 match result {
                     Ok(cards) => {
+                        let dlc_ids: Vec<u32> = self.detail.as_ref().map(|detail| detail.dlc.clone()).unwrap_or_default();
                         for card in cards {
-                            if !self.wishlist.contains(&card.app_id) {
-                                // The game was removed while its card loaded.
-                                continue;
-                            }
-                            if !self.wishlist_cards.iter().any(|existing| existing.app_id == card.app_id) {
-                                self.want_image(&card.image_url, &mut images);
-                                self.wishlist_cards.push(card);
+                            if self.wishlist.contains(&card.app_id) {
+                                if !self.wishlist_cards.iter().any(|existing| existing.app_id == card.app_id) {
+                                    self.want_image(&card.image_url, &mut images);
+                                    self.wishlist_cards.push(card);
+                                }
+                            } else if dlc_ids.contains(&card.app_id) {
+                                // A card of the DLC list on the open game page.
+                                self.dlc_cards.insert(card.app_id, card);
                             }
                         }
                     }
@@ -817,7 +1052,10 @@ fn browse_view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens
         children.push(search_results(state, library, query, tokens));
     } else if state.wishlist_only {
         children.push(wishlist_view(state, library, tokens));
+    } else if state.browse_filter.is_some() {
+        children.push(browse_results(state, library, tokens));
     } else {
+        children.push(browse_chips(state, tokens));
         children.push(featured_view(state, library, tokens));
     }
     column(children).spacing(18).width(Length::Fill).into()
@@ -1186,17 +1424,13 @@ fn detail_view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens
         return column(children).spacing(14).width(Length::Fill).into();
     };
 
-    // Header image, title and actions.
-    let header_img: Element<'a, Message> = match state.images.get(&detail.header_image).map(|path| state.art.file(path)) {
-        Some(handle) => image(handle)
-            .width(Length::Fill)
-            .height(Length::Fixed(240.0))
-            .content_fit(ContentFit::Cover)
-            .border_radius(16.0)
-            .into(),
-        None => placeholder(Length::Fill, 240.0),
-    };
-    children.push(header_img);
+    // Layout like the Steam game page: on the left the media bar (trailer
+    // first, then screenshots) with thumbnails, on the right the capsule,
+    // short description, reviews and other facts.
+    let movies: Vec<&StoreMovie> = detail.movies.iter().take(MAX_SCREENSHOTS).collect();
+    let shots: Vec<&StoreScreenshot> = detail.screenshots.iter().take(MAX_SCREENSHOTS).collect();
+    let total_media = movies.len() + shots.len();
+    let media_index = state.media.min(total_media.saturating_sub(1));
 
     let owned = library.game(AppId(detail.app_id)).is_some();
     let mut badges: Vec<Element<'a, Message>> = Vec::new();
@@ -1209,21 +1443,146 @@ fn detail_view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens
     if detail.coming_soon {
         badges.push(chip("Coming soon", theme::Role::Warning, tokens));
     }
-    let mut title_children: Vec<Element<'a, Message>> = vec![
-        text(detail.name.clone()).size(26).font(medium()).width(Length::Fill).into(),
-    ];
-    if !badges.is_empty() {
-        title_children.push(row(badges).spacing(6).align_y(Alignment::Center).into());
-    }
-    let meta = meta_text(detail);
-    if !meta.is_empty() {
-        title_children.push(text(meta).size(12).style(text_color(theme::ON_SURFACE_VARIANT)).width(Length::Fill).into());
-    }
-    children.push(column(title_children).spacing(8).width(Length::Fill).into());
 
-    if !detail.short_description.is_empty() {
-        children.push(text(detail.short_description.clone()).size(14).width(Length::Fill).into());
+    let mut media_column: Vec<Element<'a, Message>> = Vec::new();
+    if total_media > 0 {
+        if media_index < movies.len() {
+            media_column.push(movie_viewer(state, movies[media_index], detail.app_id, tokens));
+        } else {
+            media_column.push(screenshot_viewer(state, shots[media_index - movies.len()], tokens));
+        }
+        let mut thumbs: Vec<Element<'a, Message>> = Vec::new();
+        for (index, movie) in movies.iter().enumerate() {
+            thumbs.push(media_thumb(state, &movie.thumbnail, index, index == media_index, true, tokens));
+        }
+        for (offset, shot) in shots.iter().enumerate() {
+            let index = movies.len() + offset;
+            thumbs.push(media_thumb(state, &shot.thumbnail, index, index == media_index, false, tokens));
+        }
+        let prev = AnimatedButton::new(icon(icons::BACK, 16.0, move |_t| tokens.on_secondary_container()))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press_maybe((media_index > 0).then_some(Message::MediaPrev))
+            .disabled(media_index == 0)
+            .style(theme::button_style::tonal(tokens));
+        let next = AnimatedButton::new(icon(icons::CHEVRON_RIGHT, 16.0, move |_t| tokens.on_secondary_container()))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press_maybe((media_index + 1 < total_media).then_some(Message::MediaNext))
+            .disabled(media_index + 1 >= total_media)
+            .style(theme::button_style::tonal(tokens));
+        media_column.push(
+            row![
+                prev,
+                FlowRow::new(thumbs, 6.0).line_spacing(6.0).width(Length::Fill),
+                next,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
+        );
+        let caption = if media_index < movies.len() {
+            let name = movies[media_index].name.trim();
+            if name.is_empty() {
+                "Trailer · opens in your browser".to_string()
+            } else {
+                format!("Trailer · {name} · opens in your browser")
+            }
+        } else {
+            format!("Screenshot {} of {}", media_index - movies.len() + 1, shots.len())
+        };
+        media_column.push(text(caption).size(11).style(text_color(theme::ON_SURFACE_VARIANT)).into());
     }
+
+    let mut info: Vec<Element<'a, Message>> = Vec::new();
+    info.push(capsule_img(state, &detail.header_image, tokens));
+    info.push(text(detail.name.clone()).size(22).font(medium()).width(Length::Fill).into());
+    if !badges.is_empty() {
+        info.push(FlowRow::new(badges, 6.0).line_spacing(6.0).width(Length::Fill).into());
+    }
+    if !detail.short_description.is_empty() {
+        info.push(
+            text(detail.short_description.clone())
+                .size(13)
+                .style(text_color(theme::ON_SURFACE_VARIANT))
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    let review_line = match (&state.reviews, state.reviews_loading) {
+        (Some(reviews), _) => reviews.summary.as_ref().map(|summary| {
+            format!(
+                "{} · {}% of {} reviews",
+                summary.score_desc,
+                summary.positive_percent(),
+                summary.total_reviews
+            )
+        }),
+        (None, true) => Some("Loading…".to_string()),
+        (None, false) => None,
+    };
+    let mut facts: Vec<Element<'a, Message>> = Vec::new();
+    if let Some(line) = review_line {
+        facts.push(info_row("Recent reviews", line, tokens));
+    }
+    if !detail.release_date.trim().is_empty() {
+        facts.push(info_row("Release date", detail.release_date.trim().to_string(), tokens));
+    }
+    if !detail.developers.is_empty() {
+        facts.push(info_row("Developer", detail.developers.join(", "), tokens));
+    }
+    if !detail.publishers.is_empty() {
+        facts.push(info_row("Publisher", detail.publishers.join(", "), tokens));
+    }
+    if !facts.is_empty() {
+        info.push(column(facts).spacing(7).width(Length::Fill).into());
+    }
+    let mut tags: Vec<Element<'a, Message>> = Vec::new();
+    for genre in &detail.genres {
+        tags.push(chip(genre.clone(), theme::Role::Accent, tokens));
+    }
+    if detail.platforms.windows {
+        tags.push(chip("Windows", theme::Role::Neutral, tokens));
+    }
+    if detail.platforms.mac {
+        tags.push(chip("macOS", theme::Role::Neutral, tokens));
+    }
+    if detail.platforms.linux {
+        tags.push(chip("Linux", theme::Role::Neutral, tokens));
+    }
+    if !tags.is_empty() {
+        info.push(
+            column![
+                text("Genres & platforms")
+                    .size(11)
+                    .font(medium())
+                    .style(text_color(theme::ON_SURFACE_VARIANT)),
+                FlowRow::new(tags, 6.0).line_spacing(6.0).width(Length::Fill),
+            ]
+            .spacing(6)
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+    let info_card = container(column(info).spacing(10).width(Length::Fill))
+        .width(Length::Fixed(340.0))
+        .padding(theme::padding4(16.0, 16.0, 16.0, 16.0))
+        .style(theme::surface::card);
+    children.push(
+        row![
+            column(media_column).spacing(10).width(Length::Fill),
+            info_card,
+        ]
+        .spacing(20)
+        .align_y(Alignment::Start)
+        .width(Length::Fill)
+        .into(),
+    );
 
     // Action buttons: wishlist, claim free, buy in the browser, open page.
     let wishlisted = state.wishlist.contains(&detail.app_id);
@@ -1304,97 +1663,77 @@ fn detail_view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens
     actions.push(open_btn.into());
     children.push(FlowRow::new(actions, 8.0).line_spacing(8.0).width(Length::Fill).into());
 
-    // About this game.
+    // About this game: clean paragraphs, headings and bullet rows.
     if !detail.description.is_empty() {
-        children.push(section_card(
-            "About this game",
-            text(detail.description.clone()).size(13).width(Length::Fill).into(),
-            tokens,
-        ));
+        children.push(section_card("About this game", description_view(&detail.description), tokens));
     }
 
-    // Platforms and genres.
-    let mut info_chips: Vec<Element<'a, Message>> = Vec::new();
-    if detail.platforms.windows {
-        info_chips.push(chip("Windows", theme::Role::Neutral, tokens));
-    }
-    if detail.platforms.mac {
-        info_chips.push(chip("macOS", theme::Role::Neutral, tokens));
-    }
-    if detail.platforms.linux {
-        info_chips.push(chip("Linux", theme::Role::Neutral, tokens));
-    }
-    for genre in &detail.genres {
-        info_chips.push(chip(genre.clone(), theme::Role::Neutral, tokens));
-    }
-    if !info_chips.is_empty() {
-        children.push(section_card(
-            "Platforms & genres",
-            FlowRow::new(info_chips, 8.0).line_spacing(8.0).width(Length::Fill).into(),
-            tokens,
-        ));
-    }
-
-    // System requirements.
+    // System requirements as clean label / value rows.
     if !detail.requirements_minimum.is_empty() || !detail.requirements_recommended.is_empty() {
         let mut req: Vec<Element<'a, Message>> = Vec::new();
         if !detail.requirements_minimum.is_empty() {
-            req.push(text("Minimum").size(12).font(medium()).style(text_color(theme::ON_SURFACE_VARIANT)).into());
-            req.push(text(detail.requirements_minimum.clone()).size(13).width(Length::Fill).into());
+            req.push(text("Minimum").size(13).font(medium()).into());
+            req.push(requirements_view(&detail.requirements_minimum));
         }
         if !detail.requirements_recommended.is_empty() {
-            req.push(text("Recommended").size(12).font(medium()).style(text_color(theme::ON_SURFACE_VARIANT)).into());
-            req.push(text(detail.requirements_recommended.clone()).size(13).width(Length::Fill).into());
+            if !detail.requirements_minimum.is_empty() {
+                req.push(divider());
+            }
+            req.push(text("Recommended").size(13).font(medium()).into());
+            req.push(requirements_view(&detail.requirements_recommended));
         }
         children.push(section_card(
             "System requirements",
-            column(req).spacing(6).width(Length::Fill).into(),
+            column(req).spacing(8).width(Length::Fill).into(),
             tokens,
         ));
     }
 
-    // Screenshots.
-    if !detail.screenshots.is_empty() {
-        let shots: Vec<Element<'a, Message>> = detail
-            .screenshots
-            .iter()
-            .take(MAX_SCREENSHOTS)
-            .map(|shot| screenshot_img(state, shot))
-            .collect();
-        children.push(section_card(
-            "Screenshots",
-            FlowRow::new(shots, 10.0).line_spacing(10.0).width(Length::Fill).into(),
-            tokens,
-        ));
-    }
-
-    // DLC list.
+    // DLC list: cards with the name and price of every DLC.
     if !detail.dlc.is_empty() {
-        let buttons: Vec<Element<'a, Message>> = detail
+        let cards: Vec<Element<'a, Message>> = detail
             .dlc
             .iter()
             .map(|id| {
-                AnimatedButton::new(
-                    row![
-                        text(format!("DLC · App {id}")).size(13),
-                        icon(icons::CHEVRON_RIGHT, 15.0, move |_t| tokens.on_secondary_container()),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding(theme::padding4(8.0, 14.0, 8.0, 14.0))
-                .clip_radius(theme::PILL)
-                .on_press(Message::OpenGame(*id))
-                .style(theme::button_style::tonal(tokens))
-                .into()
+                let card = state.dlc_cards.get(id);
+                let name = card
+                    .map(|card| card.name.clone())
+                    .unwrap_or_else(|| format!("DLC · App {id}"));
+                let price = card
+                    .and_then(|card| card.price.as_ref())
+                    .map(|price| {
+                        if price.is_free() {
+                            "Free".to_string()
+                        } else {
+                            price.final_formatted.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                let content = column![
+                    text(name).size(13).font(medium()).width(Length::Fixed(210.0)),
+                    text(price).size(12).style(text_color(theme::ON_SURFACE_VARIANT)),
+                ]
+                .spacing(2);
+                AnimatedButton::new(content)
+                    .padding(theme::padding4(10.0, 12.0, 10.0, 12.0))
+                    .clip_radius(20.0)
+                    .on_press(Message::OpenGame(*id))
+                    .style(theme::button_style::card)
+                    .into()
             })
             .collect();
         children.push(section_card(
             format!("Downloadable Content ({})", detail.dlc.len()),
-            FlowRow::new(buttons, 8.0).line_spacing(8.0).width(Length::Fill).into(),
+            FlowRow::new(cards, 10.0).line_spacing(10.0).width(Length::Fill).into(),
             tokens,
         ));
     }
+
+    // Games Steam recommends to players of this game.
+    children.push(section_card("More like this", more_like_block(state, library, tokens), tokens));
+
+    // Steam Community guides.
+    children.push(section_card("Community guides", guides_block(state, tokens), tokens));
 
     // News and patch notes.
     children.push(section_card("News & patch notes", news_block(state, tokens), tokens));
@@ -1403,6 +1742,212 @@ fn detail_view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens
     children.push(section_card("Reviews", reviews_block(state, tokens), tokens));
 
     column(children).spacing(14).width(Length::Fill).into()
+}
+
+/// Chips to browse the Store by genre, tag or category.
+fn browse_chips<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
+    let mut groups: Vec<Element<'a, Message>> = Vec::new();
+    let mut make = |title: &'static str, chips: Vec<(&'static str, StoreBrowseBy)>| {
+        let mut items: Vec<Element<'a, Message>> = Vec::new();
+        for (label, filter) in chips {
+            let selected = state.browse_filter.as_ref() == Some(&filter);
+            items.push(
+                AnimatedButton::new(
+                    text(label)
+                        .size(12)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                )
+                .padding(theme::padding4(6.0, 11.0, 6.0, 11.0))
+                .clip_radius(theme::PILL)
+                .on_press(Message::BrowseFilter(filter.clone()))
+                .style(theme::button_style::filter_chip(selected, tokens))
+                .into(),
+            );
+        }
+        groups.push(
+            column![
+                text(title).size(13).font(medium()),
+                FlowRow::new(items, 6.0).line_spacing(6.0).width(Length::Fill),
+            ]
+            .spacing(7)
+            .width(Length::Fill)
+            .into(),
+        );
+    };
+    make(
+        "Genres",
+        STORE_GENRES.iter().map(|name| (*name, StoreBrowseBy::genre(name))).collect(),
+    );
+    make(
+        "Popular tags",
+        STORE_TAGS.iter().map(|(id, name)| (*name, StoreBrowseBy::tag(*id, name))).collect(),
+    );
+    make(
+        "Features",
+        STORE_CATEGORIES
+            .iter()
+            .map(|(id, name)| (*name, StoreBrowseBy::category(*id, name)))
+            .collect(),
+    );
+    section_card("Browse by genre, tag or feature", column(groups).spacing(12).width(Length::Fill).into(), tokens)
+}
+
+/// The result list of a genre, tag or category browse choice.
+fn browse_results<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -> Element<'a, Message> {
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
+    let label = state
+        .browse_filter
+        .as_ref()
+        .map(|filter| filter.label())
+        .unwrap_or_default();
+    let shown = state.browse_result.as_ref().map(|result| result.items.len()).unwrap_or(0);
+    let total = state
+        .browse_result
+        .as_ref()
+        .map(|result| result.total)
+        .unwrap_or(0)
+        .max(shown as u32);
+    let count_label = if state.browse_loading {
+        String::new()
+    } else if total > shown as u32 {
+        format!("Showing {shown} of {total} games")
+    } else {
+        format!("{shown} games")
+    };
+    let heading = row![
+        text(label).size(17).font(medium()),
+        text(count_label).size(12).style(text_color(theme::ON_SURFACE_VARIANT)),
+        theme::space(Length::Fill, Length::Shrink),
+        AnimatedButton::new(text("Clear filter").size(13))
+            .padding(theme::padding4(6.0, 12.0, 6.0, 12.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::OpenBrowse)
+            .style(theme::button_style::text(tokens)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    children.push(heading.into());
+    if state.browse_loading {
+        children.push(loading("Loading games…", tokens));
+    } else if let Some(error) = &state.browse_error {
+        children.push(error_box(error, "Try again", Message::BrowseRetry, tokens));
+    } else if let Some(result) = &state.browse_result {
+        if result.items.is_empty() {
+            children.push(empty_note("No games found for this filter.", tokens));
+        } else {
+            let cards: Vec<Element<'a, Message>> = result
+                .items
+                .iter()
+                .map(|listing| listing_card(state, library, listing, tokens))
+                .collect();
+            children.push(FlowRow::new(cards, 14.0).line_spacing(14.0).width(Length::Fill).into());
+            if (shown as u32) < total {
+                let more_content: Element<'a, Message> = if state.browse_more_loading {
+                    row![
+                        Spinner::new(15.0, tokens.on_secondary_container())
+                            .track_visible(false)
+                            .thickness(2.0)
+                            .view(),
+                        text("Loading more…").size(13),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    text("Show more").size(13).into()
+                };
+                let more = AnimatedButton::new(more_content)
+                    .padding(theme::padding4(8.0, 16.0, 8.0, 16.0))
+                    .clip_radius(theme::PILL)
+                    .on_press_maybe(if state.browse_more_loading {
+                        None
+                    } else {
+                        Some(Message::BrowseShowMore)
+                    })
+                    .disabled(state.browse_more_loading)
+                    .style(theme::button_style::tonal(tokens));
+                children.push(
+                    row![
+                        text(format!("Showing {shown} of {total} games."))
+                            .size(12)
+                            .style(text_color(theme::ON_SURFACE_VARIANT)),
+                        theme::space(Length::Fill, Length::Shrink),
+                        more,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+            }
+        }
+    }
+    column(children).spacing(12).width(Length::Fill).into()
+}
+
+fn more_like_block<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -> Element<'a, Message> {
+    if state.more_like_loading && state.more_like.is_empty() {
+        return loading("Looking for similar games…", tokens);
+    }
+    if let Some(error) = &state.more_like_error {
+        if state.more_like.is_empty() {
+            return text(error.clone()).size(12).style(text_color(theme::ON_SURFACE_VARIANT)).into();
+        }
+    }
+    if state.more_like.is_empty() {
+        return text("No similar games found.").size(12).style(text_color(theme::ON_SURFACE_VARIANT)).into();
+    }
+    let cards: Vec<Element<'a, Message>> = state
+        .more_like
+        .iter()
+        .map(|listing| listing_card(state, library, listing, tokens))
+        .collect();
+    FlowRow::new(cards, 14.0).line_spacing(14.0).width(Length::Fill).into()
+}
+
+fn guides_block<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
+    if state.guides_loading && state.guides.is_empty() {
+        return loading("Loading guides…", tokens);
+    }
+    if let Some(error) = &state.guides_error {
+        if state.guides.is_empty() {
+            return text(error.clone()).size(12).style(text_color(theme::ON_SURFACE_VARIANT)).into();
+        }
+    }
+    if state.guides.is_empty() {
+        return text("No guides yet for this game.").size(12).style(text_color(theme::ON_SURFACE_VARIANT)).into();
+    }
+    let cards: Vec<Element<'a, Message>> = state
+        .guides
+        .iter()
+        .map(|guide| {
+            let image_el: Element<'a, Message> = match state.images.get(&guide.image_url).map(|path| state.art.file(path)) {
+                Some(handle) => image(handle)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(100.0))
+                    .content_fit(ContentFit::Cover)
+                    .border_radius(10.0)
+                    .into(),
+                None => placeholder(Length::Fill, 100.0),
+            };
+            let content = column![
+                image_el,
+                text(guide.title.clone()).size(13).font(medium()).width(Length::Fill),
+                text(format!("by {}", guide.author))
+                    .size(11)
+                    .style(text_color(theme::ON_SURFACE_VARIANT)),
+            ]
+            .spacing(6)
+            .width(Length::Fill);
+            AnimatedButton::new(content)
+                .width(Length::Fixed(CARD_WIDTH))
+                .padding(10)
+                .clip_radius(20.0)
+                .on_press(Message::OpenUrl(guide.url.clone()))
+                .style(theme::button_style::card)
+                .into()
+        })
+        .collect();
+    FlowRow::new(cards, 14.0).line_spacing(14.0).width(Length::Fill).into()
 }
 
 fn news_block<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
@@ -1557,16 +2102,261 @@ fn review_item<'a>(review: &StoreReview) -> Element<'a, Message> {
         .into()
 }
 
-fn screenshot_img<'a>(state: &'a State, shot: &StoreScreenshot) -> Element<'a, Message> {
-    match state.images.get(&shot.thumbnail).map(|path| state.art.file(path)) {
+fn capsule_img<'a>(state: &'a State, url: &str, tokens: Tokens) -> Element<'a, Message> {
+    match state.images.get(url).map(|path| state.art.file(path)) {
         Some(handle) => image(handle)
-            .width(Length::Fixed(236.0))
-            .height(Length::Fixed(133.0))
+            .width(Length::Fill)
+            .height(Length::Fixed(150.0))
             .content_fit(ContentFit::Cover)
             .border_radius(10.0)
             .into(),
-        None => placeholder(Length::Fixed(236.0), 133.0),
+        None => loading_box(Length::Fill, 150.0, tokens),
     }
+}
+
+fn loading_box<'a>(width: Length, height: f32, tokens: Tokens) -> Element<'a, Message> {
+    container(Spinner::new(20.0, tokens.primary()).track_visible(false).thickness(2.0).view())
+        .width(width)
+        .height(Length::Fixed(height))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(theme::SURFACE_HIGH)),
+            border: Border { radius: 10.0.into(), ..Border::default() },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// The big trailer tile: Steam's poster image with a play button. The video
+/// opens in the browser (Steam gives no file that the app can play itself).
+fn movie_viewer<'a>(state: &'a State, movie: &'a StoreMovie, app_id: u32, _tokens: Tokens) -> Element<'a, Message> {
+    let target = if movie.video_url.trim().is_empty() {
+        page_url(app_id)
+    } else {
+        movie.video_url.clone()
+    };
+    let poster: Element<'a, Message> = match state.images.get(&movie.thumbnail).map(|path| state.art.file(path)) {
+        Some(handle) => image(handle)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into(),
+        None => container(theme::space(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(theme::SURFACE_HIGH)),
+                ..container::Style::default()
+            })
+            .into(),
+    };
+    let play = container(icon(icons::PLAY, 28.0, move |_t| Color::WHITE))
+        .width(Length::Fixed(66.0))
+        .height(Length::Fixed(66.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(theme::with_alpha(Color::BLACK, 0.62))),
+            border: Border { radius: 33.0.into(), ..Border::default() },
+            ..container::Style::default()
+        });
+    let caption = if movie.name.trim().is_empty() {
+        "Watch trailer".to_string()
+    } else {
+        movie.name.trim().to_string()
+    };
+    let overlay = container(
+        column![
+            play,
+            container(
+                text(caption)
+                    .size(14)
+                    .font(medium())
+                    .style(move |_t: &Theme| iced::widget::text::Style { color: Some(Color::WHITE) }),
+            )
+            .padding(theme::padding4(4.0, 12.0, 4.0, 12.0))
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(theme::with_alpha(Color::BLACK, 0.55))),
+                border: Border { radius: 10.0.into(), ..Border::default() },
+                ..container::Style::default()
+            }),
+            text("Opens in your browser")
+                .size(11)
+                .style(move |_t: &Theme| iced::widget::text::Style {
+                    color: Some(theme::with_alpha(Color::WHITE, 0.8)),
+                }),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
+    let frame = container(stack(vec![poster, overlay.into()]))
+        .width(Length::Fill)
+        .height(Length::Fixed(MEDIA_HEIGHT))
+        .clip(true)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(theme::SURFACE_HIGH)),
+            border: Border { radius: 12.0.into(), ..Border::default() },
+            ..container::Style::default()
+        });
+    mouse_area(frame).on_press(Message::OpenUrl(target)).into()
+}
+
+fn screenshot_viewer<'a>(state: &'a State, shot: &'a StoreScreenshot, tokens: Tokens) -> Element<'a, Message> {
+    match state.images.get(&shot.full).map(|path| state.art.file(path)) {
+        Some(handle) => container(
+            image(handle)
+                .width(Length::Fill)
+                .height(Length::Fixed(MEDIA_HEIGHT))
+                .content_fit(ContentFit::Cover),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(theme::SURFACE_HIGH)),
+            border: Border { radius: 12.0.into(), ..Border::default() },
+            ..container::Style::default()
+        })
+        .into(),
+        None => loading_box(Length::Fill, MEDIA_HEIGHT, tokens),
+    }
+}
+
+fn media_thumb<'a>(
+    state: &'a State,
+    url: &str,
+    index: usize,
+    selected: bool,
+    is_movie: bool,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    let thumb: Element<'a, Message> = match state.images.get(url).map(|path| state.art.file(path)) {
+        Some(handle) => image(handle)
+            .width(Length::Fixed(104.0))
+            .height(Length::Fixed(58.0))
+            .content_fit(ContentFit::Cover)
+            .border_radius(5.0)
+            .into(),
+        None => container(theme::space(Length::Fixed(104.0), Length::Fixed(58.0)))
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(theme::SURFACE_HIGH)),
+                border: Border { radius: 5.0.into(), ..Border::default() },
+                ..container::Style::default()
+            })
+            .into(),
+    };
+    let content: Element<'a, Message> = if is_movie {
+        stack(vec![
+            thumb,
+            container(icon(icons::PLAY, 22.0, move |_t| Color::WHITE))
+                .width(Length::Fixed(104.0))
+                .height(Length::Fixed(58.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .into()
+    } else {
+        thumb
+    };
+    let border_color = if selected { tokens.primary() } else { theme::OUTLINE_VARIANT };
+    container(mouse_area(content).on_press(Message::MediaSelect(index)))
+        .padding(2)
+        .style(move |_t: &Theme| container::Style {
+            border: Border {
+                color: border_color,
+                width: if selected { 2.0 } else { 1.0 },
+                radius: 7.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn info_row<'a>(label: &'static str, value: String, _tokens: Tokens) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(11)
+            .style(text_color(theme::ON_SURFACE_VARIANT))
+            .width(Length::Fixed(96.0)),
+        text(value).size(12).width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Start)
+    .width(Length::Fill)
+    .into()
+}
+
+/// The description as clean blocks: headings, paragraphs and one neat bullet
+/// per item. Empty lines and lone bullets are skipped.
+fn description_view<'a>(description: &str) -> Element<'a, Message> {
+    let mut blocks: Vec<Element<'a, Message>> = Vec::new();
+    for raw_line in description.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "•" {
+            continue;
+        }
+        if let Some(item) = line.strip_prefix('•') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            blocks.push(
+                row![
+                    text("•").size(13).width(Length::Fixed(10.0)).style(text_color(theme::ON_SURFACE_VARIANT)),
+                    text(item.to_string()).size(13).width(Length::Fill),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Start)
+                .width(Length::Fill)
+                .into(),
+            );
+        } else if line.ends_with(':') && line.chars().count() <= 64 {
+            blocks.push(text(line.to_string()).size(14).font(medium()).into());
+        } else {
+            blocks.push(text(line.to_string()).size(13).width(Length::Fill).into());
+        }
+    }
+    column(blocks).spacing(9).width(Length::Fill).into()
+}
+
+/// System requirements as clean rows: the label (OS, Memory, …) on the left
+/// and the value on the right.
+fn requirements_view<'a>(requirements: &str) -> Element<'a, Message> {
+    let mut rows: Vec<Element<'a, Message>> = Vec::new();
+    for raw_line in requirements.lines() {
+        let line = raw_line.trim().trim_start_matches('•').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((label, value)) = line.split_once(':') {
+            let label = label.trim();
+            let value = value.trim();
+            if !label.is_empty() && !value.is_empty() && label.chars().count() <= 26 {
+                rows.push(
+                    row![
+                        text(label.to_string())
+                            .size(12)
+                            .style(text_color(theme::ON_SURFACE_VARIANT))
+                            .width(Length::Fixed(140.0)),
+                        text(value.to_string()).size(13).width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Start)
+                    .width(Length::Fill)
+                    .into(),
+                );
+                continue;
+            }
+        }
+        rows.push(text(line.to_string()).size(13).width(Length::Fill).into());
+    }
+    column(rows).spacing(6).width(Length::Fill).into()
 }
 
 fn activate_dialog<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
@@ -1792,20 +2582,6 @@ fn divider<'a>() -> Element<'a, Message> {
         .width(Length::Fill)
         .style(theme::surface::divider)
         .into()
-}
-
-fn meta_text(detail: &StoreGameDetails) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !detail.developers.is_empty() {
-        parts.push(detail.developers.join(", "));
-    }
-    if !detail.publishers.is_empty() {
-        parts.push(format!("Published by {}", detail.publishers.join(", ")));
-    }
-    if !detail.release_date.trim().is_empty() {
-        parts.push(detail.release_date.trim().to_string());
-    }
-    parts.join(" · ")
 }
 
 fn playtime_text(minutes: u32) -> String {

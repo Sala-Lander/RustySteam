@@ -24,7 +24,9 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Native Steam Store tab in the sidebar, with the same dark cards and badges as the rest of the app.
 - Search the Store: results load 50 at a time and **Show more** adds the next 50, up to all results Steam reports.
 - Browse the featured categories: specials, top sellers, new releases and coming soon.
-- A game page with header image, screenshots, description, developer, publisher, platforms, system requirements, price, discount and DLC list.
+- Browse by genre, tag or feature (for example Strategy, Co-op or Single-player) with chips on the Store home. Results load 50 at a time with **Show more**.
+- A game page also shows **More like this** (games Steam recommends to players of this game) and **Community guides** from Steam Community. DLC cards open their own Store page.
+- A game page like the Steam page: on the left the media bar with the trailer first and then the screenshots, with a thumbnail strip and arrows; on the right the game image, short description, review score, release date, developer, publisher, genres and platforms. A trailer opens in your browser. The description shows clean paragraphs, headings and bullet points; system requirements show clean label / value rows. Below that: price, discount, DLC cards with name and price, news and reviews.
 - A clear **In Library** badge on games that are already on your account.
 - News and patch notes (BBCode/HTML cleaned to plain text), plus the review score and top user reviews.
 - **Add to Library** for free games. RustySteam claims the free licence over the Steam connection and refreshes your library.
@@ -32,16 +34,18 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Wishlist: add or remove games with the heart on cards and game pages, see the wishlist with the **Wishlist** button, and load it from your Steam account.
 - **Buy on Steam** and **Open in Browser** open the game page in your default browser. Payment stays in the browser; RustySteam does not handle payments.
 - Store images are cached in memory and on disk.
-- The wishlist loads from your Steam account, also when your Steam profile is private. It loads 24 games at a time; **Show more** adds the next 24.
+- The wishlist loads from your Steam account, also when your Steam profile is private. It loads 24 games at a time; **Show more** adds the next 24. Games without a Store page (for example soundtracks) are skipped.
 
 ### Steam Workshop
-- Workshop tab in the sidebar for the game selected in your library, plus a **Workshop** button on each game page.
-- Browse the Workshop of a game by Popular, Most subscribed or Newest, search it, and load more pages.
+- Workshop tab in the sidebar. It opens a list of your games (installed games first) and you pick the game yourself. The **Games** button at the top goes back to that list. The **Workshop** button on a game page opens the Workshop of that game.
+- Browse the Workshop of a game by Popular, Most subscribed, Newest or Collections, search it, and load more pages.
+- Vote up on an item (a second click takes the vote back). The item page shows the comment thread from Steam Community and lets you post a comment.
+- A collection shows its items and has a **Subscribe to all** button that subscribes to every item in it.
 - **Subscribe** and **Unsubscribe** work on your real Steam account. The **Subscribed** list shows the items you follow for that game.
 - **Download** puts the files of an item in `workshop/content/<app>/<item>` in the library folder of the game, next to the game folder (for a game from a Steam library: `steamapps/workshop/content/<app>/<item>`). Workshop downloads use the same download servers, depot key and manifest as game installs: the item's manifest comes from the game's Workshop depot (`depots.workshopdepot`, or the app id when the game has none).
 - Old single-file items download from their Steam URL.
 - **Update** appears when Steam has a newer manifest of an item. **Download** builds the new version next to the old one and replaces it when it is complete.
-- Each download shows progress and can be cancelled. One Workshop item downloads at a time.
+- Each download shows progress, can be paused, resumed and cancelled, and keeps its progress when you open another game. One Workshop item downloads at a time. Up to six preview images load at the same time; a card shows a spinner while its preview loads and "No preview" when Steam has none.
 - Installed items are listed in the **Installed** view and recorded in `workshop/appworkshop_<app>.acf` in Valve's format. Entries of the official Steam client are kept. **Remove** deletes the files and the record entry.
 - The game must be fully installed (with RustySteam or the Steam client) before you can download Workshop items for it.
 
@@ -50,9 +54,10 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - You can pick the install folder. The default is `Downloads\Games`.
 - Queue: one game downloads at a time. You can move a queued game up or down.
 - Pause, resume or cancel a download. A paused download continues where it stopped.
-- Speed limit in Settings.
+- Speed limit in Settings, with an optional schedule: a lower limit between two hours of the day (the window can run past midnight).
+- Clear error messages when a download or a launch fails, with a hint for common causes.
 - **Check files**: finds broken or missing files and downloads them again.
-- **Updates**: when you sign in, RustySteam checks your installed games for a newer version on Steam. A game with an update gets an **Update** button. The update downloads only the parts of the game that changed.
+- **Updates**: when you sign in, RustySteam checks your installed games for a newer version on Steam. A game with an update gets an **Update** button. The update downloads only the parts of the game that changed. You can pause, resume or cancel an update, like a normal download.
 - Updates work for games that RustySteam installed. Games from the official Steam client are updated by Steam itself.
 
 ### Play
@@ -61,7 +66,7 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - **Launch via Steam**: for games that use the Steam library (`steam_api64.dll` or `steam_api.dll`). RustySteam asks the official Steam client on this PC to start the game. Use this for online play, invites, the Steam overlay and anti-cheat. It works only when the official Steam client is installed and has its own copy of the game.
 
 ### Cloud saves
-- Shows the Steam Cloud files of a game and says what a sync will change.
+- Shows the Steam Cloud files of a game with the size and date of the local and cloud copy, and says what a sync will change.
 - Syncs saves up to the cloud or down to your PC, or syncs one file.
 - Lets you pick which copy wins when a file changed on both sides.
 - Syncs your saves without asking: it downloads newer cloud saves before a game starts and uploads newer local saves after the game stops. The Cloud tab is for looking at the files and for conflicts.
@@ -75,6 +80,15 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - Friends list, with who is online and which game they play.
 - Opens a chat, loads recent messages and sends new messages.
 - Shows a counter for unread messages.
+- **Profile** shows the Steam profile of a friend: avatar, status, privacy, member since, location, game count, total hours and most played games.
+- **Block** and **Unblock** block a friend on Steam. Blocked friends are listed at the bottom of the friend list.
+- In game details: rich presence lines and the game server of a friend are shown in the chat header.
+- **Group chats** tab: make a group chat with your friends, open your group chats, read and send messages, invite friends and leave a group.
+- A notification bell in the sidebar shows friend-online, achievement, download-done and game-update notices.
+
+### Screenshots
+- Screenshots tab in the sidebar: pick a game and view its local screenshots from RustySteam (`Pictures\RustySteam\<app>`) and from the official Steam client, with a big viewer and thumbnails.
+- Press **F12** while a game is running (Windows) to save a PNG of the screen in `Pictures\RustySteam\<app>`.
 
 ### Settings and window
 - Dark Material Design look, with a choice of accent color.
@@ -82,19 +96,21 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 - **Start with Windows**: RustySteam opens when you sign in to Windows.
 - **Clear cache**: removes saved cover art, game info, Store images and icons. They come back when needed.
 - **Developer mode**: shows the Unlock and Lock buttons on achievements. It is off by default.
+- **About** (Settings): shows the app version, checks GitHub Releases for a newer RustySteam version and opens the installer or release page in your browser.
+- **Report a bug** (Settings > About): opens the GitHub issue page. **Open logs folder** opens the folder with `rustysteam.log`. The app writes start-up lines and crash (panic) details to that file, so you can attach it to a bug report. The log file is in `%LOCALAPPDATA%\RustySteam\logs`.
 
 ## What does not work (yet)
 
 - Only Windows is supported. The code compiles on other systems for development, but the app is made for Windows.
-- There are no community pages, no friend profiles and no screenshots.
 - The Store cannot buy games inside the app: **Buy on Steam** opens the game page in your browser.
-- There is no voice chat and no group chat.
+- There is no voice chat.
+- Screenshots can be saved with F12 and viewed, but cannot be uploaded to Steam.
+- Group chat, voting, comments and collections, friend profiles, blocking and the notification bell are new and not tested against a live Steam account yet.
 - Games with strong anti-cheat or online features usually do not work with the Play button of RustySteam. Use **Launch via Steam** or the official Steam client for those games.
 - Not every game has been tested. Some games may fail to download or start.
 - Updates are not automatic. RustySteam checks for updates when you sign in, and you start an update with the Update button.
 - An update cannot be paused. You can stop it, and then start it again to finish it.
-- There is no installer or release yet. You have to build the app from source.
-- Workshop collections, voting and comments are not supported. A Workshop download cannot be paused; you can cancel it and start it again (it continues with the files already on disk).
+- There is no published release yet. The installer script (`installer/RustySteam.iss`) and the release workflow are in the repository, but no one has built or signed a release yet. For now you have to build the app from source.
 - RustySteam is a third-party client, and Steam can see that you use it. Use it at your own risk.
 
 ## Build from source (Windows)
@@ -114,9 +130,11 @@ cargo build --release -p steam-ui
 
 The first build takes several minutes. Later builds are fast. The Steam `.proto` files are compiled during the build, and `protoc` comes from `protobuf-src`, so you do not need to install Steam's tools.
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks, the installer (`installer/RustySteam.iss`, Inno Setup) and the release workflow.
+
 ## Project status
 
-RustySteam is a hobby project. It grows step by step:
+RustySteam is a hobby project. It grows step by step. See [ROADMAP.md](ROADMAP.md) for what comes next.
 
 - [x] Steam protocol messages
 - [x] Crypto and connection to the Steam servers
@@ -125,7 +143,8 @@ RustySteam is a hobby project. It grows step by step:
 - [x] Install to disk, resume, updates and `.acf` manifest
 - [x] Start a game
 - [x] Desktop app with iced: login, library, downloads, settings, tray
-- [x] Friends and chat
+- [x] Friends and chat, friend profiles, group chats, blocking and notifications
+- [x] Screenshots: save with F12 and view local screenshots
 - [x] Cloud saves
 - [x] Achievements
 - [x] Native Steam Store: search, game pages, news, reviews, free games, product keys and wishlist

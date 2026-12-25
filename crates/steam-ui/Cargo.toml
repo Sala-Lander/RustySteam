@@ -1,6 +1,6 @@
 [package]
 name = "steam-ui"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,8 @@ tokio = { workspace = true, features = ["fs", "sync"] }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The update check reads the GitHub release of RustySteam.
+reqwest = { workspace = true }
 
 # The bridge to the real Steam code: the UI sends commands and receives
 # events; the screens never call a Steam crate directly.
@@ -23,6 +25,15 @@ steam-backend = { path = "../steam-backend" }
 # Windows-only: the notification-area icon (see src/tray.rs).
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.21"
+# F12 screenshot capture of the game screen (see src/screenshots.rs).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# PNG encoder for captured screenshots.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 tempfile = "3"

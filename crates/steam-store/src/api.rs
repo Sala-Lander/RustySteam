@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::clean::{clean_text, decode_entities};
 use crate::client;
 use crate::model::{
-    StoreFeatured, StoreGameDetails, StoreListing, StoreNewsItem, StorePlatforms, StorePrice, StoreReview,
-    StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch,
+    StoreBrowseBy, StoreFeatured, StoreGameDetails, StoreGuide, StoreListing, StoreMovie, StoreNewsItem, StorePlatforms,
+    StorePrice, StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch,
 };
 
 const STORE: &str = "https://store.steampowered.com";
@@ -225,6 +225,117 @@ pub async fn fetch_search(term: &str) -> Result<StoreSearch, String> {
     fetch_search_page(term, 0, SEARCH_PAGE_SIZE).await
 }
 
+/// Query parameters for one browse page (pure, so it can be tested).
+pub fn browse_params(filter: &StoreBrowseBy, start: usize, count: usize) -> Vec<(&'static str, String)> {
+    let (key, value) = filter.query_param();
+    vec![
+        ("query", String::new()),
+        ("start", start.to_string()),
+        ("count", count.max(1).to_string()),
+        (key, value),
+        ("infinite", "1".to_string()),
+        ("cc", "BE".to_string()),
+        ("l", "english".to_string()),
+    ]
+}
+
+/// Browse one page of the Steam Store by genre, tag or category.
+pub async fn fetch_browse_page(filter: &StoreBrowseBy, start: usize, count: usize) -> Result<StoreSearch, String> {
+    let owned = browse_params(filter, start, count);
+    let query: Vec<(&str, &str)> = owned.iter().map(|(key, value)| (*key, value.as_str())).collect();
+    let body = get_text(&format!("{STORE}/search/results/"), &query).await?;
+    parse_search_page(&body)
+}
+
+/// "More like this": Steam's similar-games page gives app ids; the ids are
+/// turned into cards (name, image, price) with the normal listing call.
+/// The game itself is left out.
+pub fn parse_more_like_ids(app_id: u32, body: &str) -> Vec<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("data-ds-appid=\"") {
+        rest = &rest[pos + "data-ds-appid=\"".len()..];
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        let Ok(id) = digits.parse::<u32>() else {
+            continue;
+        };
+        if id == 0 || id == app_id || ids.contains(&id) {
+            continue;
+        }
+        ids.push(id);
+        if ids.len() >= 12 {
+            break;
+        }
+    }
+    ids
+}
+
+/// Load games like this one (the "More like this" row of a game page).
+pub async fn fetch_more_like(app_id: u32) -> Result<Vec<StoreListing>, String> {
+    let body = get_text(
+        &format!("{STORE}/recommended/morelike/app/{app_id}"),
+        &[("cc", "BE"), ("l", "english")],
+    )
+    .await?;
+    let ids = parse_more_like_ids(app_id, &body);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    fetch_listings(&ids).await
+}
+
+/// Parse the guide cards from a Steam Community guides page.
+pub fn parse_guides(body: &str) -> Vec<StoreGuide> {
+    let mut guides: Vec<StoreGuide> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for chunk in body.split("data-publishedfileid=\"").skip(1) {
+        let digits: String = chunk.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if digits.is_empty() || seen.contains(&digits) {
+            continue;
+        }
+        let row = chunk.split("</script>").next().unwrap_or(chunk);
+        let Some(title) = text_after(row, "class=\"workshopItemTitle\"", "</div")
+            .map(clean_text)
+            .filter(|title| !title.is_empty())
+        else {
+            continue;
+        };
+        let author = text_after(row, "class=\"workshopItemAuthorName\"", "<")
+            .map(clean_text)
+            .unwrap_or_default();
+        let image_url = attr_after(row, "class=\"workshopItemPreviewImage\" src=\"")
+            .map(decode_entities)
+            .unwrap_or_default();
+        seen.push(digits.clone());
+        guides.push(StoreGuide {
+            title,
+            url: format!("https://steamcommunity.com/sharedfiles/filedetails/?id={digits}"),
+            author,
+            image_url,
+        });
+        if guides.len() >= 6 {
+            break;
+        }
+    }
+    guides
+}
+
+/// Load the most popular Steam Community guides of a game.
+pub async fn fetch_guides(app_id: u32) -> Result<Vec<StoreGuide>, String> {
+    let body = get_text(
+        &format!("https://steamcommunity.com/app/{app_id}/guides/"),
+        &[
+            ("browsefilter", "trend"),
+            ("p", "1"),
+            ("numperpage", "6"),
+            ("requiredtags[]", "-1"),
+            ("l", "english"),
+        ],
+    )
+    .await?;
+    Ok(parse_guides(&body))
+}
+
 // -- featured categories --------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -347,7 +458,13 @@ struct RawDetails {
     #[serde(default)]
     header_image: String,
     #[serde(default)]
+    background_raw: String,
+    #[serde(default)]
+    background: String,
+    #[serde(default)]
     screenshots: Vec<RawScreenshot>,
+    #[serde(default)]
+    movies: Vec<RawMovie>,
     #[serde(default)]
     platforms: RawPlatforms,
     #[serde(default)]
@@ -381,6 +498,36 @@ struct RawScreenshot {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct RawMovie {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    thumbnail: String,
+    #[serde(default)]
+    mp4: Option<RawMovieFormat>,
+    #[serde(default)]
+    webm: Option<RawMovieFormat>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawMovieFormat {
+    #[serde(default)]
+    max: String,
+    #[serde(default, rename = "480")]
+    low: String,
+}
+
+impl RawMovieFormat {
+    fn best(&self) -> &str {
+        if !self.max.trim().is_empty() {
+            &self.max
+        } else {
+            &self.low
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct RawPriceOverview {
     #[serde(default)]
     currency: String,
@@ -390,10 +537,6 @@ struct RawPriceOverview {
     final_price: u32,
     #[serde(default)]
     discount_percent: u32,
-    #[serde(default)]
-    initial_formatted: String,
-    #[serde(default)]
-    final_formatted: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -411,29 +554,53 @@ struct RawGenre {
 }
 
 fn requirement(value: &Option<Value>, key: &str) -> String {
-    value
+    let text = value
         .as_ref()
         .and_then(|value| value.get(key))
         .and_then(|value| value.as_str())
         .map(clean_text)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    strip_requirement_heading(&text, key)
+}
+
+/// The game page shows its own "Minimum" and "Recommended" headings, so drop
+/// the same heading when Steam's HTML starts with it.
+fn strip_requirement_heading(text: &str, key: &str) -> String {
+    let heading = match key {
+        "minimum" => "minimum",
+        "recommended" => "recommended",
+        _ => return text.to_string(),
+    };
+    let mut lines = text.lines().skip_while(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty() || trimmed.trim_end_matches(':').eq_ignore_ascii_case(heading)
+    });
+    let mut out = lines.next().map(str::to_string).unwrap_or_default();
+    for line in lines {
+        out.push('\n');
+        out.push_str(line);
+    }
+    out
 }
 
 fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
+    // The wide background image gives a sharp game page header. The small
+    // header image (460 x 215) is only the fallback.
+    let hero_image = if !raw.background_raw.trim().is_empty() {
+        raw.background_raw.clone()
+    } else if !raw.background.trim().is_empty() {
+        raw.background.clone()
+    } else {
+        raw.header_image.clone()
+    };
     let description_raw = if !raw.detailed_description.trim().is_empty() {
         raw.detailed_description
     } else {
         raw.about_the_game
     };
     let price = raw.price_overview.map(|price| {
-        let mut built = price_from_parts(&price.currency, price.initial, price.final_price, price.discount_percent);
-        if !price.initial_formatted.is_empty() {
-            built.initial_formatted = price.initial_formatted;
-        }
-        if !price.final_formatted.is_empty() {
-            built.final_formatted = price.final_formatted;
-        }
-        built
+        // Use our own money format ("€ 9,69") for a consistent look in the app.
+        price_from_parts(&price.currency, price.initial, price.final_price, price.discount_percent)
     });
     let release_date = raw.release_date.unwrap_or_default();
     let screenshots = raw
@@ -445,6 +612,29 @@ fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
             full: shot.path_full,
         })
         .collect();
+    // Trailers come first in the media bar. Steam no longer sends mp4/webm
+    // for every trailer; when there is no playable file, the app opens the
+    // Store page in the browser instead.
+    let movies = raw
+        .movies
+        .into_iter()
+        .filter(|movie| !movie.thumbnail.trim().is_empty())
+        .map(|movie| {
+            let video_url = movie
+                .mp4
+                .as_ref()
+                .map(RawMovieFormat::best)
+                .filter(|url| !url.trim().is_empty())
+                .or_else(|| movie.webm.as_ref().map(RawMovieFormat::best).filter(|url| !url.trim().is_empty()))
+                .unwrap_or_default()
+                .to_string();
+            StoreMovie {
+                name: movie.name.trim().to_string(),
+                thumbnail: movie.thumbnail,
+                video_url,
+            }
+        })
+        .collect();
     StoreGameDetails {
         app_id: if raw.steam_appid > 0 { raw.steam_appid } else { app_id },
         name: raw.name.trim().to_string(),
@@ -454,7 +644,9 @@ fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
         developers: raw.developers.into_iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect(),
         publishers: raw.publishers.into_iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect(),
         header_image: raw.header_image,
+        hero_image,
         screenshots,
+        movies,
         platforms: StorePlatforms {
             windows: raw.platforms.windows,
             mac: raw.platforms.mac,
@@ -502,48 +694,64 @@ pub async fn fetch_details(app_id: u32) -> Result<StoreGameDetails, String> {
     parse_details(app_id, &body)
 }
 
-/// Parse an `appdetails` answer for several apps, in the order of `app_ids`.
-pub fn parse_details_many(app_ids: &[u32], body: &str) -> Vec<StoreGameDetails> {
-    let Ok(mut map) = serde_json::from_str::<HashMap<String, RawDetailsEnvelope>>(body) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for app_id in app_ids {
-        let Some(envelope) = map.remove(&app_id.to_string()) else {
-            continue;
-        };
-        if !envelope.success {
-            continue;
-        }
-        let Some(raw) = envelope.data else {
-            continue;
-        };
-        if raw.name.trim().is_empty() {
-            continue;
-        }
-        out.push(details_from_raw(*app_id, raw));
-    }
-    out
+/// Load the basic Store page of one app (name, header image, price) for a
+/// wishlist card. `Ok(None)` means Steam has no Store page for this app.
+async fn fetch_listing(app_id: u32) -> Result<Option<StoreListing>, String> {
+    let body = get_text(
+        &format!("{STORE}/api/appdetails"),
+        &[
+            ("appids", &app_id.to_string()),
+            ("filters", "basic,price_overview"),
+            ("cc", "BE"),
+            ("l", "english"),
+        ],
+    )
+    .await?;
+    Ok(parse_details(app_id, &body).ok().map(|details| details.listing()))
 }
 
-/// Load the Store pages of several apps in one request (for wishlist cards).
-pub async fn fetch_details_many(app_ids: &[u32]) -> Result<Vec<StoreGameDetails>, String> {
+/// How many app requests run at the same time for wishlist cards.
+const LISTING_CONCURRENCY: usize = 6;
+
+/// Load cards (name, image, price) for a list of apps, in the order given.
+///
+/// Steam answers an `appdetails` request with more than one app id with
+/// HTTP 400, so every app gets its own request. A few requests run at the
+/// same time. An app without a Store page is skipped; the other cards stay.
+pub async fn fetch_listings(app_ids: &[u32]) -> Result<Vec<StoreListing>, String> {
     if app_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let ids = app_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-    let body = get_text(
-        &format!("{STORE}/api/appdetails"),
-        &[("appids", ids.as_str()), ("cc", "BE"), ("l", "english")],
-    )
-    .await?;
-    Ok(parse_details_many(app_ids, &body))
-}
-
-/// Load cards (name, image, price) for a list of apps, in order.
-pub async fn fetch_listings(app_ids: &[u32]) -> Result<Vec<StoreListing>, String> {
-    let details = fetch_details_many(app_ids).await?;
-    Ok(details.into_iter().map(|details| details.listing()).collect())
+    let mut slots: Vec<Option<StoreListing>> = vec![None; app_ids.len()];
+    let mut first_error: Option<String> = None;
+    let mut answered = false;
+    for (chunk_index, chunk) in app_ids.chunks(LISTING_CONCURRENCY).enumerate() {
+        let mut set = tokio::task::JoinSet::new();
+        for (offset, &app_id) in chunk.iter().enumerate() {
+            set.spawn(async move { (offset, fetch_listing(app_id).await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            let Ok((offset, result)) = joined else {
+                continue;
+            };
+            let index = chunk_index * LISTING_CONCURRENCY + offset;
+            match result {
+                Ok(listing) => {
+                    answered = true;
+                    slots[index] = listing;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+    if !answered {
+        return Err(first_error.unwrap_or_else(|| "Steam did not send the wishlist games.".to_string()));
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 // -- news -----------------------------------------------------------------
@@ -713,6 +921,36 @@ mod tests {
     }
 
     #[test]
+    fn browse_params_follow_the_chosen_filter() {
+        let genre = browse_params(&StoreBrowseBy::genre("Strategy"), 0, 50);
+        assert!(genre.contains(&("genre", "Strategy".to_string())));
+        let tag = browse_params(&StoreBrowseBy::tag(492, "Indie"), 50, 50);
+        assert!(tag.contains(&("tags", "492".to_string())));
+        let category = browse_params(&StoreBrowseBy::category(9, "Co-op"), 0, 50);
+        assert!(category.contains(&("category2", "9".to_string())));
+        assert!(category.contains(&("start", "0".to_string())));
+    }
+
+    #[test]
+    fn more_like_ids_skip_the_game_itself_and_duplicates() {
+        let body = r#"<div data-ds-appid="620"></div><div data-ds-appid="400"></div><div data-ds-appid="400"></div><div data-ds-appid="2001120"></div>"#;
+        assert_eq!(parse_more_like_ids(620, body), vec![400, 2001120]);
+    }
+
+    #[test]
+    fn guides_come_from_the_community_cards() {
+        let body = r#"<a class="workshopItemCollection" href="x" data-appid="620" data-publishedfileid="111"><img class="workshopItemPreviewImage" src="https://cdn.example/g1.jpg?imw=200&amp;x=1"><div class="workshopItemTitle">
+            First &amp; Best Guide        </div><div class="workshopItemAuthorLine">by&nbsp;<span class="workshopItemAuthorName">Alice</span></div></a><script>SharedFileBindMouseHover()</script><a class="workshopItemCollection" href="x" data-appid="620" data-publishedfileid="222"><img class="workshopItemPreviewImage" src="https://cdn.example/g2.jpg"><div class="workshopItemTitle">Second</div><span class="workshopItemAuthorName">Bob</span></a>"#;
+        let guides = parse_guides(body);
+        assert_eq!(guides.len(), 2);
+        assert_eq!(guides[0].title, "First & Best Guide");
+        assert_eq!(guides[0].author, "Alice");
+        assert_eq!(guides[0].image_url, "https://cdn.example/g1.jpg?imw=200&x=1");
+        assert_eq!(guides[0].url, "https://steamcommunity.com/sharedfiles/filedetails/?id=111");
+        assert_eq!(guides[1].title, "Second");
+    }
+
+    #[test]
     fn parses_search_page_without_more_results() {
         let body = r#"{"success":1,"total_count":2,"start":0,"results_html":""}"#;
         let page = parse_search_page(body).unwrap();
@@ -741,9 +979,11 @@ mod tests {
             "type":"game","name":"Portal 2","steam_appid":620,"is_free":false,
             "short_description":"A &quot;test&quot;.","detailed_description":"<strong>Hello</strong><br>World &amp; more",
             "developers":["Valve"],"publishers":["Valve"],"header_image":"https://cdn.example/header.jpg",
+            "background_raw":"https://cdn.example/hero.jpg",
             "screenshots":[{"id":0,"path_thumbnail":"https://cdn.example/thumb.jpg","path_full":"https://cdn.example/full.jpg"}],
+            "movies":[{"name":"Trailer","thumbnail":"https://cdn.example/movie.jpg","mp4":{"480":"https://cdn.example/movie.mp4"}},{"name":"Stream only","thumbnail":"https://cdn.example/stream.jpg"}],
             "platforms":{"windows":true,"mac":false,"linux":true},
-            "pc_requirements":{"minimum":"<strong>OS:</strong> Windows 7"},
+            "pc_requirements":{"minimum":"<strong>Minimum:</strong><br><ul><li>OS: Windows 7</li><li>Memory: 2 GB</li></ul>"},
             "price_overview":{"currency":"EUR","initial":969,"final":193,"discount_percent":80,"initial_formatted":"9,69€","final_formatted":"1,93€"},
             "dlc":[323180],"release_date":{"coming_soon":false,"date":"18 Apr, 2011"},
             "genres":[{"id":"1","description":"Action"}]
@@ -752,21 +992,16 @@ mod tests {
         assert_eq!(details.name, "Portal 2");
         assert_eq!(details.short_description, "A \"test\".");
         assert_eq!(details.description, "Hello\nWorld & more");
-        assert_eq!(details.price.as_ref().unwrap().final_formatted, "1,93€");
+        assert_eq!(details.price.as_ref().unwrap().final_formatted, "€ 1,93");
+        assert_eq!(details.hero_image, "https://cdn.example/hero.jpg");
+        assert_eq!(details.movies.len(), 2);
+        assert_eq!(details.movies[0].name, "Trailer");
+        assert_eq!(details.movies[0].video_url, "https://cdn.example/movie.mp4");
+        assert_eq!(details.movies[1].video_url, "");
         assert_eq!(details.dlc, vec![323180]);
         assert!(details.platforms.linux);
-        assert!(details.requirements_minimum.contains("OS: Windows 7"));
-    }
-
-    #[test]
-    fn parses_details_many_in_order() {
-        let body = r#"{"42":{"success":true,"data":{"steam_appid":42,"name":"Free","is_free":true}},
-                      "7":{"success":true,"data":{"steam_appid":7,"name":"Other"}}}"#;
-        let list = parse_details_many(&[7, 42], body);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].name, "Other");
-        assert_eq!(list[1].name, "Free");
-        assert!(list[1].is_free);
+        // The game page adds its own "Minimum" heading.
+        assert_eq!(details.requirements_minimum, "• OS: Windows 7\n• Memory: 2 GB");
     }
 
     #[test]

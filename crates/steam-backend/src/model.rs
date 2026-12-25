@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 pub const MB: f64 = 1024.0 * 1024.0;
 
 pub fn mb_to_bytes(mb: f32) -> u64 {
@@ -162,7 +164,7 @@ pub struct CompletedItem {
 }
 
 /// Download speed cap chosen in Settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SpeedLimit {
     #[default]
     Unlimited,
@@ -188,6 +190,82 @@ impl SpeedLimit {
             SpeedLimit::Ten => Some(mb_to_bytes(10.0)),
             SpeedLimit::Five => Some(mb_to_bytes(5.0)),
         }
+    }
+}
+
+/// A time window in which a lower download speed limit applies. Hours are
+/// local time (`start_hour` up to and not including `end_hour`). A window
+/// that runs past midnight (for example 22 to 6) wraps around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeedSchedule {
+    pub enabled: bool,
+    pub start_hour: u8,
+    pub end_hour: u8,
+    pub limit: SpeedLimit,
+}
+
+impl Default for SpeedSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 22,
+            end_hour: 6,
+            limit: SpeedLimit::Ten,
+        }
+    }
+}
+
+impl SpeedSchedule {
+    /// True when the schedule lowers the limit at this hour (0..23).
+    pub fn applies_at(&self, hour: u8) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let hour = hour.min(23);
+        let start = self.start_hour.min(23);
+        let end = self.end_hour.min(24);
+        if start == end {
+            return false;
+        }
+        if start < end {
+            hour >= start && hour < end
+        } else {
+            hour >= start || hour < end
+        }
+    }
+
+    /// True when the schedule is active right now (local time on Windows).
+    pub fn active_now(&self) -> bool {
+        self.applies_at(current_local_hour())
+    }
+
+    /// Short line for the Settings card, e.g. "22:00 to 06:00 · 10 MB/s".
+    pub fn label(&self) -> String {
+        format!(
+            "{:02}:00 to {:02}:00 · {}",
+            self.start_hour.min(23),
+            self.end_hour.min(24),
+            self.limit.label()
+        )
+    }
+}
+
+/// The current hour (0..23) in the local time zone. On Windows this is the
+/// real local time; other systems use UTC (development builds only).
+pub fn current_local_hour() -> u8 {
+    #[cfg(windows)]
+    {
+        let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        return time.wHour as u8;
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        ((secs / 3600) % 24) as u8
     }
 }
 
@@ -282,6 +360,53 @@ pub struct Friend {
     pub playing_app: Option<AppId>,
     /// Last time the friend was seen online (Unix seconds), 0 when unknown.
     pub last_seen_unix: u32,
+    /// "In game" details Steam sends with the persona state: the rich
+    /// presence lines (key, value) of the game the friend is playing.
+    pub rich_presence: Vec<(String, String)>,
+    /// The game server the friend plays on ("ip:port"), when Steam sent one.
+    pub server: String,
+}
+
+/// A friend the account blocked (ignored). Steam keeps the block.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlockedFriend {
+    pub steam_id: u64,
+    pub name: String,
+}
+
+/// One game on a friend's profile, with playtime.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileGame {
+    pub app_id: u32,
+    pub name: String,
+    /// Minutes played in total.
+    pub playtime_minutes: u32,
+    pub icon_url: String,
+}
+
+/// A friend's Steam profile: avatar, status, and their games with hours.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FriendProfile {
+    pub friend_id: u64,
+    pub name: String,
+    pub avatar_url: String,
+    /// Online state line from the Steam Community profile ("online", ...).
+    pub online_state: String,
+    /// The personal status message ("stateMessage").
+    pub status_message: String,
+    /// "public", "friendsonly" or "private".
+    pub privacy: String,
+    pub member_since: String,
+    pub location: String,
+    /// Most played games, most hours first.
+    pub games: Vec<ProfileGame>,
+    pub game_count: u32,
+    /// Total hours over all games, in minutes.
+    pub total_minutes: u32,
+    /// Extra note for the profile, e.g. why the game list is empty.
+    pub note: String,
+    /// Why the profile could not be loaded, when it failed.
+    pub error: Option<String>,
 }
 
 impl Friend {
@@ -323,6 +448,41 @@ pub struct ChatTyping {
     pub until_unix: u32,
 }
 
+/// One member of a group chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupMember {
+    pub steam_id: u64,
+    pub name: String,
+    pub presence: FriendPresence,
+    pub game_name: String,
+}
+
+/// One message in a group chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupChatMessage {
+    pub from_me: bool,
+    /// SteamID64 of the sender.
+    pub sender_id: u64,
+    pub sender_name: String,
+    pub timestamp: u32,
+    pub ordinal: u32,
+    pub text: String,
+}
+
+/// One Steam group chat (a chat room group with a text channel).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GroupChat {
+    pub id: u64,
+    pub name: String,
+    /// The default text channel of the group.
+    pub chat_id: u64,
+    pub members: Vec<GroupMember>,
+    pub messages: Vec<GroupChatMessage>,
+    pub unread: u32,
+    /// True once the recent message history was loaded.
+    pub loaded: bool,
+}
+
 /// The whole friends and chat view as the backend sees it at one moment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FriendsSnapshot {
@@ -338,6 +498,47 @@ pub struct FriendsSnapshot {
     pub unread_total: u32,
     /// True once Steam sent the friends list.
     pub loaded: bool,
+    /// Blocked (ignored) friends. They stay blocked on Steam.
+    pub blocked: Vec<BlockedFriend>,
+    /// Group chats with loaded messages or unread messages.
+    pub groups: Vec<GroupChat>,
+    /// The group chat whose conversation is open (0 when none).
+    pub open_group: u64,
+}
+
+/// What kind of event a notification is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    FriendOnline,
+    Achievement,
+    DownloadDone,
+    GameUpdate,
+    ChatMessage,
+    GroupMessage,
+}
+
+/// One entry in the in-app notification list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub id: u64,
+    pub kind: NotificationKind,
+    pub title: String,
+    pub body: String,
+    pub time_unix: u32,
+    pub read: bool,
+}
+
+/// One local screenshot of a game.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Screenshot {
+    /// Full path of the image file.
+    pub path: String,
+    pub file_name: String,
+    /// Unix time the file was made, 0 when unknown.
+    pub taken_unix: u64,
+    pub size_bytes: u64,
+    /// "RustySteam" or "Steam".
+    pub source: String,
 }
 
 // -- cloud saves -------------------------------------------------------------

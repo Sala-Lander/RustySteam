@@ -34,16 +34,31 @@ pub enum WorkshopCmJob {
     /// Remove one item from the subscriptions.
     Unsubscribe { app_id: AppId, item_id: u64 },
     /// Get the depot key, manifest and server for one download.
-    PrepareDownload { app_id: AppId, item: ws::WorkshopItem },
+    PrepareDownload { app_id: AppId, item: Box<ws::WorkshopItem> },
+    /// The account's votes for these items.
+    UserVotes { ids: Vec<u64> },
+    /// Vote up (or take the vote back) on one item.
+    Vote { item_id: u64, vote_up: bool },
+    /// The comment thread of one item.
+    Comments { item: Box<ws::WorkshopItem> },
+    /// Post a comment on one item.
+    PostComment { item: Box<ws::WorkshopItem>, text: String },
+    /// Subscribe to all items of one collection.
+    SubscribeCollection { app_id: AppId, item_id: u64 },
 }
 
 /// What a CM Workshop job produced.
 pub enum WorkshopCmOutcome {
     Browse { app_id: AppId, page: u32, result: Result<ws::WorkshopPage, String> },
     Subscribed { app_id: AppId, result: Result<ws::WorkshopPage, String> },
-    Details { result: Result<Vec<ws::WorkshopItem>, String> },
+    Details { ids: Vec<u64>, result: Result<Vec<ws::WorkshopItem>, String> },
     Subscription { app_id: AppId, item_id: u64, subscribed: bool, failed: Option<String> },
-    DownloadReady { app_id: AppId, item_id: u64, plan: Result<ws::DownloadPlan, String> },
+    DownloadReady { app_id: AppId, item_id: u64, plan: Box<Result<ws::DownloadPlan, String>> },
+    Votes { result: Result<Vec<(u64, bool)>, String> },
+    Voted { item_id: u64, vote_up: bool, failed: Option<String> },
+    Comments { item_id: u64, result: Result<ws::WorkshopComments, String> },
+    CommentPosted { item_id: u64, failed: Option<String> },
+    CollectionSubscribed { app_id: AppId, item_id: u64, failed: Option<String> },
 }
 
 /// The end of one CM Workshop job: the session goes back to the actor, with
@@ -87,7 +102,7 @@ pub async fn run_cm(
             let result = ws::get_details(&mut session, &ids)
                 .await
                 .map_err(|error| fail(error, &mut dead));
-            WorkshopCmOutcome::Details { result }
+            WorkshopCmOutcome::Details { ids, result }
         }
         WorkshopCmJob::Subscribe { app_id, item_id } => match ws::subscribe(&mut session, app_id.0, item_id).await {
             Ok(()) => WorkshopCmOutcome::Subscription {
@@ -124,7 +139,56 @@ pub async fn run_cm(
             let plan = ws::prepare(&mut session, &http, app_id.0, &item)
                 .await
                 .map_err(|error| fail(error, &mut dead));
-            WorkshopCmOutcome::DownloadReady { app_id, item_id, plan }
+            WorkshopCmOutcome::DownloadReady { app_id, item_id, plan: Box::new(plan) }
+        }
+        WorkshopCmJob::UserVotes { ids } => {
+            let result = ws::get_user_votes(&mut session, &ids)
+                .await
+                .map_err(|error| fail(error, &mut dead));
+            WorkshopCmOutcome::Votes { result }
+        }
+        WorkshopCmJob::Vote { item_id, vote_up } => match ws::vote(&mut session, item_id, vote_up).await {
+            Ok(()) => WorkshopCmOutcome::Voted {
+                item_id,
+                vote_up,
+                failed: None,
+            },
+            Err(error) => WorkshopCmOutcome::Voted {
+                item_id,
+                vote_up,
+                failed: Some(fail(error, &mut dead)),
+            },
+        },
+        WorkshopCmJob::Comments { item } => {
+            let item_id = item.id;
+            let result = ws::fetch_comments(&mut session, &item)
+                .await
+                .map_err(|error| fail(error, &mut dead));
+            WorkshopCmOutcome::Comments { item_id, result }
+        }
+        WorkshopCmJob::PostComment { item, text } => {
+            let item_id = item.id;
+            match ws::post_comment(&mut session, &item, &text).await {
+                Ok(()) => WorkshopCmOutcome::CommentPosted { item_id, failed: None },
+                Err(error) => WorkshopCmOutcome::CommentPosted {
+                    item_id,
+                    failed: Some(fail(error, &mut dead)),
+                },
+            }
+        }
+        WorkshopCmJob::SubscribeCollection { app_id, item_id } => {
+            match ws::subscribe_collection(&mut session, app_id.0, item_id, false).await {
+                Ok(()) => WorkshopCmOutcome::CollectionSubscribed {
+                    app_id,
+                    item_id,
+                    failed: None,
+                },
+                Err(error) => WorkshopCmOutcome::CollectionSubscribed {
+                    app_id,
+                    item_id,
+                    failed: Some(fail(error, &mut dead)),
+                },
+            }
         }
     };
     let pushes = session.take_unsolicited();
@@ -216,6 +280,8 @@ impl Actor {
         self.workshop_download_task = None;
         self.workshop_download_info = None;
         self.workshop_cancel_prepare = false;
+        self.workshop_download_paused = false;
+        self.workshop_progress = None;
         self.workshop_items.clear();
     }
 
@@ -296,11 +362,11 @@ impl Actor {
                 .await;
                 self.emit_workshop_installed(app_id).await;
             }
-            WorkshopCmOutcome::Details { result } => {
+            WorkshopCmOutcome::Details { ids, result } => {
                 if let Ok(items) = &result {
                     self.remember_workshop_items(items);
                 }
-                self.emit(Event::Workshop(ws::WorkshopEvent::Details { result })).await;
+                self.emit(Event::Workshop(ws::WorkshopEvent::Details { ids, result })).await;
             }
             WorkshopCmOutcome::Subscription {
                 app_id,
@@ -316,16 +382,65 @@ impl Actor {
                 }))
                 .await;
             }
+            WorkshopCmOutcome::Votes { result } => {
+                self.emit(Event::Workshop(ws::WorkshopEvent::Votes {
+                    votes: result.unwrap_or_default(),
+                }))
+                .await;
+            }
+            WorkshopCmOutcome::Voted { item_id, vote_up, failed } => {
+                if failed.is_none() {
+                    if let Some(item) = self.workshop_items.get_mut(&item_id) {
+                        if vote_up {
+                            item.votes_up = item.votes_up.saturating_add(1);
+                        } else {
+                            item.votes_up = item.votes_up.saturating_sub(1);
+                        }
+                    }
+                }
+                self.emit(Event::Workshop(ws::WorkshopEvent::Voted {
+                    item_id,
+                    vote_up,
+                    failed,
+                }))
+                .await;
+            }
+            WorkshopCmOutcome::Comments { item_id, result } => {
+                self.emit(Event::Workshop(ws::WorkshopEvent::Comments { item_id, result })).await;
+            }
+            WorkshopCmOutcome::CommentPosted { item_id, failed } => {
+                let posted = failed.is_none();
+                self.emit(Event::Workshop(ws::WorkshopEvent::CommentPosted {
+                    item_id,
+                    failed,
+                }))
+                .await;
+                if posted {
+                    if let Some(item) = self.workshop_items.get(&item_id).cloned() {
+                        self.queue_workshop_cm(WorkshopCmJob::Comments { item: Box::new(item) });
+                    }
+                }
+            }
+            WorkshopCmOutcome::CollectionSubscribed {
+                app_id,
+                item_id,
+                failed,
+            } => {
+                self.emit(Event::Workshop(ws::WorkshopEvent::CollectionSubscribed {
+                    app_id: app_id.0,
+                    item_id,
+                    failed,
+                }))
+                .await;
+            }
             WorkshopCmOutcome::DownloadReady { app_id, item_id, plan } => {
+                // A cancel during prepare is already reported when the user
+                // presses Cancel, so do not report it a second time here.
                 let cancelled = std::mem::take(&mut self.workshop_cancel_prepare);
                 if cancelled {
-                    self.emit(Event::Workshop(ws::WorkshopEvent::DownloadCancelled {
-                        app_id: app_id.0,
-                        item_id,
-                    }))
-                    .await;
+                    // Drop the plan; the user already saw the cancel notice.
                 } else {
-                    match plan {
+                    match *plan {
                         Ok(plan) => match self.library_root_of(app_id) {
                             Some(root) => {
                                 let account_id = self
@@ -333,6 +448,8 @@ impl Actor {
                                     .as_ref()
                                     .map(|account| account_id_from_steam_id(account.steam_id))
                                     .unwrap_or(0);
+                                self.workshop_download_paused = false;
+                                self.workshop_progress = None;
                                 self.workshop_download_info = Some(WorkshopDownloadInfo {
                                     app_id,
                                     item_id,
@@ -371,6 +488,8 @@ impl Actor {
 
     pub(crate) async fn on_workshop_download_end(&mut self, end: WorkshopDownloadEnd) {
         self.workshop_download_task = None;
+        self.workshop_download_paused = false;
+        self.workshop_progress = None;
         let info = self.workshop_download_info.take();
         match end.result {
             Ok(downloaded) => {
@@ -417,6 +536,7 @@ impl Actor {
     }
 
     pub(crate) async fn on_workshop_progress(&mut self, progress: ws::DownloadProgress) {
+        self.workshop_progress = Some(progress);
         self.emit(Event::Workshop(ws::WorkshopEvent::Progress {
             app_id: progress.app_id,
             item_id: progress.item_id,
@@ -461,8 +581,64 @@ impl Actor {
     pub(crate) async fn on_workshop_details(&mut self, ids: Vec<u64>) {
         let ids: Vec<u64> = ids.into_iter().take(100).collect();
         if !ids.is_empty() {
+            self.queue_workshop_cm(WorkshopCmJob::UserVotes { ids: ids.clone() });
             self.queue_workshop_cm(WorkshopCmJob::Details { ids });
         }
+    }
+
+    pub(crate) async fn on_workshop_comments(&mut self, item_id: u64) {
+        match self.workshop_items.get(&item_id).cloned() {
+            Some(item) => self.queue_workshop_cm(WorkshopCmJob::Comments { item: Box::new(item) }),
+            None => {
+                self.queue_workshop_cm(WorkshopCmJob::Details { ids: vec![item_id] });
+                self.emit(Event::Workshop(ws::WorkshopEvent::Comments {
+                    item_id,
+                    result: Err("The details of this item are not loaded yet. Try again in a moment.".to_string()),
+                }))
+                .await;
+            }
+        }
+    }
+
+    pub(crate) async fn on_workshop_post_comment(&mut self, item_id: u64, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match self.workshop_items.get(&item_id).cloned() {
+            Some(item) => self.queue_workshop_cm(WorkshopCmJob::PostComment {
+                item: Box::new(item),
+                text,
+            }),
+            None => {
+                self.emit(Event::Workshop(ws::WorkshopEvent::CommentPosted {
+                    item_id,
+                    failed: Some("The details of this item are not loaded yet. Try again in a moment.".to_string()),
+                }))
+                .await;
+            }
+        }
+    }
+
+    pub(crate) async fn on_workshop_vote(&mut self, item_id: u64, vote_up: bool) {
+        if !self.workshop_items.contains_key(&item_id) {
+            self.queue_workshop_cm(WorkshopCmJob::Details { ids: vec![item_id] });
+            self.emit(Event::Workshop(ws::WorkshopEvent::Voted {
+                item_id,
+                vote_up,
+                failed: Some("The details of this item are not loaded yet. Try again in a moment.".to_string()),
+            }))
+            .await;
+            return;
+        }
+        self.queue_workshop_cm(WorkshopCmJob::Vote { item_id, vote_up });
+    }
+
+    pub(crate) async fn on_workshop_collection_subscribe(&mut self, app_id: AppId, item_id: u64) {
+        if !self.workshop_items.contains_key(&item_id) {
+            self.queue_workshop_cm(WorkshopCmJob::Details { ids: vec![item_id] });
+        }
+        self.queue_workshop_cm(WorkshopCmJob::SubscribeCollection { app_id, item_id });
     }
 
     pub(crate) async fn on_workshop_subscribe(&mut self, app_id: AppId, item_id: u64) {
@@ -480,10 +656,15 @@ impl Actor {
                 .iter()
                 .any(|job| matches!(job, WorkshopCmJob::PrepareDownload { .. }));
         if self.workshop_download_info.is_some() || preparing {
+            let message = if self.workshop_download_paused {
+                "The Workshop download is paused. Resume it or cancel it first.".to_string()
+            } else {
+                ONE_AT_A_TIME.to_string()
+            };
             self.emit(Event::Workshop(ws::WorkshopEvent::DownloadFailed {
                 app_id: app_id.0,
                 item_id,
-                message: ONE_AT_A_TIME.to_string(),
+                message,
             }))
             .await;
             return;
@@ -514,12 +695,74 @@ impl Actor {
             title: item.title.clone(),
         }))
         .await;
-        self.queue_workshop_cm(WorkshopCmJob::PrepareDownload { app_id, item });
+        self.queue_workshop_cm(WorkshopCmJob::PrepareDownload { app_id, item: Box::new(item) });
+    }
+
+    /// Pause the running Workshop download. Dropping the download stops it;
+    /// the staging folder stays on disk, and Resume starts it again there.
+    pub(crate) async fn on_workshop_pause_download(&mut self) {
+        let Some(info) = &self.workshop_download_info else {
+            return;
+        };
+        if self.workshop_download_paused || self.workshop_download_task.is_none() {
+            return;
+        }
+        let app_id = info.app_id.0;
+        let item_id = info.item_id;
+        let (bytes_done, bytes_total) = self
+            .workshop_progress
+            .as_ref()
+            .map(|progress| (progress.bytes_done, progress.bytes_total))
+            .unwrap_or((0, 0));
+        self.workshop_download_task = None;
+        self.workshop_download_paused = true;
+        self.emit(Event::Workshop(ws::WorkshopEvent::DownloadPaused {
+            app_id,
+            item_id,
+            bytes_done,
+            bytes_total,
+        }))
+        .await;
+    }
+
+    /// Continue a paused Workshop download: ask Steam for the plan again and
+    /// start the download in the staging folder that is already on disk.
+    pub(crate) async fn on_workshop_resume_download(&mut self) {
+        if !self.workshop_download_paused {
+            return;
+        }
+        let Some(info) = &self.workshop_download_info else {
+            self.workshop_download_paused = false;
+            return;
+        };
+        let app_id = info.app_id;
+        let item_id = info.item_id;
+        self.workshop_download_paused = false;
+        self.workshop_progress = None;
+        let Some(item) = self.workshop_items.get(&item_id).cloned() else {
+            self.workshop_download_info = None;
+            self.emit(Event::Workshop(ws::WorkshopEvent::DownloadFailed {
+                app_id: app_id.0,
+                item_id,
+                message: "Could not resume the download. Try again.".to_string(),
+            }))
+            .await;
+            return;
+        };
+        self.emit(Event::Workshop(ws::WorkshopEvent::Preparing {
+            app_id: app_id.0,
+            item_id,
+            title: item.title.clone(),
+        }))
+        .await;
+        self.queue_workshop_cm(WorkshopCmJob::PrepareDownload { app_id, item: Box::new(item) });
     }
 
     pub(crate) async fn on_workshop_cancel_download(&mut self) {
         if let Some(info) = self.workshop_download_info.take() {
             self.workshop_download_task = None;
+            self.workshop_download_paused = false;
+            self.workshop_progress = None;
             let _ = ws::remove_staging(&info.root, info.app_id.0, info.item_id);
             self.emit(Event::Workshop(ws::WorkshopEvent::DownloadCancelled {
                 app_id: info.app_id.0,
@@ -544,9 +787,12 @@ impl Actor {
         if let Some(WorkshopCmJob::PrepareDownload { app_id, item }) = &self.workshop_cm_running {
             let app_id = app_id.0;
             let item_id = item.id;
-            self.workshop_cancel_prepare = true;
-            self.emit(Event::Workshop(ws::WorkshopEvent::DownloadCancelled { app_id, item_id }))
-                .await;
+            // Report the cancel once, when the user presses Cancel.
+            if !self.workshop_cancel_prepare {
+                self.workshop_cancel_prepare = true;
+                self.emit(Event::Workshop(ws::WorkshopEvent::DownloadCancelled { app_id, item_id }))
+                    .await;
+            }
         }
     }
 
@@ -569,6 +815,8 @@ impl Actor {
         {
             self.workshop_download_task = None;
             self.workshop_download_info = None;
+            self.workshop_download_paused = false;
+            self.workshop_progress = None;
         }
         // Also stop a prepare of this item that is still running or queued.
         if let Some(WorkshopCmJob::PrepareDownload { app_id: run_app, item }) = &self.workshop_cm_running {

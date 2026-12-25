@@ -636,7 +636,7 @@ pub(crate) fn parse_schema(schema: &[u8]) -> Vec<AchievementDef> {
 
 /// The `stats` block of a schema tree. Some games wrap the schema in one
 /// extra block (the app id); some send the stat entries at the top level.
-fn find_stats<'a>(root: &'a Vdf) -> Option<&'a Vdf> {
+fn find_stats(root: &Vdf) -> Option<&Vdf> {
     if let Some(stats) = root.get("stats") {
         return Some(stats);
     }

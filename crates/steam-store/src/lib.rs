@@ -1,8 +1,9 @@
 //! Native Steam Store logic for RustySteam.
 //!
 //! This crate owns everything the Store needs that is not UI:
-//! * public Store JSON endpoints (search, featured categories, app details,
-//!   news and reviews) in [`api`];
+//! * public Store JSON endpoints (search, browse by genre/tag/category,
+//!   featured categories, app details, "More like this", news, reviews and
+//!   Community guides) in [`api`];
 //! * a memory + disk image cache in [`cache`] (`%APPDATA%\RustySteam\cache\store`
 //!   on Windows);
 //! * cleaning BBCode/HTML into readable text in [`clean`];
@@ -20,8 +21,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub use api::{
-    fetch_details, fetch_details_many, fetch_featured, fetch_listings, fetch_news, fetch_reviews, fetch_search,
-    fetch_search_page, format_money, SEARCH_PAGE_SIZE,
+    browse_params, fetch_browse_page, fetch_details, fetch_featured, fetch_guides, fetch_listings, fetch_more_like,
+    fetch_news, fetch_reviews, fetch_search, fetch_search_page, format_money, parse_guides, parse_more_like_ids,
+    SEARCH_PAGE_SIZE,
 };
 pub use cache::{clear as clear_cache, default_cache_dir, fetch_image, ImageCache};
 pub use clean::{clean_text, truncate_chars};

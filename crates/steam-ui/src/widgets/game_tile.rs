@@ -120,6 +120,7 @@ pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> El
 /// One animated row in the library sidebar list: cover thumbnail, title and
 /// status line, and a trailing mini wave (downloading) or play glyph
 /// (running). Selection moves the accent bar in with a spring pop.
+#[allow(clippy::too_many_arguments)] // one helper for all parts of a row.
 pub fn library_row<'a, M: Clone + 'a>(
     art_cache: &art::ArtCache,
     game: &Game,

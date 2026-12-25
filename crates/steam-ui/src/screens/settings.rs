@@ -8,9 +8,10 @@ use iced::{Alignment, Element, Length, Theme};
 
 pub use steam_backend::SpeedLimit;
 
-use crate::data::model::Account;
+use crate::data::model::{Account, SpeedSchedule};
 use crate::icons::{self, icon};
 use crate::theme::{self, Accent, Tokens};
+use crate::update;
 use crate::widgets::avatar::{self, Presence};
 use crate::widgets::flow::FlowRow;
 use crate::widgets::m3button::AnimatedButton;
@@ -23,22 +24,37 @@ pub enum Message {
     SignOutRequested,
     AccentChanged(Accent),
     SpeedLimitChanged(SpeedLimit),
+    /// The lower speed limit during a time window changed.
+    SpeedScheduleChanged(SpeedSchedule),
     DirEditRequested,
     MinimizeToTrayToggled(bool),
     StartWithWindowsToggled(bool),
     DeveloperModeToggled(bool),
     ClearCacheRequested,
+    /// Ask GitHub for the latest RustySteam release.
+    CheckUpdateRequested,
+    /// Open the download of the newer installer (or the release page).
+    InstallUpdateRequested,
+    /// Open the GitHub releases page.
+    OpenReleasesRequested,
+    /// Open a new GitHub issue with the version filled in.
+    ReportBugRequested,
+    /// Open the folder with the log files.
+    OpenLogsRequested,
 }
 
+#[allow(clippy::too_many_arguments)] // a view function takes every piece of screen state directly.
 pub fn view<'a>(
     account: &Account,
     remember: bool,
     accent: Accent,
     speed_limit: SpeedLimit,
+    speed_schedule: SpeedSchedule,
     install_dir: &str,
     minimize_to_tray: bool,
     start_with_windows: bool,
     developer_mode: bool,
+    update: &update::State,
     tokens: Tokens,
 ) -> Element<'a, Message> {
     let head = container(
@@ -147,7 +163,7 @@ pub fn view<'a>(
             .clip_radius(14.0)
             .hover_scale(1.06)
             .on_press(Message::AccentChanged(option))
-            .style(move |t, s| theme::button_style::swatch(t, s))
+            .style(theme::button_style::swatch)
             .into()
         })
         .collect();
@@ -227,21 +243,170 @@ pub fn view<'a>(
     )
     .padding(theme::padding4(12.0, 0.0, 0.0, 0.0));
 
-    let downloads_card = card(
+    // Speed schedule: a lower limit during a chosen window of the day.
+    let schedule = speed_schedule;
+    let schedule_toggle: Element<'a, Message> = row![
         column![
-            card_title("Downloads"),
-            row_title("Install folder"),
-            container(dir_row).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)),
-            divider_padded(),
-            column![
-                row_title("Speed limit"),
-                row_sub("Limit the download speed. The choice applies at once."),
-            ]
-            .spacing(0),
-            segmented,
+            text("Lower limit on a schedule")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("Use a lower download limit during a time window, for example at night. Hours are local time and the window can run past midnight.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
         ]
-        .spacing(0),
-    );
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(schedule.enabled, tokens).on_toggle(Message::SpeedScheduleChanged(SpeedSchedule {
+            enabled: !schedule.enabled,
+            ..schedule
+        })),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let mut schedule_rows: Vec<Element<'a, Message>> = vec![
+        divider_padded(),
+        container(schedule_toggle).padding(theme::padding4(0.0, 0.0, 10.0, 0.0)).into(),
+    ];
+    if schedule.enabled {
+        let start_step = |delta: i32| -> SpeedSchedule {
+            SpeedSchedule {
+                start_hour: ((schedule.start_hour as i32 + delta + 24) % 24) as u8,
+                ..schedule
+            }
+        };
+        let end_step = |delta: i32| -> SpeedSchedule {
+            SpeedSchedule {
+                end_hour: ((schedule.end_hour as i32 + delta + 24) % 24) as u8,
+                ..schedule
+            }
+        };
+        let start_minus = AnimatedButton::new(text("−").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press(Message::SpeedScheduleChanged(start_step(-1)))
+            .style(theme::button_style::tonal(tokens));
+        let start_plus = AnimatedButton::new(text("+").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press(Message::SpeedScheduleChanged(start_step(1)))
+            .style(theme::button_style::tonal(tokens));
+        let end_minus = AnimatedButton::new(text("−").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press(Message::SpeedScheduleChanged(end_step(-1)))
+            .style(theme::button_style::tonal(tokens));
+        let end_plus = AnimatedButton::new(text("+").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press(Message::SpeedScheduleChanged(end_step(1)))
+            .style(theme::button_style::tonal(tokens));
+        let from_ctl = row![
+            text("From").size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            start_minus,
+            text(format!("{:02}:00", schedule.start_hour)).size(14).font(iced::Font {
+                weight: iced::font::Weight::Medium,
+                ..iced::Font::DEFAULT
+            }),
+            start_plus,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let to_ctl = row![
+            text("To").size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            end_minus,
+            text(format!("{:02}:00", schedule.end_hour)).size(14).font(iced::Font {
+                weight: iced::font::Weight::Medium,
+                ..iced::Font::DEFAULT
+            }),
+            end_plus,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let mut limit_chips: Vec<Element<'a, Message>> = Vec::new();
+        for limit in [SpeedLimit::Ten, SpeedLimit::Five] {
+            let selected = schedule.limit == limit;
+            limit_chips.push(
+                AnimatedButton::new(
+                    text(limit.label())
+                        .size(13)
+                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                )
+                .padding(theme::padding4(7.0, 14.0, 7.0, 14.0))
+                .clip_radius(theme::PILL)
+                .on_press(Message::SpeedScheduleChanged(SpeedSchedule { limit, ..schedule }))
+                .style(theme::button_style::filter_chip(selected, tokens))
+                .into(),
+            );
+        }
+        schedule_rows.push(
+            FlowRow::new(
+                vec![
+                    container(from_ctl).into(),
+                    container(to_ctl).into(),
+                    container(row![
+                        text("Limit").size(13).style(|t: &Theme| iced::widget::text::Style {
+                            color: Some(theme::color::muted(t))
+                        }),
+                        row(limit_chips).spacing(6).align_y(Alignment::Center),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center))
+                    .into(),
+                ],
+                18.0,
+            )
+            .line_spacing(10.0)
+            .width(Length::Fill)
+            .into(),
+        );
+        if schedule.start_hour == schedule.end_hour {
+            schedule_rows.push(
+                text("The start and end hour are the same, so the schedule is off.")
+                    .size(12)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .into(),
+            );
+        } else {
+            schedule_rows.push(
+                text(format!(
+                    "Between {:02}:00 and {:02}:00 the speed limit is at most {}.",
+                    schedule.start_hour,
+                    schedule.end_hour,
+                    schedule.limit.label()
+                ))
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .into(),
+            );
+        }
+    }
+    let schedule_col = container(column(schedule_rows).spacing(8).width(Length::Fill)).padding(theme::padding4(10.0, 0.0, 0.0, 0.0));
+
+    let downloads_children: Vec<Element<'a, Message>> = vec![
+        card_title("Downloads"),
+        row_title("Install folder"),
+        container(dir_row).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)).into(),
+        divider_padded(),
+        column![
+            row_title("Speed limit"),
+            row_sub("Limit the download speed. The choice applies at once."),
+        ]
+        .spacing(0)
+        .into(),
+        segmented.into(),
+        schedule_col.into(),
+    ];
+    let downloads_card = card(column(downloads_children).spacing(0));
 
     // -- Window & startup -----------------------------------------------------
     let minimize_row: Element<'a, Message> = row![
@@ -334,15 +499,90 @@ pub fn view<'a>(
     let developer_card = card(column![card_title("Developer"), developer_row].spacing(0));
 
     // -- About -------------------------------------------------------------
+    let (update_text, update_note) = match update {
+        update::State::Idle => ("Not checked yet".to_string(), None),
+        update::State::Checking => ("Checking for updates…".to_string(), None),
+        update::State::UpToDate => ("You have the newest version.".to_string(), None),
+        update::State::Available(info) => (
+            format!("Version {} is available.", info.version),
+            Some(if info.installer_url.is_some() {
+                "Download the installer and run it. Your games and settings stay.".to_string()
+            } else {
+                "Open the release page to download it.".to_string()
+            }),
+        ),
+        update::State::Failed(message) => (format!("Check failed: {message}"), None),
+    };
     let about_rows: Vec<Element<'a, Message>> = vec![
-        over_row("Version", "0.1.0 · work in progress"),
+        over_row("Version", format!("{} · work in progress", update::CURRENT_VERSION)),
+        over_row("Updates", update_text),
         over_row("UI toolkit", "iced 0.14 · Material 3 Dark"),
         over_row("Steam backend", "Real connection, sign-in, library, installs, cloud and achievements"),
         over_row("This app", "Native app with real Steam data"),
     ];
-    let about_card = card(
-        column![card_title("About"), column(about_rows).spacing(0)].spacing(0),
+    let checking = matches!(update, update::State::Checking);
+    let mut about_buttons: Vec<Element<'a, Message>> = Vec::new();
+    if matches!(update, update::State::Available(_)) {
+        about_buttons.push(
+            AnimatedButton::new(text("Download update").size(14).font(iced::Font {
+                weight: iced::font::Weight::Medium,
+                ..iced::Font::DEFAULT
+            }))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::InstallUpdateRequested)
+            .style(theme::button_style::filled(tokens))
+            .into(),
+        );
+    }
+    let check_button = AnimatedButton::new(text("Check for updates").size(14))
+        .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+        .clip_radius(theme::PILL)
+        .on_press_maybe(if checking { None } else { Some(Message::CheckUpdateRequested) })
+        .disabled(checking)
+        .style(theme::button_style::tonal(tokens));
+    about_buttons.push(check_button.into());
+    about_buttons.push(
+        AnimatedButton::new(text("Open releases page").size(14))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::OpenReleasesRequested)
+            .style(theme::button_style::tonal(tokens))
+            .into(),
     );
+    about_buttons.push(
+        AnimatedButton::new(text("Report a bug").size(14))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::ReportBugRequested)
+            .style(theme::button_style::tonal(tokens))
+            .into(),
+    );
+    about_buttons.push(
+        AnimatedButton::new(text("Open logs folder").size(14))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::OpenLogsRequested)
+            .style(theme::button_style::tonal(tokens))
+            .into(),
+    );
+    let mut about_column = column![card_title("About"), column(about_rows).spacing(0)];
+    if let Some(note) = update_note {
+        about_column = about_column.push(
+            container(
+                text(note)
+                    .size(12)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .width(Length::Fill),
+            )
+            .padding(theme::padding4(8.0, 0.0, 0.0, 0.0)),
+        );
+    }
+    about_column = about_column.push(
+        container(FlowRow::new(about_buttons, 8.0).line_spacing(8.0).width(Length::Fill))
+            .padding(theme::padding4(12.0, 0.0, 0.0, 0.0)),
+    );
+    let about_card = card(about_column.spacing(0));
 
     let content = container(
         column![account_card, appearance_card, downloads_card, system_card, cache_card, developer_card, about_card]
@@ -409,7 +649,8 @@ fn divider_padded<'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn over_row<'a>(label: &'static str, value: &'static str) -> Element<'a, Message> {
+fn over_row<'a>(label: &'static str, value: impl Into<String>) -> Element<'a, Message> {
+    let value: String = value.into();
     container(
         row![
             text(label).size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),

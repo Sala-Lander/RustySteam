@@ -44,7 +44,8 @@ pub struct Downloaded {
 
 /// Everything a Workshop download needs, collected with the Steam session.
 pub enum DownloadPlan {
-    Manifest(ManifestPlan),
+    // Boxed: a manifest plan is much larger than a legacy plan.
+    Manifest(Box<ManifestPlan>),
     Legacy(LegacyPlan),
 }
 
@@ -175,7 +176,7 @@ async fn prepare_manifest(
         .cb_disk_original
         .filter(|size| *size > 0)
         .unwrap_or_else(|| manifest.payload.mappings.iter().filter_map(|mapping| mapping.size).sum());
-    Ok(DownloadPlan::Manifest(ManifestPlan {
+    Ok(DownloadPlan::Manifest(Box::new(ManifestPlan {
         app_id,
         item_id: item.id,
         title: item.title.clone(),
@@ -186,7 +187,7 @@ async fn prepare_manifest(
         server: used_server,
         cdn_auth_token,
         size_bytes,
-    }))
+    })))
 }
 
 fn prepare_legacy(app_id: u32, item: &WorkshopItem) -> Result<DownloadPlan, WorkshopError> {

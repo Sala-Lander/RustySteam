@@ -143,17 +143,15 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<M> {
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.pressed {
-                    state.pressed = false;
-                    state.hold.set(0.0, now, PRESS, Curve::EffectsFast);
-                    if cursor.is_over(bounds) {
-                        if let Some(msg) = &self.on_toggle {
-                            shell.publish(msg.clone());
-                        }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.pressed => {
+                state.pressed = false;
+                state.hold.set(0.0, now, PRESS, Curve::EffectsFast);
+                if cursor.is_over(bounds) {
+                    if let Some(msg) = &self.on_toggle {
+                        shell.publish(msg.clone());
                     }
-                    shell.capture_event();
                 }
+                shell.capture_event();
             }
             _ => {}
         }

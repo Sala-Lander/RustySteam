@@ -340,6 +340,7 @@ async fn prepare_inner(
 
 /// Fetch the manifest of an older build from the CDN. Best effort: `None`
 /// when Steam does not give a request code for it or no server has it.
+#[allow(clippy::too_many_arguments)] // a helper that takes the pieces of one manifest request.
 async fn fetch_old_manifest(
     session: &mut LoggedOnSession,
     content: &ContentClient,
