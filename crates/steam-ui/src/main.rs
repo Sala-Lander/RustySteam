@@ -9,6 +9,7 @@
 //! sign-in, the library, installs, launching and sign-out.
 
 #![allow(dead_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod backend;
