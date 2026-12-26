@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Instant;
 
-use iced::widget::{column, container, image, mouse_area, responsive, row, scrollable, stack, text, text_input};
+use iced::widget::{column, container, grid, image, mouse_area, responsive, row, scrollable, stack, text, text_input};
 use iced::{mouse, Alignment, Background, Border, ContentFit, Element, Length, Theme};
 
 use crate::data::art;
@@ -811,6 +811,24 @@ impl State {
         now: Instant,
         ach_state: &'a achievements::State,
     ) -> Element<'a, Message> {
+        // The pane rebuilds with its real width, so the hero art and the
+        // details use all the room on a maximized window.
+        responsive(move |size| self.detail_pane_sized(tokens, now_secs, now, ach_state, size.width))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn detail_pane_sized<'a>(
+        &'a self,
+        tokens: Tokens,
+        now_secs: f32,
+        now: Instant,
+        ach_state: &'a achievements::State,
+        avail_width: f32,
+    ) -> Element<'a, Message> {
+        let content_width = (avail_width - 66.0).max(320.0);
+        let hero_height = (content_width / 2.6).clamp(252.0, 460.0);
         let Some(game) = self.selected() else {
             return theme::space(Length::Fill, Length::Fill).into();
         };
@@ -855,19 +873,19 @@ impl State {
         let hero_image: Element<'_, Message> = match self.art.hero(game) {
             Some(handle) => image(handle)
                 .width(Length::Fill)
-                .height(Length::Fixed(252.0))
+                .height(Length::Fixed(hero_height))
                 .content_fit(ContentFit::Cover)
                 .border_radius(20.0)
                 .into(),
-            None => theme::space(Length::Fill, Length::Fixed(252.0)).into(),
+            None => theme::space(Length::Fill, Length::Fixed(hero_height)).into(),
         };
         let hero = container(
             stack![hero_image, scrim, chip_overlay, title_block]
                 .width(Length::Fill)
-                .height(Length::Fixed(252.0)),
+                .height(Length::Fixed(hero_height)),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(252.0))
+        .height(Length::Fixed(hero_height))
         .clip(true)
         .style(|_t: &Theme| container::Style {
             background: Some(iced::Background::Color(theme::hex(0x111111))),
@@ -1041,7 +1059,7 @@ impl State {
             info_cell("Playtime", &game.playtime),
             info_cell("Last played", &game.last_played),
         ];
-        let info_row = FlowRow::new(info_cells, 10.0).line_spacing(10.0).width(Length::Fill);
+        let info_row = grid(info_cells).columns(4).spacing(10).height(Length::Shrink);
         let path_cell = container(
             column![
                 text("Install folder").size(11).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
@@ -1125,18 +1143,23 @@ impl State {
 
         let content = container(column(detail).spacing(16).width(Length::Fill))
             .width(Length::Fill)
-            .max_width(860.0);
+            .max_width(1400.0);
 
         // Fade the right-hand details in whenever another game is picked (or
         // the game moves to a new state), so the pane never snaps.
         let p = motion::eased(self.detail_started, DETAIL_FADE, Curve::EmphDecel, now).clamp(0.0, 1.0);
         let content = Zoom::new(content).fade(p, theme::SURFACE).clip_pad(48.0);
 
-        scrollable(container(content).width(Length::Fill).padding(theme::padding4(24.0, 38.0, 36.0, 28.0)))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::scrollable_style)
-            .into()
+        scrollable(
+            container(content)
+                .width(Length::Fill)
+                .padding(theme::padding4(24.0, 38.0, 36.0, 28.0))
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .into()
     }
 }
 
@@ -1172,7 +1195,7 @@ fn info_cell<'a>(label: &'static str, value: &str) -> Element<'a, Message> {
         ]
         .spacing(3),
     )
-    .width(Length::Fixed(160.0))
+    .width(Length::Fill)
     .padding(theme::padding4(11.0, 14.0, 11.0, 14.0))
     .style(theme::surface::row)
     .into()

@@ -9,6 +9,7 @@
 
 /// What the user picked in the tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayAction {
     Open,
     Quit,
@@ -104,10 +105,6 @@ mod imp {
     use super::TrayAction;
 
     pub fn install() -> bool {
-        false
-    }
-
-    pub fn is_installed() -> bool {
         false
     }
 

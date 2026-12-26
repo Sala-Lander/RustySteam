@@ -8,7 +8,8 @@
 //! crate directly. The backend runs every real Steam call: connection and
 //! sign-in, the library, installs, launching and sign-out.
 
-#![allow(dead_code)]
+// The UI is a GUI (Iced window, tray). Without this, the Windows exe would
+// open a black console window when started from Explorer or the installer.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;

@@ -18,7 +18,6 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Theme};
 use steam_backend::{Command, GuardPrompt, LoginErrorKind, LoginStep};
 
 use crate::data::art;
-use crate::data::model::Account;
 use crate::icons::{self, icon};
 use crate::motion::{self, Curve, STAGE};
 use crate::theme::{self, Tokens};
@@ -68,7 +67,7 @@ pub enum Outcome {
     None,
     /// Send this command over the backend bridge.
     Command(Command),
-    LoggedIn { account: Account, remember: bool },
+    LoggedIn,
 }
 
 pub struct State {
@@ -241,13 +240,13 @@ impl State {
 
     /// Signing in finished. Clears the secrets and leaves the checklist on
     /// "all done", so it stays visible while the screen fades out.
-    pub fn on_logged_in(&mut self, account: Account) -> Outcome {
+    pub fn on_logged_in(&mut self) -> Outcome {
         self.password.clear();
         self.code.clear();
         if let Some(connect) = &mut self.connect {
             connect.active = connect.steps.len();
         }
-        Outcome::LoggedIn { account, remember: self.remember }
+        Outcome::LoggedIn
     }
 
     /// Signing in failed; `message` is already a friendly text from the

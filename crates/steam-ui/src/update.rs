@@ -7,7 +7,6 @@
 
 use serde::Deserialize;
 
-pub const REPO: &str = "Sala-Lander/RustySteam";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_PAGE: &str = "https://github.com/Sala-Lander/RustySteam/releases";
 pub const ISSUES_PAGE: &str = "https://github.com/Sala-Lander/RustySteam/issues/new";

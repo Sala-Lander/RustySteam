@@ -557,7 +557,13 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::scrollable_style);
-        container(list).width(Length::Fill).height(Length::Fill).into()
+        // Keep the chat readable on a maximized window: the messages and the
+        // composer sit in a centered column instead of running edge to edge.
+        container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
     };
 
     container(column![head, tab_bar(state, tokens), head_divider, sort_bar, body].height(Length::Fill).width(Length::Fill))
@@ -734,7 +740,13 @@ fn chat_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
             .height(Length::Fill)
             .anchor_bottom()
             .style(theme::scrollable_style);
-        container(list).width(Length::Fill).height(Length::Fill).into()
+        // Keep the chat readable on a maximized window: the messages and the
+        // composer sit in a centered column instead of running edge to edge.
+        container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
     };
 
     let can_send = !state.draft.trim().is_empty();
@@ -761,7 +773,12 @@ fn chat_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
         pane.push(profile);
     }
     pane.push(history);
-    pane.push(composer.into());
+    pane.push(
+        container(container(composer).width(Length::Fill).max_width(1000.0))
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into(),
+    );
     column(pane).width(Length::Fill).height(Length::Fill).into()
 }
 
@@ -1026,7 +1043,13 @@ fn group_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::scrollable_style);
-        container(list).width(Length::Fill).height(Length::Fill).into()
+        // Keep the chat readable on a maximized window: the messages and the
+        // composer sit in a centered column instead of running edge to edge.
+        container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
     };
     container(column![head, controls, divider, body].height(Length::Fill).width(Length::Fill))
         .width(Length::Fixed(296.0))
@@ -1155,7 +1178,13 @@ fn group_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
         .height(Length::Fill)
         .anchor_bottom()
         .style(theme::scrollable_style);
-        container(list).width(Length::Fill).height(Length::Fill).into()
+        // Keep the chat readable on a maximized window: the messages and the
+        // composer sit in a centered column instead of running edge to edge.
+        container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
     };
     pane.push(history);
 
@@ -1175,10 +1204,20 @@ fn group_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
         .disabled(!can_send)
         .style(theme::button_style::filled(tokens));
     pane.push(
-        container(row![input, send].spacing(8).align_y(Alignment::Center).width(Length::Fill))
+        container(
+            container(
+                row![input, send]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            )
             .width(Length::Fill)
-            .padding(theme::padding4(12.0, 20.0, 16.0, 20.0))
-            .into(),
+            .max_width(1000.0)
+            .padding(theme::padding4(12.0, 20.0, 16.0, 20.0)),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into(),
     );
     column(pane).width(Length::Fill).height(Length::Fill).into()
 }
@@ -1249,11 +1288,17 @@ fn group_create_form<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Messag
         );
     }
     body.push(row![create, cancel].spacing(8).align_y(Alignment::Center).into());
-    container(container(column(body).spacing(14).width(Length::Fill)).padding(22).style(theme::surface::card))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(theme::padding4(24.0, 28.0, 24.0, 28.0))
-        .into()
+    container(
+        container(container(column(body).spacing(14).width(Length::Fill)).padding(22).style(theme::surface::card))
+            .width(Length::Fill)
+            .max_width(760.0)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(theme::padding4(24.0, 28.0, 24.0, 28.0))
+    .align_x(Alignment::Center)
+    .into()
 }
 
 fn group_bubble<'a>(message: &crate::data::model::GroupChatMessage, now: u32, tokens: Tokens) -> Element<'a, Message> {

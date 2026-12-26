@@ -33,10 +33,13 @@ const HERO_FILES: [&str; 4] = [
     "capsule_616x353.jpg",
 ];
 
-/// One HTTP client for all art downloads.
+/// One HTTP client for all art downloads. Steam's image hosts expect a
+/// browser-like User-Agent; some of them refuse requests without one.
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RustySteam/0.1")
         .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(8))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -181,7 +184,12 @@ pub async fn fetch_art(http: &reqwest::Client, cache_dir: &Path, app_id: AppId) 
         }
     }
 
-    let cover = cover?;
+    // When only one of the two was found, use it for both so the game still
+    // gets artwork.
+    if cover.is_none() && hero.is_none() {
+        return None;
+    }
+    let cover = cover.or_else(|| hero.clone())?;
     let hero = hero.unwrap_or_else(|| cover.clone());
     if !cover_path.is_file() {
         std::fs::write(&cover_path, &cover).ok()?;

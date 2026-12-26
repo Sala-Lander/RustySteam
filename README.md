@@ -39,6 +39,8 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 ### Steam Workshop
 - Workshop tab in the sidebar. It opens a list of your games (installed games first) and you pick the game yourself. The **Games** button at the top goes back to that list. The **Workshop** button on a game page opens the Workshop of that game.
 - Browse the Workshop of a game by Popular, Most subscribed, Newest or Collections, search it, and load more pages.
+- Browse, Subscribed and Installed share one bar with the three tabs and a search field. The Browse list shows a featured collection banner when the list has a collection, sort chips and a three-column card grid (one or two columns on a small window) with status badges for Installed, Subscribed, Update available and a running download. The Subscribed and Installed lists use the same card grid.
+- An item page has a back button with a breadcrumb, a large preview with a thumbnail gallery, an About card, and a right panel with the actions (Download, Update, Update now, Reinstall, Pause, Resume, Cancel, Subscribe, Unsubscribe, Remove, Vote up, Subscribe to all), your copy, facts and the item id. Below it are the collection the item belongs to, More like this and the comments.
 - Vote up on an item (a second click takes the vote back). The item page shows the comment thread from Steam Community and lets you post a comment.
 - A collection shows its items and has a **Subscribe to all** button that subscribes to every item in it.
 - **Subscribe** and **Unsubscribe** work on your real Steam account. The **Subscribed** list shows the items you follow for that game.
@@ -130,11 +132,11 @@ cargo build --release -p steam-ui
 
 The first build takes several minutes. Later builds are fast. The Steam `.proto` files are compiled during the build, and `protoc` comes from `protobuf-src`, so you do not need to install Steam's tools.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks, the installer (`installer/RustySteam.iss`, Inno Setup) and the release workflow.
+The installer uses `installer/RustySteam.iss` (Inno Setup).
 
 ## Project status
 
-RustySteam is a hobby project. It grows step by step. See [ROADMAP.md](ROADMAP.md) for what comes next.
+RustySteam is a hobby project. It grows step by step.
 
 - [x] Steam protocol messages
 - [x] Crypto and connection to the Steam servers

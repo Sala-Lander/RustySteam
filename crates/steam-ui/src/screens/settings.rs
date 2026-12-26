@@ -3,7 +3,7 @@
 //! padded column, so the scrollbar sits at the right edge of the pane like
 //! in the reference instead of inside the padding.
 
-use iced::widget::{column, container, row, scrollable, text};
+use iced::widget::{column, container, responsive, row, scrollable, text};
 use iced::{Alignment, Element, Length, Theme};
 
 pub use steam_backend::SpeedLimit;
@@ -45,17 +45,55 @@ pub enum Message {
 
 #[allow(clippy::too_many_arguments)] // a view function takes every piece of screen state directly.
 pub fn view<'a>(
-    account: &Account,
+    account: &'a Account,
     remember: bool,
     accent: Accent,
     speed_limit: SpeedLimit,
     speed_schedule: SpeedSchedule,
-    install_dir: &str,
+    install_dir: &'a str,
     minimize_to_tray: bool,
     start_with_windows: bool,
     developer_mode: bool,
-    update: &update::State,
+    update: &'a update::State,
     tokens: Tokens,
+) -> Element<'a, Message> {
+    // Rebuild with the real width: two columns once the window is wide
+    // enough, one column otherwise (same as the windowed layout).
+    responsive(move |size| {
+        page(
+            account,
+            remember,
+            accent,
+            speed_limit,
+            speed_schedule,
+            install_dir,
+            minimize_to_tray,
+            start_with_windows,
+            developer_mode,
+            update,
+            tokens,
+            size.width >= 1280.0,
+        )
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page<'a>(
+    account: &'a Account,
+    remember: bool,
+    accent: Accent,
+    speed_limit: SpeedLimit,
+    speed_schedule: SpeedSchedule,
+    install_dir: &'a str,
+    minimize_to_tray: bool,
+    start_with_windows: bool,
+    developer_mode: bool,
+    update: &'a update::State,
+    tokens: Tokens,
+    wide: bool,
 ) -> Element<'a, Message> {
     let head = container(
         column![
@@ -584,18 +622,37 @@ pub fn view<'a>(
     );
     let about_card = card(about_column.spacing(0));
 
-    let content = container(
+    let cards: Element<'a, Message> = if wide {
+        row![
+            column![account_card, appearance_card, downloads_card, about_card]
+                .spacing(14)
+                .width(Length::Fill),
+            column![system_card, cache_card, developer_card]
+                .spacing(14)
+                .width(Length::Fill),
+        ]
+        .spacing(18)
+        .width(Length::Fill)
+        .into()
+    } else {
         column![account_card, appearance_card, downloads_card, system_card, cache_card, developer_card, about_card]
             .spacing(14)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .into()
+    };
+    let content = container(cards)
+        .width(Length::Fill)
+        .max_width(if wide { 1680.0 } else { 760.0 });
+
+    let scroll = scrollable(
+        container(content)
+            .width(Length::Fill)
+            .padding(theme::padding4(8.0, 38.0, 32.0, 28.0))
+            .align_x(if wide { Alignment::Center } else { Alignment::Start }),
     )
     .width(Length::Fill)
-    .max_width(760.0);
-
-    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 38.0, 32.0, 28.0)))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::scrollable_style);
+    .height(Length::Fill)
+    .style(theme::scrollable_style);
 
     column![head, scroll].width(Length::Fill).height(Length::Fill).into()
 }

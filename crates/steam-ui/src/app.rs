@@ -244,7 +244,6 @@ pub enum Message {
     Screenshots(screenshots::Message),
     /// Show or hide the notification panel.
     NotificationsToggle,
-    NotificationsMarkRead,
     NotificationsClear(Option<u64>),
     /// Swallow clicks on the notification panel itself.
     NotificationsNoop,
@@ -489,7 +488,7 @@ impl App {
                 if let Some(state) = self.login.as_mut() {
                     match state.update(msg) {
                         login::Outcome::Command(command) => self.backend.send(command),
-                        login::Outcome::None | login::Outcome::LoggedIn { .. } => {}
+                        login::Outcome::None | login::Outcome::LoggedIn => {}
                     }
                 }
                 Task::none()
@@ -535,10 +534,6 @@ impl App {
                 Task::none()
             }
             Message::NotificationsNoop => Task::none(),
-            Message::NotificationsMarkRead => {
-                self.backend.send(Command::NotificationsMarkRead);
-                Task::none()
-            }
             Message::NotificationsClear(id) => {
                 self.backend.send(Command::NotificationsClear { id });
                 Task::none()
@@ -547,9 +542,13 @@ impl App {
                 let playing = self.library.playing().map(|game| game.app_id.0);
                 if let Some((app_id, path)) = capture::maybe_capture(playing) {
                     self.show_snack(format!("Screenshot saved · {}", path), None);
-                    if self.screenshots.game == Some(AppId(app_id)) {
+                    let captured_id = AppId(app_id);
+                    if self.screenshots.game == Some(captured_id) {
                         self.screenshots.loading = true;
-                        self.backend.send(Command::ScreenshotsList { app_id: AppId(app_id) });
+                        self.backend.send(Command::ScreenshotsList { app_id: captured_id });
+                    } else if self.screenshots.game.is_none() && self.screenshots.cache.contains_key(&captured_id) {
+                        self.screenshots.pending.insert(captured_id);
+                        self.backend.send(Command::ScreenshotsList { app_id: captured_id });
                     }
                 }
                 Task::none()
@@ -871,7 +870,7 @@ impl App {
                     // The backend knows whether the session is saved (it also
                     // signs in with a saved token before the form exists).
                     if let Some(state) = self.login.as_mut() {
-                        let _ = state.on_logged_in(account.clone());
+                        let _ = state.on_logged_in();
                     }
                     self.finish_login(account, remember);
                 }
@@ -1307,16 +1306,29 @@ impl App {
     fn handle_screenshots(&mut self, msg: screenshots::Message) {
         match msg {
             screenshots::Message::ChooseGame(app_id) => {
-                self.screenshots.choose_game(app_id);
+                self.screenshots.open_game(app_id);
                 self.backend.send(Command::ScreenshotsList { app_id });
             }
-            screenshots::Message::Refresh => {
-                if let Some(app_id) = self.screenshots.game {
+            screenshots::Message::ChooseAll => {
+                if self.screenshots.overview_loaded {
+                    // The lists are already known: show them at once. The
+                    // Refresh button reads every game again.
+                    self.screenshots.show_all();
+                } else {
+                    self.load_all_screenshots();
+                }
+            }
+            screenshots::Message::QueryChanged(query) => self.screenshots.query = query,
+            screenshots::Message::Refresh => match self.screenshots.game {
+                Some(app_id) => {
                     self.screenshots.loading = true;
                     self.backend.send(Command::ScreenshotsList { app_id });
                 }
-            }
+                None => self.load_all_screenshots(),
+            },
             screenshots::Message::Select(index) => self.screenshots.selected = index,
+            screenshots::Message::Prev => self.screenshots.step(-1),
+            screenshots::Message::Next => self.screenshots.step(1),
             screenshots::Message::OpenFolder => {
                 if let Some(app_id) = self.screenshots.game {
                     let dir = steam_backend::screenshots_dir(app_id.0);
@@ -1324,6 +1336,57 @@ impl App {
                     open_folder(&dir.to_string_lossy());
                 }
             }
+            screenshots::Message::ShowInFolder => {
+                let folder = self
+                    .screenshots
+                    .current()
+                    .and_then(|shot| std::path::Path::new(&shot.path).parent().map(|parent| parent.to_string_lossy().into_owned()));
+                if let Some(folder) = folder {
+                    open_folder(&folder);
+                }
+            }
+            screenshots::Message::OpenScreenshot => {
+                let path = self.screenshots.current().map(|shot| shot.path.clone());
+                if let Some(path) = path {
+                    open_file(&path);
+                }
+            }
+        }
+    }
+
+    /// Ask the backend for the screenshots of every game in the library, so
+    /// the "All games" view can group them per game.
+    fn load_all_screenshots(&mut self) {
+        self.screenshots.show_all();
+        self.screenshots.pending.clear();
+        let ids: Vec<AppId> = self.library.all_games().iter().map(|game| game.app_id).collect();
+        for app_id in ids {
+            self.screenshots.pending.insert(app_id);
+            self.backend.send(Command::ScreenshotsList { app_id });
+        }
+        if self.screenshots.pending.is_empty() {
+            self.screenshots.overview_loaded = true;
+        }
+    }
+
+    /// Refresh the games the overview already knows about. A first visit
+    /// loads the whole library; after that only games with screenshots are
+    /// read again, so switching tabs stays fast.
+    fn refresh_overview_on_enter(&mut self) {
+        if !self.screenshots.overview_loaded {
+            self.load_all_screenshots();
+            return;
+        }
+        let ids: Vec<AppId> = self
+            .screenshots
+            .cache
+            .iter()
+            .filter(|(_, items)| !items.is_empty())
+            .map(|(app_id, _)| *app_id)
+            .collect();
+        for app_id in ids {
+            self.screenshots.pending.insert(app_id);
+            self.backend.send(Command::ScreenshotsList { app_id });
         }
     }
 
@@ -1582,8 +1645,6 @@ impl App {
                     self.backend.send(command);
                 }
             }
-            store::Message::MediaPrev => self.store.media_prev(),
-            store::Message::MediaNext => self.store.media_next(),
             store::Message::MediaSelect(index) => self.store.media_select(index),
         }
         // After a view change, load images that were dropped to save memory.
@@ -1608,6 +1669,12 @@ impl App {
                 }
             }
             workshop::Message::Back => self.workshop.back(),
+            workshop::Message::GallerySelect(index) => self.workshop.select_gallery(index),
+            workshop::Message::Refresh => {
+                for extra in self.workshop.refresh() {
+                    self.backend.send(extra);
+                }
+            }
             workshop::Message::LoadMore => command = self.workshop.load_more(),
             workshop::Message::Subscribe(id) | workshop::Message::Unsubscribe(id) => {
                 command = self.workshop.toggle_subscription(id)
@@ -1650,17 +1717,17 @@ impl App {
 
     fn open_dialog(&mut self, kind: DialogKind) {
         let now = Instant::now();
-        let already_open = self.dialog.as_ref().map(|d| d.closing_at.is_none()).unwrap_or(false);
-        if already_open {
-            let dialog = self.dialog.as_mut().unwrap();
-            if dialog.kind != kind {
-                let from = dialog.kind.clone();
-                dialog.kind = kind;
-                dialog.morph = Some(DialogMorph { from, started: now });
+        if let Some(dialog) = self.dialog.as_mut() {
+            if dialog.closing_at.is_none() {
+                if dialog.kind != kind {
+                    let from = dialog.kind.clone();
+                    dialog.kind = kind;
+                    dialog.morph = Some(DialogMorph { from, started: now });
+                }
+                return;
             }
-        } else {
-            self.dialog = Some(DialogState { kind, opened_at: now, closing_at: None, morph: None });
         }
+        self.dialog = Some(DialogState { kind, opened_at: now, closing_at: None, morph: None });
     }
 
     fn close_dialog(&mut self) {
@@ -1748,9 +1815,12 @@ impl App {
         self.view_transition = Some(ViewTransition { started: Instant::now() });
         self.nav = dest;
         if dest == NavDestination::Screenshots {
-            if let Some(app_id) = self.screenshots.game {
-                self.screenshots.loading = true;
-                self.backend.send(Command::ScreenshotsList { app_id });
+            match self.screenshots.game {
+                Some(app_id) => {
+                    self.screenshots.loading = true;
+                    self.backend.send(Command::ScreenshotsList { app_id });
+                }
+                None => self.refresh_overview_on_enter(),
             }
         }
         if dest == NavDestination::Store {
@@ -1803,7 +1873,7 @@ impl App {
             layers.push(snack);
         }
         if layers.len() == 1 {
-            layers.pop().unwrap()
+            layers.remove(0)
         } else {
             stack(layers).width(Length::Fill).height(Length::Fill).into()
         }
@@ -1994,7 +2064,7 @@ impl App {
         row![sidebar, content].width(Length::Fill).height(Length::Fill).into()
     }
 
-    fn content_area(&self, account: &Account, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+    fn content_area<'a>(&'a self, account: &'a Account, tokens: Tokens, now: Instant) -> Element<'a, Message> {
         let new_content = self.nav_content(account, self.nav, tokens, now);
         let Some(vt) = &self.view_transition else {
             return container(new_content).width(Length::Fill).height(Length::Fill).into();
@@ -2013,7 +2083,13 @@ impl App {
         container(incoming).width(Length::Fill).height(Length::Fill).into()
     }
 
-    fn nav_content(&self, account: &Account, nav: NavDestination, tokens: Tokens, now: Instant) -> Element<'_, Message> {
+    fn nav_content<'a>(
+        &'a self,
+        account: &'a Account,
+        nav: NavDestination,
+        tokens: Tokens,
+        now: Instant,
+    ) -> Element<'a, Message> {
         match nav {
             NavDestination::Library => self
                 .library
@@ -2855,10 +2931,16 @@ fn open_browser(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
+    if url.chars().any(char::is_control) {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        // `start` needs an empty title argument so the quoted URL is the target.
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        // `rundll32` gets the URL as one argument, with no shell in between,
+        // so an `&` or `|` in a link cannot start another command.
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
@@ -2871,6 +2953,25 @@ fn open_folder(path: &str) {
     let path = std::path::PathBuf::from(path);
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Open one file in the default program for its type (an image viewer).
+fn open_file(path: &str) {
+    if path.chars().any(char::is_control) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // No shell in between, so characters like `&` in the path cannot
+        // start another command.
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", path])
+            .spawn();
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

@@ -52,13 +52,13 @@ pub fn decode(payload: &[u8]) -> Result<DecodedEnvelope<'_>, EnvelopeError> {
     if payload.len() < PREFIX_LEN {
         return Err(EnvelopeError::TooShortForPrefix { got: payload.len() });
     }
-    let kind = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let kind = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     if kind & PROTO_MASK == 0 {
         return Err(EnvelopeError::NotProtobuf { kind });
     }
     let emsg = kind & !PROTO_MASK;
 
-    let header_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let header_len = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
     let remaining = payload.len() - PREFIX_LEN;
     if header_len > remaining {
         return Err(EnvelopeError::HeaderOverrun { header_len, remaining });

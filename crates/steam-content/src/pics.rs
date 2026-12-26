@@ -183,13 +183,11 @@ pub async fn get_app_info(
             return Err(PicsError::MissingBuffer { app_id });
         }
 
-        let sha_hex = hex::encode(sha.unwrap());
-        let url = format!(
-            "http://{}/appinfo/{}/sha/{}.txt.gz",
-            http_host.unwrap(),
-            app_id,
-            sha_hex
-        );
+        let (Some(sha), Some(host)) = (sha, http_host) else {
+            return Err(PicsError::MissingBuffer { app_id });
+        };
+        let sha_hex = hex::encode(sha);
+        let url = format!("http://{host}/appinfo/{app_id}/sha/{sha_hex}.txt.gz");
         let gz_bytes = http
             .get(&url)
             .send()

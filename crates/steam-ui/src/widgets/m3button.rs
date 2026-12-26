@@ -174,12 +174,12 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn widget::Operation) {
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            layout.children().next().unwrap(),
-            renderer,
-            operation,
-        );
+        let Some(content_layout) = layout.children().next() else {
+            return;
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], content_layout, renderer, operation);
     }
 
     fn update(
@@ -193,10 +193,13 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        let Some(content_layout) = layout.children().next() else {
+            return;
+        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
-            layout.children().next().unwrap(),
+            content_layout,
             cursor,
             renderer,
             clipboard,
@@ -274,7 +277,7 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let content_layout = layout.children().next().unwrap();
+        let content_layout = layout.children().next().unwrap_or(layout);
         let state = tree.state.downcast_ref::<State>();
         let now = Instant::now();
 
@@ -432,9 +435,10 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
         viewport: &Rectangle,
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, M, Theme, Renderer>> {
+        let content_layout = layout.children().next()?;
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
-            layout.children().next().unwrap(),
+            content_layout,
             renderer,
             viewport,
             translation,

@@ -121,7 +121,7 @@ fn vzip_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
     if &footer[8..10] != b"zv" {
         return Err(ChunkError::BadVzipFooterMagic);
     }
-    let decompressed_size = u32::from_le_bytes(footer[4..8].try_into().unwrap());
+    let decompressed_size = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
 
     // The LZMA properties header (5 bytes) immediately follows the 7-byte
     // VZip header; everything up to the footer is the raw LZMA stream.

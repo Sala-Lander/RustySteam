@@ -31,8 +31,8 @@ impl ChannelEncryptRequest {
             });
         }
         Ok(Self {
-            protocol_version: u32::from_le_bytes(body[0..4].try_into().unwrap()),
-            universe: u32::from_le_bytes(body[4..8].try_into().unwrap()),
+            protocol_version: u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
+            universe: u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
             nonce: body[8..].to_vec(),
         })
     }
@@ -75,7 +75,7 @@ impl ChannelEncryptResult {
             });
         }
         Ok(Self {
-            result: u32::from_le_bytes(body[0..4].try_into().unwrap()),
+            result: u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
         })
     }
 

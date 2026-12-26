@@ -411,16 +411,6 @@ pub mod button_style {
         }
     }
 
-    /// Muted text button ("Ander account gebruiken", skip links).
-    pub fn text_muted(_theme: &Theme, status: Status) -> button::Style {
-        button::Style {
-            background: None,
-            text_color: if rest(status) { ON_SURFACE_VARIANT } else { OUTLINE },
-            border: Border { radius: Radius::from(PILL), ..Border::default() },
-            ..button::Style::default()
-        }
-    }
-
     /// Error text button ("Verwijderen", "Afmelden").
     pub fn danger(_theme: &Theme, status: Status) -> button::Style {
         button::Style {

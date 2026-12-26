@@ -59,7 +59,7 @@ impl ImageCache {
     /// Return the local file for `url`, downloading it once when needed.
     pub async fn fetch(&self, url: &str) -> Result<PathBuf, String> {
         let url = url.trim();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
+        if !url.starts_with("https://") {
             return Err("Invalid image address.".to_string());
         }
         if let Some(hit) = self.memory.lock().ok().and_then(|map| map.get(url).cloned()) {
@@ -99,6 +99,18 @@ impl ImageCache {
         if bytes.is_empty() {
             return Err("Steam sent an empty image.".to_string());
         }
+        let Some(ext) = sniff_image(&bytes) else {
+            return Err("Steam sent a file that is not an image.".to_string());
+        };
+        // Save with the extension of the real file type, not of the URL.
+        let target = self.dir.join(format!(
+            "{:016x}.{ext}",
+            {
+                let mut hasher = DefaultHasher::new();
+                url.hash(&mut hasher);
+                hasher.finish()
+            }
+        ));
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|_| "Could not open the Store cache folder.".to_string())?;
@@ -163,6 +175,27 @@ async fn prune_disk_cache(dir: &Path, keep: &Path, max_bytes: u64) {
     }
 }
 
+/// Detect the real image type from the file header. Steam sometimes serves a
+/// PNG or WebP from a URL that ends in `.jpg`, and iced picks the decoder by
+/// the file extension. Returns `None` for anything that is not an image (an
+/// HTML error page, for example).
+fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        Some("jpg")
+    } else if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47 {
+        Some("png")
+    } else if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if &bytes[0..4] == b"GIF8" {
+        Some("gif")
+    } else {
+        None
+    }
+}
+
 fn image_extension(url: &str) -> &'static str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let lower = path.to_ascii_lowercase();
@@ -215,6 +248,16 @@ mod tests {
         assert_eq!(jpg.extension().and_then(|e| e.to_str()), Some("jpg"));
         let png = cache.path_for("https://cdn.example.com/a/header.PNG");
         assert_eq!(png.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(sniff_image(&[0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]), Some("jpg"));
+        assert_eq!(sniff_image(&[0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 0]), Some("png"));
+        assert_eq!(sniff_image(b"<html>error</html>"), None);
         assert_eq!(cache.path_for("https://cdn.example.com/a/b?x=1.jpg"), cache.path_for("https://cdn.example.com/a/b?x=1.jpg"));
+    }
+
+    #[tokio::test]
+    async fn cache_refuses_plain_http_addresses() {
+        let cache = ImageCache::new(PathBuf::from("/tmp/rustysteam-store-test"));
+        let result = cache.fetch("http://cdn.example.com/a.jpg").await;
+        assert!(result.is_err());
     }
 }

@@ -191,7 +191,9 @@ fn read_u32_le(data: &[u8], cursor: &mut usize, context: &'static str) -> Result
     if end > data.len() {
         return Err(ManifestError::Truncated { context });
     }
-    let bytes: [u8; 4] = data[*cursor..end].try_into().unwrap();
+    let Ok(bytes) = <[u8; 4]>::try_from(&data[*cursor..end]) else {
+        return Err(ManifestError::Truncated { context });
+    };
     *cursor = end;
     Ok(u32::from_le_bytes(bytes))
 }

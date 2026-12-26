@@ -2515,14 +2515,25 @@ impl Actor {
         let (tx, rx) = mpsc::unbounded_channel();
         let cache = paths::art_cache_dir();
         self.art_task = Some(Box::pin(async move {
+            // Several games at the same time, so a big library fills in a few
+            // seconds instead of waiting for every game one by one.
+            const ART_WORKERS: usize = 6;
             let http = art::client();
+            let mut set = tokio::task::JoinSet::new();
             for app_id in missing {
-                if let Some((cover, hero)) = art::fetch_art(&http, &cache, app_id).await {
-                    if tx.send((app_id, cover, hero)).is_err() {
-                        break;
-                    }
+                if set.len() >= ART_WORKERS {
+                    let _ = set.join_next().await;
                 }
+                let http = http.clone();
+                let cache = cache.clone();
+                let tx = tx.clone();
+                set.spawn(async move {
+                    if let Some((cover, hero)) = art::fetch_art(&http, &cache, app_id).await {
+                        let _ = tx.send((app_id, cover, hero));
+                    }
+                });
             }
+            while set.join_next().await.is_some() {}
         }));
         self.art_rx = Some(rx);
     }

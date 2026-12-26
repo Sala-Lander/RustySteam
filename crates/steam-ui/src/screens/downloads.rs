@@ -323,12 +323,17 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     let content = container(column(body).spacing(0).width(Length::Fill))
         .width(Length::Fill)
-        .max_width(860.0);
+        .max_width(1400.0);
 
-    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 38.0, 32.0, 28.0)))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::scrollable_style);
+    let scroll = scrollable(
+        container(content)
+            .width(Length::Fill)
+            .padding(theme::padding4(8.0, 38.0, 32.0, 28.0))
+            .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::scrollable_style);
 
     column![container(head).width(Length::Fill).padding(theme::padding4(24.0, 28.0, 12.0, 28.0)), scroll]
         .width(Length::Fill)
