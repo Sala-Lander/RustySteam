@@ -1,0 +1,83 @@
+# AppVeyor build for RustySteam: builds the Windows app and the Inno Setup
+# installer, then keeps the installer as a build artifact.
+# Docs: https://www.appveyor.com/docs/appveyor-yml/
+
+image: Visual Studio 2022
+
+shallow_clone: true
+
+environment:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+cache:
+  - '%USERPROFILE%\.cargo\registry -> Cargo.lock'
+
+# Rust and Inno Setup are already on the AppVeyor Windows images; make sure
+# the stable toolchain is the default and install Inno Setup only if missing.
+install:
+  - ps: |
+      # Rust is not preinstalled on this AppVeyor image, so install it first.
+      if (!(Get-Command rustc -ErrorAction SilentlyContinue)) {
+        choco install rustup.install -y --no-progress
+      }
+      $cargoBin = "$env:USERPROFILE\.cargo\bin"
+      if (!(Test-Path "$cargoBin\rustup.exe")) {
+        throw "rustup install failed"
+      }
+      & "$cargoBin\rustup.exe" default stable
+      # Keep cargo on PATH for the later build steps.
+      $newPath = "$cargoBin;$env:PATH"
+      $env:PATH = $newPath
+      [Environment]::SetEnvironmentVariable("PATH", $newPath, "Machine")
+  - rustc --version
+  - cargo --version
+  - ps: |
+      # protoc is needed to compile the Steam .proto files. Download it directly
+      # so we do not depend on a Chocolatey package being on PATH.
+      $protocDir = "$env:USERPROFILE\protoc"
+      $protocExe = "$protocDir\bin\protoc.exe"
+      if (!(Test-Path $protocExe)) {
+        $zip = "$env:TEMP\protoc.zip"
+        Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v27.1/protoc-27.1-win64.zip' -OutFile $zip
+        if (Test-Path $protocDir) { Remove-Item -Recurse -Force $protocDir }
+        New-Item -ItemType Directory -Force -Path $protocDir | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $protocDir -Force
+      }
+      if (!(Test-Path $protocExe)) {
+        throw "protoc not found at $protocExe"
+      }
+      $env:PROTOC = $protocExe
+      [Environment]::SetEnvironmentVariable("PROTOC", $protocExe, "Machine")
+      $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+      if (!(Test-Path $iscc)) {
+        choco install innosetup -y --no-progress
+      }
+      if (!(Test-Path $iscc)) {
+        throw "Inno Setup 6 not found at $iscc"
+      }
+
+build_script:
+  - cargo build --release -p steam-ui
+  - ps: |
+      $version = (Select-String -Path 'crates\steam-ui\Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+      Write-Host "Building RustySteam installer version $version"
+      $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+      & $iscc "/DMyAppVersion=$version" "installer\RustySteam.iss"
+      if ($LASTEXITCODE -ne 0) {
+        throw "Building the installer failed"
+      }
+      $exe = "dist\RustySteam-Setup-$version.exe"
+      if (!(Test-Path $exe)) {
+        throw "Installer not found: $exe"
+      }
+      $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+      "$hash  RustySteam-Setup-$version.exe" | Set-Content "dist\SHA256SUMS.txt" -Encoding ascii
+      Write-Host "Installer: $exe"
+      Get-Content "dist\SHA256SUMS.txt"
+
+test: off
+
+artifacts:
+  - path: dist\*
+    name: RustySteam-Setup

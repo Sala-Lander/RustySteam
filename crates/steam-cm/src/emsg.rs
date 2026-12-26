@@ -59,6 +59,15 @@ pub const K_EMSG_CLIENT_LOGGED_OFF: u32 = 757;
 /// friends/the Steam app even though the CM session itself is fully logged
 /// on.
 pub const K_EMSG_CLIENT_CHANGE_STATUS: u32 = 716;
+/// Tells Steam which game the client is in (an empty list: none). Steam
+/// only serves an account's own user stats while the game is "played".
+pub const K_EMSG_CLIENT_GAMES_PLAYED: u32 = 742;
+/// User stats (stats and achievement unlock bits) request/response pair.
+pub const K_EMSG_CLIENT_GET_USER_STATS: u32 = 818;
+pub const K_EMSG_CLIENT_GET_USER_STATS_RESPONSE: u32 = 819;
+/// Stores new stats (and so achievement unlocks) for the account.
+pub const K_EMSG_CLIENT_STORE_USER_STATS2: u32 = 5466;
+pub const K_EMSG_CLIENT_STORE_USER_STATS_RESPONSE: u32 = 821;
 pub const K_EMSG_CLIENT_FRIEND_MSG: u32 = 718;
 pub const K_EMSG_CLIENT_PERSONA_STATE: u32 = 766;
 pub const K_EMSG_CLIENT_FRIENDS_LIST: u32 = 767;

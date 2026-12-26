@@ -36,6 +36,24 @@ pub struct PreparedDepot {
     server: CContentServerDirectoryServerInfo,
     cdn_auth_token: Option<String>,
     size_bytes: u64,
+    /// The manifest of the version on disk (only for an update). Files
+    /// that did not change between the two versions are kept, and files
+    /// that the new version no longer has are removed.
+    old_manifest: Option<DepotManifest>,
+}
+
+/// An installed copy of a game that an update can change in place.
+pub struct ExistingInstall {
+    pub install_dir: PathBuf,
+    /// `(depot id, manifest id)` pairs of the version on disk.
+    pub depots: Vec<(u32, u64)>,
+}
+
+/// One installed game whose build is compared with Steam.
+pub struct UpdateCandidate {
+    pub app_id: AppId,
+    pub build_id: u64,
+    pub depots: Vec<(u32, u64)>,
 }
 
 /// Everything a download needs, collected before it starts.
@@ -88,10 +106,19 @@ impl std::error::Error for SourceError {}
 
 /// Look up the app, its Windows depots and their manifests with the
 /// logged-on Steam session. The session comes back with the result.
-pub fn prepare(session: LoggedOnSession, app_id: AppId, game_name: String, base_dir: PathBuf, steam_id: u64) -> PrepareFuture {
+/// `existing` is set for an update: the new files go into that folder and
+/// the old manifests are fetched so unchanged files can be kept.
+pub fn prepare(
+    session: LoggedOnSession,
+    app_id: AppId,
+    game_name: String,
+    base_dir: PathBuf,
+    steam_id: u64,
+    existing: Option<ExistingInstall>,
+) -> PrepareFuture {
     Box::pin(async move {
         let mut session = session;
-        match prepare_inner(&mut session, app_id.0, &game_name, &base_dir, steam_id).await {
+        match prepare_inner(&mut session, app_id.0, &game_name, &base_dir, steam_id, existing.as_ref()).await {
             Ok(plan) => PrepareEnd::Ready { session, plan },
             Err((message, keep_session)) => PrepareEnd::Failed {
                 session: if keep_session { Some(session) } else { None },
@@ -112,7 +139,12 @@ async fn prepare_inner(
     game_name: &str,
     base_dir: &std::path::Path,
     steam_id: u64,
+    existing: Option<&ExistingInstall>,
 ) -> Result<PreparedInstall, (String, bool)> {
+    // For an update: the manifest id of each depot that is on disk now.
+    let installed_manifests: std::collections::HashMap<u32, u64> = existing
+        .map(|copy| copy.depots.iter().copied().collect())
+        .unwrap_or_default();
     let http = reqwest::Client::new();
     let app_info = get_app_info(&http, session, app_id, None, false)
         .await
@@ -243,6 +275,26 @@ async fn prepare_inner(
             .unwrap_or_else(|| manifest.payload.mappings.iter().filter_map(|mapping| mapping.size).sum());
         total_bytes += size_bytes;
 
+        // For an update: fetch the manifest of the version on disk. When
+        // Steam no longer gives it, the update still works, but files that
+        // the new version dropped stay behind.
+        let mut old_manifest = None;
+        if let Some(&old_id) = installed_manifests.get(&depot_id) {
+            if old_id != 0 && old_id != manifest_id {
+                old_manifest = fetch_old_manifest(
+                    session,
+                    &content,
+                    &servers,
+                    &used_server,
+                    app_id,
+                    depot_id,
+                    old_id,
+                    &depot_key,
+                )
+                .await;
+            }
+        }
+
         let depot_name = app_info
             .vdf
             .path(&format!("depots.{depot_id}.name"))
@@ -262,6 +314,7 @@ async fn prepare_inner(
             server: used_server,
             cdn_auth_token,
             size_bytes,
+            old_manifest,
         });
     }
     if depots.is_empty() {
@@ -270,16 +323,91 @@ async fn prepare_inner(
         return Err((message, true));
     }
 
+    let install_dir = existing
+        .map(|copy| copy.install_dir.clone())
+        .unwrap_or_else(|| base_dir.join(game_dir_name(&name, app_id)));
     Ok(PreparedInstall {
         app_id,
         app_name: name.clone(),
         build_id,
-        install_dir: base_dir.join(game_dir_name(&name, app_id)),
+        install_dir,
         last_owner: steam_id,
         depots,
         total_bytes,
         depots_info,
     })
+}
+
+/// Fetch the manifest of an older build from the CDN. Best effort: `None`
+/// when Steam does not give a request code for it or no server has it.
+#[allow(clippy::too_many_arguments)] // a helper that takes the pieces of one manifest request.
+async fn fetch_old_manifest(
+    session: &mut LoggedOnSession,
+    content: &ContentClient,
+    servers: &[CContentServerDirectoryServerInfo],
+    preferred: &CContentServerDirectoryServerInfo,
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+    depot_key: &[u8; steam_crypto::symmetric::KEY_LEN],
+) -> Option<DepotManifest> {
+    let code = cdn_directory::get_manifest_request_code(session, app_id, depot_id, manifest_id, "public")
+        .await
+        .ok()?;
+    let alternatives = std::iter::once(preferred)
+        .chain(servers.iter().filter(|candidate| candidate.host != preferred.host));
+    for candidate in alternatives {
+        if let Ok(found) = content
+            .download_manifest(candidate, depot_id, manifest_id, Some(code), Some(depot_key))
+            .await
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Ask Steam (PICS) which of these installed games have a newer public
+/// build. Returns the app ids with an update, and whether the connection
+/// to Steam died (so the caller can sign in again and retry).
+pub async fn check_updates(session: &mut LoggedOnSession, candidates: &[UpdateCandidate]) -> (Vec<AppId>, bool) {
+    let http = reqwest::Client::new();
+    let mut updates = Vec::new();
+    for candidate in candidates {
+        let app_info = match get_app_info(&http, session, candidate.app_id.0, None, false).await {
+            Ok(info) => info,
+            Err(error) => {
+                if crate::library::pics_dead(&error) {
+                    return (updates, true);
+                }
+                // A game that Steam will not describe is skipped, not an error.
+                continue;
+            }
+        };
+        let current_build = app_info
+            .vdf
+            .path("depots.branches.public.buildid")
+            .and_then(Vdf::as_str)
+            .and_then(|value| value.parse::<u64>().ok());
+        let mut newer = match (candidate.build_id, current_build) {
+            (installed, Some(current)) if installed > 0 => current != installed,
+            _ => false,
+        };
+        if !newer {
+            for (depot_id, installed_manifest) in &candidate.depots {
+                if let Some(current) = public_manifest_gid(&app_info, *depot_id) {
+                    if current != *installed_manifest {
+                        newer = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if newer {
+            updates.push(candidate.app_id);
+        }
+    }
+    (updates, false)
 }
 
 /// Download and write all depots of a prepared install. Needs no Steam
@@ -327,7 +455,7 @@ async fn download_inner(
                 depot_id: depot.depot_id,
                 app_id: plan.app_id,
                 manifest: &depot.manifest,
-                old_manifest: None,
+                old_manifest: depot.old_manifest.as_ref(),
                 install_dir: &plan.install_dir,
             },
             &mut state,

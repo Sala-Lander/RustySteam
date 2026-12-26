@@ -53,6 +53,9 @@ impl State {
     }
 }
 
+/// Button style callback: gets the theme and the button state.
+type StyleFn<'a> = dyn Fn(&Theme, button::Status) -> button::Style + 'a;
+
 pub struct AnimatedButton<'a, M> {
     content: Element<'a, M>,
     on_press: Option<M>,
@@ -63,7 +66,7 @@ pub struct AnimatedButton<'a, M> {
     clip_radius: iced::border::Radius,
     hover_scale: f32,
     hover_fill: Option<(Color, Color)>,
-    style: Box<dyn Fn(&Theme, button::Status) -> button::Style + 'a>,
+    style: Box<StyleFn<'a>>,
 }
 
 impl<'a, M: 'a> AnimatedButton<'a, M> {
@@ -239,17 +242,15 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.pressed {
-                    state.pressed = false;
-                    state.press.set(0.0, now, PRESS, Curve::EffectsFast);
-                    if enabled && cursor.is_over(bounds) {
-                        if let Some(message) = &self.on_press {
-                            shell.publish(message.clone());
-                        }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.pressed => {
+                state.pressed = false;
+                state.press.set(0.0, now, PRESS, Curve::EffectsFast);
+                if enabled && cursor.is_over(bounds) {
+                    if let Some(message) = &self.on_press {
+                        shell.publish(message.clone());
                     }
-                    shell.capture_event();
                 }
+                shell.capture_event();
             }
             _ => {}
         }

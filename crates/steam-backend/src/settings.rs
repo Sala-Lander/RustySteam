@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::SpeedSchedule;
 use crate::paths;
 
 /// Everything kept between runs of the app.
@@ -16,9 +17,15 @@ pub struct AppSettings {
     /// RustySteam starts when the user signs in to Windows.
     #[serde(default)]
     pub start_with_windows: bool,
+    /// Developer mode: allows changing achievements (unlock / lock).
+    #[serde(default)]
+    pub developer_mode: bool,
     /// Extra launch arguments per app id.
     #[serde(default)]
     pub launch_options: BTreeMap<u32, String>,
+    /// A lower download speed limit during a time window.
+    #[serde(default)]
+    pub speed_schedule: SpeedSchedule,
 }
 
 fn settings_path() -> std::path::PathBuf {

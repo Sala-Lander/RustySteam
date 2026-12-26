@@ -188,9 +188,7 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Clip<'a, M> {
         translation: Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, M, Theme, Renderer>> {
         let bounds = layout.bounds();
-        let Some(child_layout) = layout.children().next() else {
-            return None;
-        };
+        let child_layout = layout.children().next()?;
         if child_layout.bounds().height > bounds.height + 0.01 {
             return None;
         }

@@ -26,13 +26,19 @@ impl ArtCache {
         Self::default()
     }
 
-    fn file(&self, path: &str) -> image::Handle {
+    /// Cached handle for any local image file (achievement icons too).
+    pub fn file(&self, path: &str) -> image::Handle {
         if let Some(handle) = self.files.borrow().get(path) {
             return handle.clone();
         }
         let handle = image::Handle::from_path(path);
         self.files.borrow_mut().insert(path.to_string(), handle.clone());
         handle
+    }
+
+    /// Drop the cached handle for a file that is no longer shown.
+    pub fn forget(&self, path: &str) {
+        self.files.borrow_mut().remove(path);
     }
 
     /// Cover art for a game, when the backend downloaded it.

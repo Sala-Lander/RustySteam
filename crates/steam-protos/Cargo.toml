@@ -13,4 +13,3 @@ prost-types = { workspace = true }
 
 [build-dependencies]
 prost-build = "0.13"
-protobuf-src = "2"

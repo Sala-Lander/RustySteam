@@ -11,6 +11,7 @@
 //! of the `ClientLogOnResponse` message, not from its body.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use prost::Message;
 use steam_cm::{
@@ -114,6 +115,8 @@ pub enum SessionError {
     Decode(#[from] prost::DecodeError),
     #[error("server replied with EMsg {got}, expected {expected}")]
     UnexpectedReply { expected: u32, got: u32 },
+    #[error("Steam did not answer in time")]
+    Timeout,
     #[error("service method {job_name} failed: EResult {eresult}{}", error_message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default())]
     ServiceMethodFailed {
         job_name: String,
@@ -141,6 +144,10 @@ pub struct LoggedOnSession {
 /// Upper bound on stashed pushes between two drains, so a long download
 /// cannot make the queue grow without end.
 const MAX_UNSOLICITED: usize = 2048;
+
+/// How long a stats request waits for its (sometimes unlabelled) reply
+/// before it gives up, so one lost reply cannot hold the session forever.
+const LOOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl LoggedOnSession {
     /// Send `CMsgClientLogon` on an already-handshaken [`CmConnection`] and
@@ -353,6 +360,66 @@ impl LoggedOnSession {
                 });
             }
             return Ok(Resp::decode(msg.body.as_slice())?);
+        }
+    }
+
+    /// Like [`Self::call_message`], but for replies that Steam sometimes
+    /// sends without the job id (user stats replies come back that way).
+    /// `matches` decides whether an unlabelled reply belongs to this request;
+    /// a reply with a different job id is always kept for later. The
+    /// optional `routing_appid` tells Steam which app the request is for.
+    pub async fn call_message_loose<Req, Resp>(
+        &mut self,
+        request_emsg: u32,
+        response_emsg: u32,
+        routing_appid: Option<u32>,
+        request: &Req,
+        matches: impl Fn(&Resp) -> bool,
+    ) -> Result<Resp, SessionError>
+    where
+        Req: Message,
+        Resp: Message + Default,
+    {
+        let job_id = self.connection.next_job_id();
+        let header = CMsgProtoBufHeader {
+            jobid_source: Some(job_id),
+            steamid: Some(self.steam_id),
+            client_sessionid: Some(self.session_id),
+            realm: Some(1),
+            routing_appid,
+            ..Default::default()
+        };
+        let packet = proto_envelope::encode(request_emsg, &header, &request.encode_to_vec());
+        self.connection.send_encrypted(&packet).await?;
+
+        let wait = async {
+            loop {
+                let msg = self.recv_message().await?;
+                let labelled = msg.header.jobid_target == Some(job_id);
+                if msg.header.jobid_target.is_some() && !labelled {
+                    self.stash(msg);
+                    continue;
+                }
+                if msg.emsg != response_emsg {
+                    if labelled {
+                        return Err(SessionError::UnexpectedReply {
+                            expected: response_emsg,
+                            got: msg.emsg,
+                        });
+                    }
+                    self.stash(msg);
+                    continue;
+                }
+                let response = Resp::decode(msg.body.as_slice())?;
+                if labelled || matches(&response) {
+                    return Ok(response);
+                }
+                self.stash(msg);
+            }
+        };
+        match tokio::time::timeout(LOOSE_REPLY_TIMEOUT, wait).await {
+            Ok(result) => result,
+            Err(_) => Err(SessionError::Timeout),
         }
     }
 

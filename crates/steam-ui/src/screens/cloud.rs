@@ -343,11 +343,19 @@ fn file_row<'a>(file: &CloudFile, busy: bool, tokens: Tokens) -> Element<'a, Mes
     };
     let detail = match &file.state {
         CloudFileState::Failed(message) => format!("Failed: {message}"),
-        _ => format!(
-            "Local {} · Cloud {}",
-            size_text(file.local_size),
-            size_text(file.remote_size)
-        ),
+        _ => {
+            let local = if file.local_modified > 0 {
+                format!("Local {} · {}", size_text(file.local_size), fmt_unix_utc(file.local_modified))
+            } else {
+                format!("Local {}", size_text(file.local_size))
+            };
+            let cloud = if file.remote_modified > 0 {
+                format!("Cloud {} · {}", size_text(file.remote_size), fmt_unix_utc(file.remote_modified))
+            } else {
+                format!("Cloud {}", size_text(file.remote_size))
+            };
+            format!("{local} · {cloud}")
+        }
     };
     let chip_label = file.state.label();
     let chip_style = theme::chip_style(role, tokens);

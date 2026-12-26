@@ -11,13 +11,15 @@ members = [
     "crates/steam-content",
     "crates/steam-install",
     "crates/steam-launch",
+    "crates/steam-store",
+    "crates/steam-workshop",
     "crates/steam-cli",
     "crates/steam-ui",
 ]
 
 [workspace.package]
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 rust-version = "1.75"
 
 # Shared versions for crates that will be added in later phases

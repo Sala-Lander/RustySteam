@@ -9,15 +9,19 @@
 //! sign-in, the library, installs, launching and sign-out.
 
 #![allow(dead_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod backend;
 mod data;
 mod icons;
+mod logging;
 mod motion;
 mod screens;
+mod screenshots;
 mod theme;
 mod tray;
+mod update;
 mod widgets;
 
 use iced::window;
@@ -26,6 +30,8 @@ use iced::Size;
 use app::App;
 
 pub fn main() -> iced::Result {
+    // Write a crash report to the log file before the window starts.
+    logging::init();
     iced::application(App::new, App::update, App::view)
         .title(App::title)
         .theme(App::theme)

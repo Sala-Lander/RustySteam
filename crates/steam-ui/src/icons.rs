@@ -95,6 +95,34 @@ svg_icon!(
        <path d="M10.6 13.4L20 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
 );
 svg_icon!(
+    STORE,
+    r#"<path d="M5 8.5h14l-1.1 10.6a1.6 1.6 0 0 1-1.6 1.4H7.7a1.6 1.6 0 0 1-1.6-1.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M8.5 8.5V7a3.5 3.5 0 0 1 7 0v1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+svg_icon!(
+    HEART,
+    r#"<path d="M12 20.2S4 15.3 4 9.4A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.4c0 5.9-8 10.8-8 10.8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    HEART_FILLED,
+    r#"<path d="M12 20.2S4 15.3 4 9.4A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.4c0 5.9-8 10.8-8 10.8z"/>"#
+);
+svg_icon!(
+    THUMB_UP,
+    r#"<path d="M7 10.5v9H4.5v-9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M7 10.5l4-6.2a1.4 1.4 0 0 1 2.5 1.2l-1 4.2h5.2a1.8 1.8 0 0 1 1.7 2.3l-1.7 6.1a2 2 0 0 1-1.9 1.4H7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    THUMB_DOWN,
+    r#"<path d="M7 13.5v-9H4.5v9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M7 13.5l4 6.2a1.4 1.4 0 0 0 2.5-1.2l-1-4.2h5.2a1.8 1.8 0 0 0 1.7-2.3L17.7 5.9A2 2 0 0 0 15.8 4.5H7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    WORKSHOP,
+    r#"<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M4.5 7.8L12 12l7.5-4.2M12 12v8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
+);
+svg_icon!(
     SETTINGS,
     r#"<rect x="3.5" y="5.6" width="17" height="1.8" rx="0.9"/>
        <circle cx="15" cy="6.5" r="2.6"/>
@@ -169,6 +197,12 @@ svg_icon!(
        <path d="M6.8 7l.8 11.3A1.8 1.8 0 0 0 9.4 20h5.2a1.8 1.8 0 0 0 1.8-1.7L17.2 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#
 );
 svg_icon!(
+    TROPHY,
+    r#"<path d="M7.5 4.5h9v4.2a4.5 4.5 0 0 1-9 0z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+       <path d="M7.5 6.5H5a2 2 0 0 0 0 4h1.6M16.5 6.5H19a2 2 0 0 1 0 4h-1.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+       <path d="M12 13.2v3.3M8.5 19.5h7M10 19.5v-1.5a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+svg_icon!(
     CLOCK,
     r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/>
        <path d="M12 7.5V12l3.2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -181,4 +215,21 @@ svg_icon!(
 svg_icon!(
     BACK,
     r#"<path d="M19 12H5m0 0l5.5-5.5M5 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+// Open in another program: opens the official Steam client.
+svg_icon!(
+    BELL,
+    r#"<path d="M12 4a5 5 0 0 0-5 5v3.2L5 15.5h14l-2-3.3V9a5 5 0 0 0-5-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 18.2a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#
+);
+
+svg_icon!(
+    SCREENSHOT,
+    r#"<rect x="3" y="6" width="18" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12.5" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#
+);
+
+svg_icon!(
+    EXTERNAL,
+    r#"<path d="M13.5 4.5h6v6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+       <path d="M19.5 4.5L11 13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+       <path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#
 );

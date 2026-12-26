@@ -26,11 +26,18 @@ pub enum Message {
 pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
     let active = state.active_download();
     let paused = active.map(|g| matches!(g.status, InstallStatus::Paused { .. })).unwrap_or(false);
+    let updating = active.map(|g| matches!(g.status, InstallStatus::Updating { .. })).unwrap_or(false);
     let queued = state.queued();
     let completed = state.completed();
 
     let sub = if active.is_some() {
-        if paused { "Paused" } else { "Downloading" }
+        if updating {
+            "Updating"
+        } else if paused {
+            "Paused"
+        } else {
+            "Downloading"
+        }
     } else if !queued.is_empty() {
         "In the queue"
     } else {
@@ -47,7 +54,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         .spacing(3)
         .into(),
     ];
-    if active.is_some() {
+    if active.is_some() && !updating {
         let (label, icon_bytes, fg) = if paused {
             ("Resume all", icons::PLAY, tokens.on_secondary_container())
         } else {
@@ -68,9 +75,10 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     // -- active download card -------------------------------------------
     if let Some(game) = active {
-        let (progress, paused) = match &game.status {
-            InstallStatus::Installing { progress } => (progress, false),
-            InstallStatus::Paused { progress } => (progress, true),
+        let (progress, paused, updating) = match &game.status {
+            InstallStatus::Installing { progress } => (progress, false, false),
+            InstallStatus::Paused { progress } => (progress, true, false),
+            InstallStatus::Updating { progress } => (progress, false, true),
             _ => unreachable!(),
         };
         let pct_color = if paused { theme::WARNING } else { tokens.primary() };
@@ -106,6 +114,12 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         .style(theme::button_style::outlined_danger);
 
         let wave_time = if paused { state.frozen_time() } else { theme::now_secs() };
+        // An update cannot be paused: it only gets a button to stop it.
+        let buttons: Element<'_, Message> = if updating {
+            row![cancel_btn].spacing(8).into()
+        } else {
+            row![pause_btn, cancel_btn].spacing(8).into()
+        };
         let info = column![
             top,
             text(game.name.clone())
@@ -113,7 +127,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
             container(install_progress(progress, &game.size_label, paused, wave_time, tokens))
                 .padding(theme::padding4(14.0, 0.0, 0.0, 0.0)),
-            container(row![pause_btn, cancel_btn].spacing(8)).padding(theme::padding4(14.0, 0.0, 0.0, 0.0)),
+            container(buttons).padding(theme::padding4(14.0, 0.0, 0.0, 0.0)),
         ]
         .spacing(0)
         .width(Length::Fill);
@@ -168,7 +182,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     // -- queue -------------------------------------------------------------
     if !queued.is_empty() {
-        body.push(section_title(format!("In the queue ({})", queued.len())).into());
+        body.push(section_title(format!("In the queue ({})", queued.len())));
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         let queue_len = queued.len();
         for (index, game) in queued.iter().enumerate() {
@@ -212,7 +226,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     // -- completed -----------------------------------------------------------
     if !completed.is_empty() {
-        body.push(section_title("Completed".to_string()).into());
+        body.push(section_title("Completed".to_string()));
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         for item in completed {
             let done_icon = container(icon(icons::CHECK, 16.0, |_t| theme::SUCCESS))
@@ -311,7 +325,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         .width(Length::Fill)
         .max_width(860.0);
 
-    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 28.0, 32.0, 28.0)))
+    let scroll = scrollable(container(content).width(Length::Fill).padding(theme::padding4(8.0, 38.0, 32.0, 28.0)))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::scrollable_style);

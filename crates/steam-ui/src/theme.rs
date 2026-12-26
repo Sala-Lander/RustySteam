@@ -526,6 +526,22 @@ pub mod button_style {
         }
     }
 
+    /// Surface card that acts as a button (guide, DLC, collection item).
+    /// The hover layer and ripple come from `AnimatedButton`.
+    pub fn card(_theme: &Theme, status: Status) -> button::Style {
+        button::Style {
+            background: Some(Background::Color(SURFACE_CONTAINER)),
+            text_color: if rest(status) { ON_SURFACE } else { OUTLINE },
+            border: Border { color: OUTLINE_VARIANT, width: 1.0, radius: Radius::from(20.0) },
+            shadow: if status == Status::Hovered {
+                Shadow { color: with_alpha(Color::BLACK, 0.35), offset: Vector::new(0.0, 2.0), blur_radius: 8.0 }
+            } else {
+                Shadow::default()
+            },
+            ..button::Style::default()
+        }
+    }
+
     /// Accent swatch (color dot + label drawn by the caller).
     pub fn swatch(_theme: &Theme, status: Status) -> button::Style {
         button::Style {

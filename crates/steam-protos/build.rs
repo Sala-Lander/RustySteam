@@ -19,15 +19,10 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    // `prost-build` shells out to a real `protoc` binary. Rather than asking
-    // everyone who builds this workspace to install one themselves (and get
-    // PATH/PROTOC env-var errors when they don't), `protobuf-src` compiles a
-    // vendored copy of it from source the first time this crate builds and
-    // tells prost-build where to find it - no system `protoc` required on
-    // Windows, Linux, or anywhere else.
-    unsafe {
-        env::set_var("PROTOC", protobuf_src::protoc());
-    }
+    // `prost-build` shells out to a real `protoc` binary. We rely on one being
+    // available on PATH (or pointed to by the PROTOC env var). CI installs it
+    // (protobuf-compiler on Linux, the protobuf download in appveyor.yml).
+    // Locally, install protoc the same way.
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let proto_root = manifest_dir.join("proto").join("steam");
