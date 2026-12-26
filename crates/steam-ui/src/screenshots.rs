@@ -34,10 +34,19 @@ fn capture_screen(app_id: u32) -> Option<String> {
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
         SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
 
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    // The virtual screen covers every monitor, not just the primary one
+    // (SM_CXSCREEN/SM_CYSCREEN), so a fullscreen game on a secondary
+    // monitor is captured instead of silently grabbing the wrong screen.
+    // Its origin can be negative when a monitor sits left of or above the
+    // primary one, so that origin is the BitBlt source point below, not (0, 0).
+    let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     if width <= 0 || height <= 0 {
         return None;
     }
@@ -63,7 +72,7 @@ fn capture_screen(app_id: u32) -> Option<String> {
         let copied = if old.is_null() {
             0
         } else {
-            BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY | CAPTUREBLT)
+            BitBlt(mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY | CAPTUREBLT)
         };
         // GetDIBits must not see the bitmap selected into a device context,
         // so put the old bitmap back first.

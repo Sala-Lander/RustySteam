@@ -1307,10 +1307,7 @@ impl App {
     fn handle_screenshots(&mut self, msg: screenshots::Message) {
         match msg {
             screenshots::Message::ChooseGame(app_id) => {
-                self.screenshots.game = Some(app_id);
-                self.screenshots.items.clear();
-                self.screenshots.selected = 0;
-                self.screenshots.loading = true;
+                self.screenshots.choose_game(app_id);
                 self.backend.send(Command::ScreenshotsList { app_id });
             }
             screenshots::Message::Refresh => {

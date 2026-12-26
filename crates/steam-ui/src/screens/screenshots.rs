@@ -4,6 +4,7 @@
 use iced::widget::{column, container, image, row, scrollable, text};
 use iced::{Alignment, ContentFit, Element, Length, Theme};
 
+use crate::data::art::ArtCache;
 use crate::data::model::{fmt_disk_bytes, AppId, Screenshot};
 use crate::icons::{self, icon};
 use crate::screens::library;
@@ -30,6 +31,7 @@ pub struct State {
     pub items: Vec<Screenshot>,
     pub loading: bool,
     pub selected: usize,
+    art: ArtCache,
 }
 
 impl State {
@@ -39,18 +41,41 @@ impl State {
             items: Vec::new(),
             loading: false,
             selected: 0,
+            art: ArtCache::new(),
         }
     }
 
-    /// Apply the screenshot list the backend sent.
+    /// Switch to another game's screenshots: clear the list and drop every
+    /// cached image handle (switching games is rare enough that rebuilding
+    /// the cache from scratch is simpler than diffing the old list).
+    pub fn choose_game(&mut self, app_id: AppId) {
+        self.game = Some(app_id);
+        self.items.clear();
+        self.selected = 0;
+        self.loading = true;
+        self.art = ArtCache::new();
+    }
+
+    /// Apply the screenshot list the backend sent. Handles for screenshots
+    /// that are no longer in the new list are dropped, the same way
+    /// `library`/`store` forget art that scrolled out of view.
     pub fn apply(&mut self, app_id: AppId, items: Vec<Screenshot>) {
         if self.game == Some(app_id) {
+            for old in &self.items {
+                if !items.iter().any(|item| item.path == old.path) {
+                    self.art.forget(&old.path);
+                }
+            }
             self.items = items;
             self.loading = false;
             if self.selected >= self.items.len() {
                 self.selected = 0;
             }
         }
+    }
+
+    fn art(&self) -> &ArtCache {
+        &self.art
     }
 }
 
@@ -160,7 +185,7 @@ pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -
         let selected = state.selected.min(state.items.len() - 1);
         let shot = &state.items[selected];
         let viewer: Element<'a, Message> = container(
-            image(iced::widget::image::Handle::from_path(&shot.path))
+            image(state.art().file(&shot.path))
                 .width(Length::Fill)
                 .height(Length::Fixed(420.0))
                 .content_fit(ContentFit::Contain)
@@ -180,7 +205,7 @@ pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -
         for (index, item) in state.items.iter().enumerate() {
             let active = index == selected;
             let thumb = AnimatedButton::new(
-                image(iced::widget::image::Handle::from_path(&item.path))
+                image(state.art().file(&item.path))
                     .width(Length::Fixed(148.0))
                     .height(Length::Fixed(84.0))
                     .content_fit(ContentFit::Cover)
