@@ -1,4 +1,5 @@
 pub mod achievements;
+pub mod big_picture;
 pub mod cloud;
 pub mod downloads;
 pub mod friends;

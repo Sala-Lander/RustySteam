@@ -24,6 +24,9 @@ steam-backend = { path = "../steam-backend" }
 # QR codes for the QR sign-in on the login screen (no image features needed:
 # the modules are drawn directly on a canvas).
 qrcode = { version = "0.14", default-features = false }
+# Gamepad input for Big Picture mode (XInput/DirectInput on Windows),
+# polled from `App::update` on a timer - see `app.rs`'s `GamepadPoll`.
+gilrs = "0.11"
 
 # Windows-only: the notification-area icon (see src/tray.rs).
 [target.'cfg(windows)'.dependencies]

@@ -25,7 +25,7 @@ use crate::motion::{
     self, Curve, DIALOG_IN, DIALOG_MORPH, DIALOG_OUT, SNACK_IN, SNACK_OUT, VIEW_DELAY, VIEW_IN, VIEW_NAV, VIEW_OUT,
 };
 use crate::screens::settings::SpeedLimit;
-use crate::screens::{achievements, cloud, downloads, friends, library, login, screenshots, settings, store, workshop};
+use crate::screens::{achievements, big_picture, cloud, downloads, friends, library, login, screenshots, settings, store, workshop};
 use crate::screenshots as capture;
 use crate::theme::{self, Accent, Tokens};
 use crate::widgets::avatar::{self, Presence};
@@ -111,6 +111,10 @@ impl PropsTab {
 enum ScreenKind {
     Login,
     Main,
+    /// Full-screen, large-tile library shell for couch/controller use (see
+    /// `screens::big_picture`). The in-game overlay is a separate, later
+    /// feature; this is the menu-mode shell only.
+    BigPicture,
 }
 
 struct Transition {
@@ -224,6 +228,13 @@ pub struct App {
     update: update::State,
     /// True while the user asked for the update check (so failures show).
     update_manual: bool,
+    /// Big Picture's own state: only the focused library tile (see
+    /// `screens::big_picture`); the game data itself still lives in `library`.
+    big_picture: big_picture::State,
+    /// The first connected gamepad, polled while Big Picture is open.
+    /// `None` when gilrs failed to init (no supported backend) - Big
+    /// Picture still works from the keyboard in that case.
+    gamepad: Option<gilrs::Gilrs>,
 }
 
 #[derive(Debug, Clone)]
@@ -286,6 +297,12 @@ pub enum Message {
     ProfileSettings,
     // Snackbar
     SnackAction,
+    // Big Picture
+    /// Switch to the full-screen Big Picture shell (from the sidebar).
+    BigPictureEnter,
+    BigPicture(big_picture::Message),
+    /// Timer tick: drain any pending gamepad button events.
+    GamepadPoll,
 }
 
 impl App {
@@ -336,6 +353,12 @@ impl App {
             pending_achievement: None,
             update: update::State::Checking,
             update_manual: false,
+            big_picture: big_picture::State::new(),
+            // gilrs enumerates controllers once at startup; a gamepad
+            // plugged in later is picked up by gilrs' own hotplug handling
+            // on the next poll. Failure here (no supported backend) just
+            // means Big Picture falls back to the keyboard.
+            gamepad: gilrs::Gilrs::new().ok(),
         };
 
         let capture_window_id = iced::window::oldest().map(|id| {
@@ -396,12 +419,31 @@ impl App {
         } else {
             Subscription::none()
         };
+        // Big Picture's D-pad/arrow-key focus model: both only matter while
+        // that screen is open, so they cost nothing the rest of the time.
+        let big_picture_keys = if self.screen == ScreenKind::BigPicture {
+            iced::keyboard::listen().filter_map(|event| match event {
+                iced::keyboard::Event::KeyPressed { key, .. } => {
+                    big_picture_key_action(&key).map(|action| Message::BigPicture(big_picture::Message::Action(action)))
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
+        let gamepad_poll = if self.screen == ScreenKind::BigPicture && self.gamepad.is_some() {
+            iced::time::every(Duration::from_millis(33)).map(|_| Message::GamepadPoll)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             self.backend.subscription().map(|event| Message::Backend(Box::new(event))),
             frames,
             close_requests,
             tray_poll,
             capture_poll,
+            big_picture_keys,
+            gamepad_poll,
         ])
     }
 
@@ -632,6 +674,36 @@ impl App {
             Message::SnackAction => {
                 self.run_snack_action();
                 Task::none()
+            }
+            Message::BigPictureEnter => {
+                if self.screen == ScreenKind::Main {
+                    self.enter_big_picture()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::BigPicture(msg) => match msg {
+                big_picture::Message::Focus(index) => {
+                    self.big_picture.focus(index, self.library.games().len());
+                    Task::none()
+                }
+                big_picture::Message::Action(action) => self.handle_big_picture_action(action),
+            },
+            Message::GamepadPoll => {
+                // Drain first (borrows `self.gamepad`), *then* act on what
+                // was collected - acting needs `&mut self` itself, which a
+                // live borrow of `self.gamepad` would conflict with.
+                let mut actions = Vec::new();
+                if let Some(gilrs) = self.gamepad.as_mut() {
+                    while let Some(ev) = gilrs.next_event() {
+                        if let gilrs::EventType::ButtonPressed(button, _) = ev.event {
+                            if let Some(action) = gamepad_button_action(button) {
+                                actions.push(action);
+                            }
+                        }
+                    }
+                }
+                Task::batch(actions.into_iter().map(|action| self.handle_big_picture_action(action)))
             }
         }
     }
@@ -1839,6 +1911,53 @@ impl App {
         }
     }
 
+    /// Switches to the Big Picture shell and puts the window into
+    /// borderless fullscreen (a mode toggle on the existing window, not a
+    /// second window).
+    fn enter_big_picture(&mut self) -> Task<Message> {
+        if self.profile.is_some() {
+            self.close_profile();
+        }
+        self.notifications_open = false;
+        self.screen = ScreenKind::BigPicture;
+        self.big_picture.clamp(self.library.games().len());
+        match self.window_id {
+            Some(id) => iced::window::set_mode(id, iced::window::Mode::Fullscreen),
+            None => Task::none(),
+        }
+    }
+
+    fn exit_big_picture(&mut self) -> Task<Message> {
+        self.screen = ScreenKind::Main;
+        match self.window_id {
+            Some(id) => iced::window::set_mode(id, iced::window::Mode::Windowed),
+            None => Task::none(),
+        }
+    }
+
+    /// A virtual UI action from either the keyboard or a gamepad (see
+    /// `screens::big_picture`): move focus, launch the focused game, or
+    /// leave Big Picture.
+    fn handle_big_picture_action(&mut self, action: big_picture::UiAction) -> Task<Message> {
+        use big_picture::UiAction;
+        match action {
+            UiAction::Left | UiAction::Right => {
+                self.big_picture.mov(action, self.library.games().len());
+                Task::none()
+            }
+            // Reserved for a second row (Store, Recently played) later.
+            UiAction::Up | UiAction::Down => Task::none(),
+            UiAction::Accept => {
+                if let Some(game) = self.library.games().get(self.big_picture.selected()) {
+                    let id = game.app_id;
+                    self.primary_action(id);
+                }
+                Task::none()
+            }
+            UiAction::Back | UiAction::Menu => self.exit_big_picture(),
+        }
+    }
+
     fn go_nav(&mut self, dest: NavDestination) {
         if self.profile.is_some() {
             self.close_profile();
@@ -1892,10 +2011,16 @@ impl App {
                 .into()
         };
 
-        let base = container(column![bar, container(body).width(Length::Fill).height(Length::Fill)].height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::surface::base);
+        // Big Picture is full-bleed: no custom title bar over a fullscreen
+        // console-style shell (Back/Menu, not the window buttons, leave it).
+        let base = if self.screen == ScreenKind::BigPicture {
+            container(body).width(Length::Fill).height(Length::Fill).style(theme::surface::base)
+        } else {
+            container(column![bar, container(body).width(Length::Fill).height(Length::Fill)].height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::surface::base)
+        };
 
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
         if self.notifications_open && self.screen == ScreenKind::Main {
@@ -2037,10 +2162,12 @@ impl App {
     }
 
     fn body_with_transition(&self, tokens: Tokens, now: Instant) -> Element<'_, Message> {
-        let target: Element<'_, Message> = if self.screen == ScreenKind::Login {
-            self.render_login(tokens)
-        } else {
-            self.render_main(tokens, now)
+        let target: Element<'_, Message> = match self.screen {
+            ScreenKind::Login => self.render_login(tokens),
+            ScreenKind::Main => self.render_main(tokens, now),
+            // No transition is ever started for this switch, so the
+            // instant-return path below always takes over - no fade.
+            ScreenKind::BigPicture => big_picture::view(&self.big_picture, &self.library, tokens).map(Message::BigPicture),
         };
         let Some(transition) = &self.transition else {
             return target;
@@ -2247,9 +2374,32 @@ impl App {
             .on_press(Message::NotificationsToggle)
             .style(theme::button_style::nav_rail(bell_active, tokens));
 
+        // Full-screen, controller-friendly library shell - a mode toggle,
+        // not a nav destination, so it sits with the bell rather than in
+        // `nav_items`.
+        let big_picture_content: Vec<Element<'_, Message>> = vec![
+            icon(icons::GAMEPAD, 19.0, move |_| theme::ON_SURFACE_VARIANT).into(),
+            text("Big Picture")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .into(),
+        ];
+        let big_picture_btn = AnimatedButton::new(
+            row(big_picture_content)
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(14.0, 16.0, 14.0, 16.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::BigPictureEnter)
+        .style(theme::button_style::nav_rail(false, tokens));
+
         let base = column![
             column(nav_items).spacing(4),
             theme::space(Length::Shrink, Length::Fill),
+            big_picture_btn,
             bell,
             chip
         ]
@@ -3019,6 +3169,38 @@ fn view_in_progress(started: Instant, now: Instant) -> f32 {
         return 0.0;
     }
     motion::eased(started + VIEW_DELAY, VIEW_IN, Curve::EmphDecel, now).clamp(0.0, 1.0)
+}
+
+/// Arrow keys / Enter / Escape drive the same virtual actions a gamepad's
+/// D-pad does (see `screens::big_picture`), so Big Picture works without a
+/// controller plugged in.
+fn big_picture_key_action(key: &iced::keyboard::Key) -> Option<big_picture::UiAction> {
+    use iced::keyboard::key::Named;
+    use iced::keyboard::Key;
+    match key {
+        Key::Named(Named::ArrowUp) => Some(big_picture::UiAction::Up),
+        Key::Named(Named::ArrowDown) => Some(big_picture::UiAction::Down),
+        Key::Named(Named::ArrowLeft) => Some(big_picture::UiAction::Left),
+        Key::Named(Named::ArrowRight) => Some(big_picture::UiAction::Right),
+        Key::Named(Named::Enter) => Some(big_picture::UiAction::Accept),
+        Key::Named(Named::Escape) => Some(big_picture::UiAction::Back),
+        _ => None,
+    }
+}
+
+/// The Xbox-style face/D-pad layout gilrs normalizes every pad to.
+fn gamepad_button_action(button: gilrs::Button) -> Option<big_picture::UiAction> {
+    use gilrs::Button;
+    match button {
+        Button::DPadUp => Some(big_picture::UiAction::Up),
+        Button::DPadDown => Some(big_picture::UiAction::Down),
+        Button::DPadLeft => Some(big_picture::UiAction::Left),
+        Button::DPadRight => Some(big_picture::UiAction::Right),
+        Button::South => Some(big_picture::UiAction::Accept),
+        Button::East => Some(big_picture::UiAction::Back),
+        Button::Start => Some(big_picture::UiAction::Menu),
+        _ => None,
+    }
 }
 
 fn badge<'a>(count: usize, tokens: Tokens) -> Element<'a, Message> {

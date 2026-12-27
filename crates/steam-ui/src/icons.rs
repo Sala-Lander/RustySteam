@@ -73,6 +73,13 @@ svg_icon!(
        <rect x="4" y="19" width="16" height="2.2" rx="1.1"/>"#
 );
 svg_icon!(
+    GAMEPAD,
+    r#"<rect x="2.5" y="8" width="19" height="10" rx="5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+       <path d="M7 10.8v4.4M4.8 13h4.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+       <circle cx="16" cy="11.5" r="1.1"/>
+       <circle cx="18.5" cy="14" r="1.1"/>"#
+);
+svg_icon!(
     FRIENDS,
     r#"<circle cx="9" cy="8.5" r="3.2"/>
        <path d="M2.8 19.5c0-3.8 2.8-6 6.2-6s6.2 2.2 6.2 6z"/>
