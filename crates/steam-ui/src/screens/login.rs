@@ -45,6 +45,11 @@ enum Field {
 /// Short, non-technical step labels shown while connecting.
 pub const LOGIN_STEPS: [&str; 3] = ["Checking account", "Checking Steam Guard", "Loading library"];
 
+/// Width of the QR panel beside the password form.
+const QR_PANEL_WIDTH: f32 = 232.0;
+/// Gap between the password form and the QR panel.
+const QR_GAP: f32 = 48.0;
+
 /// The connecting checklist; every item before `active` is done.
 struct ConnectState {
     steps: Vec<&'static str>,
@@ -487,19 +492,28 @@ impl State {
 
         let form = column(items).spacing(14).width(Length::Fill);
 
-        // Thin rule between the form and the QR code, like the real Steam
-        // sign-in window: one screen, both ways to sign in.
-        let divider = container(theme::space(Length::Fixed(1.0), Length::Fill))
-            .height(Length::Fill)
-            .style(|_t: &Theme| container::Style {
-                background: Some(iced::Background::Color(theme::OUTLINE_VARIANT)),
-                ..container::Style::default()
-            });
+        let body_row = row![form, self.qr_panel(tokens)]
+            .spacing(QR_GAP)
+            .width(Length::Fill);
 
-        row![form, divider, self.qr_panel(tokens)]
-            .spacing(24)
-            .width(Length::Fill)
-            .into()
+        // Thin rule between the form and the QR code, like the real Steam
+        // sign-in window: one screen, both ways to sign in. It sits on top of
+        // the row in a stack, so it takes the height of the row content and
+        // does not stretch the card to the full window height.
+        let divider = container(
+            container(theme::space(Length::Fixed(1.0), Length::Fill))
+                .height(Length::Fill)
+                .style(|_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(theme::OUTLINE_VARIANT)),
+                    ..container::Style::default()
+                }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(theme::padding4(0.0, QR_PANEL_WIDTH + QR_GAP / 2.0, 0.0, 0.0))
+        .align_x(Alignment::End);
+
+        stack![body_row, divider].width(Length::Fill).into()
     }
 
     /// The QR sign-in beside the password form, like the real Steam app:
@@ -590,33 +604,25 @@ impl State {
                 .align_x(Alignment::Center)
                 .into(),
             );
+            // Small Refresh button under the code, so a new code can be asked
+            // at any time, not only after the code expired.
+            items.push(
+                container(Self::qr_refresh_button(tokens))
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .into(),
+            );
         }
 
         container(column(items).spacing(12).width(Length::Fill))
-            .width(Length::Fixed(232.0))
+            .width(Length::Fixed(QR_PANEL_WIDTH))
             .into()
     }
 
     /// The QR panel box shown when there is no code to scan: the message and
     /// a small Refresh button that asks the backend for a new code.
     fn qr_retry_box<'a>(message: &str, tokens: Tokens) -> Element<'a, Message> {
-        let refresh = AnimatedButton::new(
-            row![
-                icon(icons::SYNC, 15.0, move |_t| tokens.on_secondary_container()),
-                text("Refresh")
-                    .size(13)
-                    .font(iced::Font {
-                        weight: iced::font::Weight::Medium,
-                        ..iced::Font::DEFAULT
-                    }),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding(theme::padding4(8.0, 14.0, 8.0, 14.0))
-        .clip_radius(theme::PILL)
-        .on_press(Message::QrRefresh)
-        .style(theme::button_style::tonal(tokens));
+        let refresh = Self::qr_refresh_button(tokens);
 
         container(
             column![
@@ -640,7 +646,29 @@ impl State {
         .into()
     }
 
-    fn guard_view(&self, tokens: Tokens) -> Element<'_, Message> {
+    /// Small Refresh button for the QR panel: asks the backend for a new code.
+    fn qr_refresh_button<'a>(tokens: Tokens) -> Element<'a, Message> {
+    AnimatedButton::new(
+        row![
+            icon(icons::SYNC, 15.0, move |_t| tokens.on_secondary_container()),
+            text("Refresh")
+                .size(13)
+                .font(iced::Font {
+                    weight: iced::font::Weight::Medium,
+                    ..iced::Font::DEFAULT
+                }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding(theme::padding4(8.0, 14.0, 8.0, 14.0))
+    .clip_radius(theme::PILL)
+    .on_press(Message::QrRefresh)
+    .style(theme::button_style::tonal(tokens))
+    .into()
+}
+
+fn guard_view(&self, tokens: Tokens) -> Element<'_, Message> {
         let persona = self.user.trim();
 
         let back = AnimatedButton::new(
