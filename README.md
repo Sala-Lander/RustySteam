@@ -10,6 +10,7 @@ RustySteam is not made by Valve and has no link to Valve. Steam is a trademark o
 
 ### Sign in
 - Sign in with your Steam account name and password.
+- **Sign in with QR code**: scan the code with the Steam mobile app to sign in without a password.
 - Steam Guard is supported: a code from the app or e-mail, or a confirmation in the Steam mobile app.
 - **Remember me** saves your login on this PC, so you do not have to type your password and code again next time.
 - The saved login is a token, not your password. Windows encrypts it for your Windows user account. **Sign out** removes it.

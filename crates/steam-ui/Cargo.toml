@@ -21,7 +21,9 @@ reqwest = { workspace = true }
 # The bridge to the real Steam code: the UI sends commands and receives
 # events; the screens never call a Steam crate directly.
 steam-backend = { path = "../steam-backend" }
-qrcode = { version = "0.14.1", default-features = false }
+# QR codes for the QR sign-in on the login screen (no image features needed:
+# the modules are drawn directly on a canvas).
+qrcode = { version = "0.14", default-features = false }
 
 # Windows-only: the notification-area icon (see src/tray.rs).
 [target.'cfg(windows)'.dependencies]

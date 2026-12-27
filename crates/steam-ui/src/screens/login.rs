@@ -23,6 +23,7 @@ use crate::motion::{self, Curve, STAGE};
 use crate::theme::{self, Tokens};
 use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::{Pop, Zoom};
+use crate::widgets::qr::QrCodeView;
 use crate::widgets::spinner::Spinner;
 use crate::widgets::switch::Switch;
 use crate::widgets::wave_progress::WaveProgress;
@@ -31,9 +32,6 @@ use crate::widgets::wave_progress::WaveProgress;
 pub enum Stage {
     Creds,
     Guard,
-    /// Showing a QR code to scan with the Steam mobile app, waiting for it
-    /// to be approved.
-    Qr,
     Connecting,
 }
 
@@ -60,12 +58,10 @@ pub enum Message {
     RememberToggled(bool),
     GuardCodeChanged(String),
     Submit,
+    /// Ask the backend for a new QR code (the old one expired).
+    QrRefresh,
     SubmitGuard,
     GuardBack,
-    /// "Sign in with QR code" on the credentials form.
-    SwitchToQr,
-    /// Back to the credentials form from the QR stage.
-    QrBack,
 }
 
 /// What the login screen asks the app to do after a message or an event.
@@ -87,10 +83,10 @@ pub struct State {
     error: Option<String>,
     error_field: Option<Field>,
     connect: Option<ConnectState>,
-    /// The QR URL the backend last sent, and its rendered image. Replaced
-    /// together whenever `Event::LoginQrCode` arrives with a new URL.
+    /// The `s.team` link to draw as a QR code, once the backend sent it.
     qr_url: Option<String>,
-    qr_image: Option<image::Handle>,
+    /// Why the QR code is gone (expired, or Steam did not answer).
+    qr_failed: Option<String>,
 }
 
 impl State {
@@ -106,7 +102,7 @@ impl State {
             error_field: None,
             connect: None,
             qr_url: None,
-            qr_image: None,
+            qr_failed: None,
         }
     }
 
@@ -124,7 +120,7 @@ impl State {
             error_field: None,
             connect: None,
             qr_url: None,
-            qr_image: None,
+            qr_failed: None,
         }
     }
 
@@ -159,7 +155,12 @@ impl State {
                     self.error_field = None;
                 }
             }
-            Message::RememberToggled(value) => self.remember = value,
+            Message::RememberToggled(value) => {
+                self.remember = value;
+                if self.stage == Stage::Creds {
+                    return Outcome::Command(Command::QrRemember(value));
+                }
+            }
             Message::GuardCodeChanged(value) => {
                 self.code = value
                     .chars()
@@ -184,6 +185,9 @@ impl State {
                     self.error_field = Some(Field::Pass);
                 } else {
                     self.user = user;
+                    // A password sign-in replaces the QR sign-in.
+                    self.qr_url = None;
+                    self.qr_failed = None;
                     // Show the connecting checklist while the backend checks
                     // the account with Steam; the backend answers with the
                     // Steam Guard prompt, a failure or the signed-in account.
@@ -210,19 +214,17 @@ impl State {
                     return Outcome::Command(Command::SubmitGuard { code: self.code.clone() });
                 }
             }
-            Message::GuardBack => {
-                self.set_stage(Stage::Creds);
-                return Outcome::Command(Command::CancelLogin);
-            }
-            Message::SwitchToQr => {
+            Message::QrRefresh => {
                 self.qr_url = None;
-                self.qr_image = None;
-                self.set_stage(Stage::Qr);
-                return Outcome::Command(Command::LoginWithQr);
+                self.qr_failed = None;
+                return Outcome::Command(Command::LoginQr { remember: self.remember });
             }
-            Message::QrBack => {
+            Message::GuardBack => {
+                self.qr_url = None;
+                self.qr_failed = None;
                 self.set_stage(Stage::Creds);
-                return Outcome::Command(Command::CancelLogin);
+                // Show a fresh QR code beside the form again.
+                return Outcome::Command(Command::LoginQr { remember: self.remember });
             }
         }
         Outcome::None
@@ -234,9 +236,11 @@ impl State {
     /// driven by it; steps that arrive while the form is still visible are
     /// the real work happening before the next prompt.
     pub fn on_step(&mut self, step: LoginStep) {
-        if self.stage == Stage::Qr && step == LoginStep::LoadingLibrary {
-            // The phone approved the sign-in: swap the QR code for the same
-            // connecting checklist the credentials flow ends on.
+        if self.stage == Stage::Creds && self.qr_url.is_some() && step == LoginStep::LoadingLibrary {
+            // The phone approved the sign-in: swap the form and the QR code
+            // for the same connecting checklist that the password flow ends on.
+            self.qr_url = None;
+            self.qr_failed = None;
             self.begin_connect(2);
             return;
         }
@@ -256,20 +260,6 @@ impl State {
         }
     }
 
-    /// A QR code (or a replacement for one Steam rotated before it was
-    /// scanned) to show on the QR stage.
-    pub fn on_qr_code(&mut self, url: String) {
-        if self.stage != Stage::Qr {
-            // Stale event from an attempt the user has since left or
-            // cancelled.
-            return;
-        }
-        if self.qr_url.as_deref() != Some(url.as_str()) {
-            self.qr_image = crate::qr::render(&url);
-            self.qr_url = Some(url);
-        }
-    }
-
     /// The backend found a saved session and signs in with its token:
     /// show the connecting checklist straight away.
     pub fn on_resuming(&mut self) {
@@ -283,11 +273,30 @@ impl State {
         self.set_stage(Stage::Guard);
     }
 
+    /// The backend started a QR sign-in and sent the link for the code.
+    pub fn on_qr(&mut self, url: String) {
+        if self.stage == Stage::Creds {
+            self.qr_url = Some(url);
+            self.qr_failed = None;
+        }
+    }
+
+    /// The QR sign-in stopped: the code expired or Steam did not answer.
+    /// The form stays usable; the QR panel shows the message and a refresh.
+    pub fn on_qr_failed(&mut self, message: String) {
+        if self.stage == Stage::Creds {
+            self.qr_url = None;
+            self.qr_failed = Some(message);
+        }
+    }
+
     /// Signing in finished. Clears the secrets and leaves the checklist on
     /// "all done", so it stays visible while the screen fades out.
     pub fn on_logged_in(&mut self) -> Outcome {
         self.password.clear();
         self.code.clear();
+        self.qr_url = None;
+        self.qr_failed = None;
         if let Some(connect) = &mut self.connect {
             connect.active = connect.steps.len();
         }
@@ -296,9 +305,13 @@ impl State {
 
     /// Signing in failed; `message` is already a friendly text from the
     /// backend. Wrong credentials go back to the form, a wrong Guard code
-    /// back to the code form; other kinds leave the form visible too.
-    pub fn on_failed(&mut self, kind: LoginErrorKind, message: String) {
+    /// back to the code form; other kinds leave the form visible too. When
+    /// the form comes back, the QR code beside it is made again.
+    pub fn on_failed(&mut self, kind: LoginErrorKind, message: String) -> Outcome {
         self.connect = None;
+        self.qr_url = None;
+        self.qr_failed = None;
+        let was_showing = self.stage != Stage::Creds;
         match kind {
             LoginErrorKind::GuardCode => {
                 if self.stage != Stage::Guard {
@@ -320,11 +333,18 @@ impl State {
                 };
             }
         }
+        if was_showing && self.stage == Stage::Creds {
+            Outcome::Command(Command::LoginQr { remember: self.remember })
+        } else {
+            Outcome::None
+        }
     }
 
     /// True while the connecting flow runs or a stage is still sliding in.
     pub fn is_animating(&self, now: Instant) -> bool {
-        self.stage == Stage::Connecting || now.saturating_duration_since(self.stage_started) < STAGE
+        self.stage == Stage::Connecting
+            || (self.stage == Stage::Creds && self.qr_url.is_none() && self.qr_failed.is_none())
+            || now.saturating_duration_since(self.stage_started) < STAGE
     }
 
     pub fn view(&self, tokens: Tokens) -> Element<'_, Message> {
@@ -345,7 +365,6 @@ impl State {
         let body: Element<'_, Message> = match self.stage {
             Stage::Creds => self.creds_view(tokens),
             Stage::Guard => self.guard_view(tokens),
-            Stage::Qr => self.qr_view(tokens),
             Stage::Connecting => self.connecting_view(tokens),
         };
 
@@ -381,7 +400,7 @@ impl State {
         .align_y(Alignment::Center);
 
         let card = container(column![brand, body].spacing(22))
-            .width(Length::Fixed(400.0))
+            .width(Length::Fixed(800.0))
             .padding(theme::padding4(30.0, 28.0, 26.0, 28.0))
             .style(theme::surface::login_card);
 
@@ -466,104 +485,159 @@ impl State {
         .style(theme::button_style::filled(tokens));
         items.push(submit.into());
 
-        let qr_link = AnimatedButton::new(
+        let form = column(items).spacing(14).width(Length::Fill);
+
+        // Thin rule between the form and the QR code, like the real Steam
+        // sign-in window: one screen, both ways to sign in.
+        let divider = container(theme::space(Length::Fixed(1.0), Length::Fill))
+            .height(Length::Fill)
+            .style(|_t: &Theme| container::Style {
+                background: Some(iced::Background::Color(theme::OUTLINE_VARIANT)),
+                ..container::Style::default()
+            });
+
+        row![form, divider, self.qr_panel(tokens)]
+            .spacing(24)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// The QR sign-in beside the password form, like the real Steam app:
+    /// scan the code with the phone, or type the account name and password.
+    /// When the code expires the panel shows a small Refresh button.
+    fn qr_panel(&self, tokens: Tokens) -> Element<'_, Message> {
+        let heading = container(
             row![
                 icon(icons::QR, 16.0, move |_t| tokens.primary()),
-                text("Sign in with QR code").size(13),
+                text("Or sign in with QR code")
+                    .size(14)
+                    .font(iced::Font {
+                        weight: iced::font::Weight::Medium,
+                        ..iced::Font::DEFAULT
+                    }),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
-        .clip_radius(theme::PILL)
-        .on_press(Message::SwitchToQr)
-        .style(theme::button_style::text(tokens));
-        items.push(container(qr_link).width(Length::Fill).align_x(Alignment::Center).into());
+        .align_x(Alignment::Center);
 
-        column(items).spacing(14).width(Length::Fill).into()
+        let hint = text("Open the Steam mobile app on your phone and scan the code.")
+            .size(12)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) });
+
+        let code_size = 190.0;
+        let body: Element<'_, Message> = if let Some(message) = &self.qr_failed {
+            Self::qr_retry_box(message, tokens)
+        } else if let Some(url) = &self.qr_url {
+            match QrCodeView::new(url, code_size) {
+                Some(code) => container(
+                    container(code.view::<Message>(code_size))
+                        .padding(10)
+                        .style(|_t: &Theme| container::Style {
+                            background: Some(iced::Background::Color(Color::WHITE)),
+                            border: iced::Border {
+                                radius: 20.0.into(),
+                                ..iced::Border::default()
+                            },
+                            ..container::Style::default()
+                        }),
+                )
+                .width(Length::Fixed(210.0))
+                .height(Length::Fixed(210.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into(),
+                None => Self::qr_retry_box("Could not draw the QR code. Press Refresh to try again.", tokens),
+            }
+        } else {
+            container(
+                Spinner::new(32.0, tokens.primary())
+                    .track_visible(false)
+                    .thickness(3.2)
+                    .view(),
+            )
+            .width(Length::Fixed(210.0))
+            .height(Length::Fixed(210.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(qr_box_style)
+            .into()
+        };
+
+        let mut items: Vec<Element<'_, Message>> = vec![heading.into(), hint.into(), body];
+        if self.qr_url.is_some() {
+            items.push(
+                container(
+                    row![
+                        Spinner::new(14.0, tokens.primary())
+                            .track_visible(false)
+                            .thickness(2.0)
+                            .view(),
+                        text("Waiting until you approve the sign-in in the Steam app…")
+                            .size(11)
+                            .width(Length::Fill)
+                            .style(|t: &Theme| iced::widget::text::Style {
+                                color: Some(theme::color::muted(t))
+                            }),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+            );
+        }
+
+        container(column(items).spacing(12).width(Length::Fill))
+            .width(Length::Fixed(232.0))
+            .into()
     }
 
-    fn qr_view(&self, tokens: Tokens) -> Element<'_, Message> {
-        let back = AnimatedButton::new(
+    /// The QR panel box shown when there is no code to scan: the message and
+    /// a small Refresh button that asks the backend for a new code.
+    fn qr_retry_box<'a>(message: &str, tokens: Tokens) -> Element<'a, Message> {
+        let refresh = AnimatedButton::new(
             row![
-                icon(icons::BACK, 17.0, move |_t| tokens.primary()),
-                text("Back").size(13),
+                icon(icons::SYNC, 15.0, move |_t| tokens.on_secondary_container()),
+                text("Refresh")
+                    .size(13)
+                    .font(iced::Font {
+                        weight: iced::font::Weight::Medium,
+                        ..iced::Font::DEFAULT
+                    }),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+        .padding(theme::padding4(8.0, 14.0, 8.0, 14.0))
         .clip_radius(theme::PILL)
-        .on_press(Message::QrBack)
-        .style(theme::button_style::text(tokens));
+        .on_press(Message::QrRefresh)
+        .style(theme::button_style::tonal(tokens));
 
-        let code_box: Element<'_, Message> = if let Some(handle) = &self.qr_image {
-            container(
-                image(handle.clone())
-                    .width(Length::Fixed(220.0))
-                    .height(Length::Fixed(220.0))
-                    .content_fit(ContentFit::Contain),
-            )
-            .padding(14)
-            .style(|_t: &Theme| container::Style {
-                background: Some(iced::Background::Color(iced::Color::WHITE)),
-                border: iced::Border { radius: 16.0.into(), ..iced::Border::default() },
-                ..container::Style::default()
-            })
-            .into()
-        } else {
-            container(
-                Spinner::new(36.0, tokens.primary())
-                    .track_visible(false)
-                    .thickness(3.4)
-                    .at(theme::now_secs())
-                    .view(),
-            )
-            .width(Length::Fixed(248.0))
-            .height(Length::Fixed(248.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(|_t: &Theme| container::Style {
-                background: Some(iced::Background::Color(theme::SURFACE_HIGH)),
-                border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 16.0.into() },
-                ..container::Style::default()
-            })
-            .into()
-        };
-
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
-        items.push(container(back).width(Length::Fill).align_x(Alignment::Start).into());
-        items.push(
-            text("Scan with the Steam app")
-                .size(24)
-                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .into(),
-        );
-        items.push(
-            text("Open Steam on your phone, tap the camera icon and scan this code to sign in.")
-                .size(13)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .into(),
-        );
-        if let Some(err) = &self.error {
-            items.push(error_banner(err, tokens));
-        }
-        items.push(container(code_box).width(Length::Fill).align_x(Alignment::Center).into());
-        items.push(
-            text("Waiting for approval…")
-                .size(12)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .into(),
-        );
-
-        column(items).spacing(14).width(Length::Fill).into()
+        container(
+            column![
+                icon(icons::QR, 34.0, |_t| theme::OUTLINE),
+                text(message.to_string())
+                    .size(12)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                refresh,
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fixed(210.0))
+        .height(Length::Fixed(210.0))
+        .padding(14)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(qr_box_style)
+        .into()
     }
 
     fn guard_view(&self, tokens: Tokens) -> Element<'_, Message> {
@@ -705,6 +779,15 @@ impl State {
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .into()
+    }
+}
+
+/// Soft background of the QR panel box (loading and expired states).
+fn qr_box_style(_t: &Theme) -> container::Style {
+    container::Style {
+        background: Some(iced::Background::Color(theme::SURFACE_LOW)),
+        border: iced::Border { radius: 20.0.into(), ..iced::Border::default() },
+        ..container::Style::default()
     }
 }
 

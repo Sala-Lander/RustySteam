@@ -4,6 +4,7 @@ pub mod flow;
 pub mod game_tile;
 pub mod m3button;
 pub mod motion;
+pub mod qr;
 pub mod spinner;
 pub mod switch;
 pub mod title_bar;

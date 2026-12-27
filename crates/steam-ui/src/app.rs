@@ -479,7 +479,7 @@ impl App {
             }
             Message::TitleBar(msg) => self.handle_title_bar(msg),
             Message::NavSelected(dest) => {
-                if self.screen == ScreenKind::Main {
+                if self.screen == ScreenKind::Main && self.nav != dest {
                     self.go_nav(dest);
                 }
                 Task::none()
@@ -648,6 +648,9 @@ impl App {
         self.login = Some(Box::new(login::State::new()));
         self.screen = ScreenKind::Login;
         self.booted = true;
+        // The form and the QR code share the screen: ask for the QR code at
+        // once. A saved session still signs in first (the backend knows).
+        self.backend.send(Command::LoginQr { remember: self.remember_me });
     }
 
     fn on_frame(&mut self) {
@@ -865,10 +868,19 @@ impl App {
                     }
                 }
             }
-            backend::Event::LoginQrCode { url } => {
+            backend::Event::LoginQr { url } => {
                 if self.screen == ScreenKind::Login {
                     if let Some(state) = self.login.as_mut() {
-                        state.on_qr_code(url);
+                        state.on_qr(url);
+                    }
+                }
+            }
+            backend::Event::LoginQrFailed { message } => {
+                // The QR panel shows the message and a Refresh button; the
+                // password form stays as the user left it.
+                if self.screen == ScreenKind::Login {
+                    if let Some(state) = self.login.as_mut() {
+                        state.on_qr_failed(message);
                     }
                 }
             }
@@ -885,7 +897,11 @@ impl App {
             backend::Event::LoginFailed { kind, message } => {
                 if self.screen == ScreenKind::Login {
                     if let Some(state) = self.login.as_mut() {
-                        state.on_failed(kind, message.clone());
+                        // When the form comes back, the QR code beside it is
+                        // made again (a password try replaced the QR sign-in).
+                        if let login::Outcome::Command(command) = state.on_failed(kind, message.clone()) {
+                            self.backend.send(command);
+                        }
                     }
                     // A wrong password or code is shown at the field itself;
                     // everything else (no connection, timeout, ...) also gets
@@ -973,8 +989,12 @@ impl App {
                     None => self.show_snack(format!("{name} is unblocked"), None),
                 }
             }
-            backend::Event::GroupFailed { group_id: _, message } => self.show_snack(message, None),
-            backend::Event::Notifications(list) => self.notifications = list,
+            backend::Event::GroupFailed { group_id: _, message } => {
+                self.show_snack(message, None);
+            }
+            backend::Event::Notifications(list) => {
+                self.notifications = list;
+            }
             backend::Event::Screenshots { app_id, items } => self.screenshots.apply(app_id, items),
             backend::Event::ChatFailed { friend_id, message } => {
                 let name = self
@@ -1148,6 +1168,8 @@ impl App {
         self.login = Some(Box::new(login::State::for_sign_out(persona)));
         self.screen = ScreenKind::Login;
         self.transition = Some(Transition { started: Instant::now() });
+        // Show a QR code beside the form again.
+        self.backend.send(Command::LoginQr { remember: false });
     }
 
     // -- library / downloads / settings -----------------------------------
@@ -1492,7 +1514,9 @@ impl App {
                 self.close_profile();
                 self.open_dialog(DialogKind::SignOut);
             }
-            settings::Message::AccentChanged(accent) => self.accent = accent,
+            settings::Message::AccentChanged(accent) => {
+                self.accent = accent;
+            }
             settings::Message::SpeedLimitChanged(limit) => {
                 self.speed_limit = limit;
                 self.backend.send(Command::SetSpeedLimit(limit));
@@ -1611,7 +1635,9 @@ impl App {
                     self.backend.send(command);
                 }
             }
-            store::Message::Back => self.store.back(),
+            store::Message::Back => {
+                self.store.back();
+            }
             store::Message::WishlistToggle(id) => {
                 if let Some(command) = self.store.toggle_wishlist(id) {
                     self.backend.send(command);
@@ -1675,7 +1701,9 @@ impl App {
                     self.backend.send(extra);
                 }
             }
-            workshop::Message::Back => self.workshop.back(),
+            workshop::Message::Back => {
+                self.workshop.back();
+            }
             workshop::Message::GallerySelect(index) => self.workshop.select_gallery(index),
             workshop::Message::Refresh => {
                 for extra in self.workshop.refresh() {

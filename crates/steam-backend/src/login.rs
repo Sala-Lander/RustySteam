@@ -11,9 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use steam_auth::{
-    AuthError, AuthSession, GuardKind as AuthGuardKind, LoginTokens, PasswordEncryptError, QrPoll,
-};
+use steam_auth::{AuthError, AuthSession, GuardKind as AuthGuardKind, LoginTokens, PasswordEncryptError};
 use steam_cm::{CmConnection, ServiceMethodError};
 use steam_session::{LogOnError, LogOnParams, LoggedOnSession};
 use tokio::sync::mpsc;
@@ -30,9 +28,8 @@ const DEVICE_NAME: &str = "RustySteam";
 /// five seconds between tries).
 const POLL_ATTEMPTS: u32 = 30;
 
-/// QR sign-in waits on the user to find their phone, open the Steam app and
-/// approve the login, so it gets a much longer budget than the credentials
-/// flow's typed-code confirmation.
+/// QR sign-in waits on the user to find a phone and approve the sign-in, so
+/// it gets a longer budget than a typed-code confirmation.
 const QR_POLL_ATTEMPTS: u32 = 120;
 
 /// Time limit for one call that must answer (start and logon).
@@ -51,7 +48,7 @@ const EXPIRED: &str = "The sign-in has expired. Try again.";
 const REJECTED: &str = "Steam refused the sign-in. Try again.";
 const FAILED: &str = "Sign-in failed. Try again.";
 const SAVED_EXPIRED: &str = "Your saved session is no longer valid. Sign in again with your password.";
-const QR_EXPIRED: &str = "The QR code has expired. Scan the new one with your phone.";
+const QR_EXPIRED: &str = "The QR code has expired. Press Refresh for a new code.";
 
 pub type LoginFuture = Pin<Box<dyn Future<Output = LoginEnd> + Send>>;
 
@@ -154,12 +151,9 @@ pub fn begin_login(
     })
 }
 
-/// Start signing in by showing a QR code to scan with the Steam mobile app.
-/// Emits `Event::LoginQrCode` with the URL to encode as soon as the session
-/// starts, and again whenever Steam rotates the code before it gets scanned
-/// (the caller must redraw it each time). Unlike the credentials flow there
-/// is no Steam Guard prompt to wait for - approving on the phone is the
-/// confirmation - so this polls straight through to `log_on`.
+/// Start signing in with a QR code. The backend sends `Event::LoginQr`
+/// with the link for the QR code, then polls until the user approves the
+/// sign-in in the Steam mobile app and the app can log on.
 pub fn begin_qr_login(connection: CmConnection, events: mpsc::Sender<Event>) -> LoginFuture {
     Box::pin(async move {
         emit(&events, Event::LoginStep(LoginStep::CheckingAccount)).await;
@@ -169,9 +163,9 @@ pub fn begin_qr_login(connection: CmConnection, events: mpsc::Sender<Event>) -> 
             steam_auth::begin_auth_session_via_qr(&mut connection, DEVICE_NAME),
         )
         .await;
-        let mut session = match result {
-            Ok(Ok(session)) => session,
-            Ok(Err(error)) => return begin_qr_failed(&error, connection),
+        let mut auth = match result {
+            Ok(Ok(auth)) => auth,
+            Ok(Err(error)) => return begin_failed(&error, "", connection),
             Err(_) => {
                 return LoginEnd::Failed {
                     connection: None,
@@ -180,45 +174,32 @@ pub fn begin_qr_login(connection: CmConnection, events: mpsc::Sender<Event>) -> 
                 }
             }
         };
-
-        emit(&events, Event::LoginQrCode { url: session.challenge_url.clone() }).await;
-        // There is no typed-code step here; "checking guard" doubles as
-        // "waiting for the phone to approve it" for the connecting checklist.
+        let Some(url) = auth.qr_challenge_url().map(str::to_string) else {
+            return LoginEnd::Failed {
+                connection: Some(connection),
+                kind: LoginErrorKind::Other,
+                message: FAILED.to_string(),
+            };
+        };
+        emit(&events, Event::LoginQr { url }).await;
         emit(&events, Event::LoginStep(LoginStep::CheckingGuard)).await;
-
-        for _ in 0..QR_POLL_ATTEMPTS {
-            tokio::time::sleep(session.poll_interval()).await;
-            let poll = tokio::time::timeout(
-                CALL_TIMEOUT,
-                steam_auth::poll_qr_session(&mut connection, &mut session),
-            )
-            .await;
-            match poll {
-                Ok(Ok(QrPoll::Pending { challenge_url_changed })) => {
-                    if challenge_url_changed {
-                        emit(&events, Event::LoginQrCode { url: session.challenge_url.clone() }).await;
-                    }
-                }
-                Ok(Ok(QrPoll::Done(tokens))) => {
-                    // The QR response never carries a steamid; `log_on` falls
-                    // back to the one its own logon response reports.
-                    return log_on(connection, 0, tokens, "Steam account".to_string(), events).await;
-                }
-                Ok(Err(error)) => return qr_poll_failed(&error, connection),
-                Err(_) => {
-                    return LoginEnd::Failed {
-                        connection: None,
-                        kind: LoginErrorKind::Timeout,
-                        message: TIMED_OUT.to_string(),
-                    }
-                }
+        // Steam may rotate the QR link while it waits for the phone. Send
+        // every new link to the screen, so the QR code stays valid.
+        let qr_events = events.clone();
+        let polled = steam_auth::poll_qr_until_tokens(&mut connection, &mut auth, QR_POLL_ATTEMPTS, |url| {
+            let _ = qr_events.try_send(Event::LoginQr { url: url.to_string() });
+        })
+        .await;
+        match polled {
+            Ok(tokens) => {
+                // Steam does not send the SteamID with the tokens of a QR
+                // sign-in. Read it from the access token when it is there;
+                // with 0, `log_on` uses the SteamID from its logon answer.
+                auth.steamid = steam_auth::steam_id_from_access_token(&tokens.access_token).unwrap_or(0);
+                let account = tokens.account_name.clone().unwrap_or_default();
+                log_on(connection, auth, tokens, account, events).await
             }
-        }
-
-        LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Timeout,
-            message: NOT_CONFIRMED.to_string(),
+            Err(error) => qr_poll_failed(error, connection),
         }
     })
 }
@@ -239,7 +220,7 @@ pub fn submit_code(
             return code_failed(error, connection, auth, code_kind, account);
         }
         match steam_auth::poll_until_tokens(&mut connection, &auth, POLL_ATTEMPTS).await {
-            Ok(tokens) => log_on(connection, auth.steamid, tokens, account, events).await,
+            Ok(tokens) => log_on(connection, auth, tokens, account, events).await,
             Err(error) => code_poll_failed(error, connection, auth, code_kind, account),
         }
     })
@@ -255,21 +236,16 @@ async fn confirm_and_log_on(
 ) -> LoginEnd {
     emit(&events, Event::LoginStep(LoginStep::CheckingGuard)).await;
     match steam_auth::poll_until_tokens(&mut connection, &auth, POLL_ATTEMPTS).await {
-        Ok(tokens) => log_on(connection, auth.steamid, tokens, account, events).await,
+        Ok(tokens) => log_on(connection, auth, tokens, account, events).await,
         Err(error) => confirm_poll_failed(error, connection),
     }
 }
 
 /// Send the real `CMsgClientLogon` with the refresh token and hand back the
 /// signed-on session.
-///
-/// `auth_steam_id` is the steamid the auth session already knew (the
-/// credentials flow gets one from `BeginAuthSessionViaCredentials`); the QR
-/// flow never learns one until `log_on` itself answers, so it passes `0`
-/// here and relies on the fallback below.
 async fn log_on(
     connection: CmConnection,
-    auth_steam_id: u64,
+    auth: AuthSession,
     tokens: LoginTokens,
     fallback_account: String,
     events: mpsc::Sender<Event>,
@@ -280,6 +256,7 @@ async fn log_on(
         .filter(|name| !name.is_empty())
         .unwrap_or(fallback_account);
     emit(&events, Event::LoginStep(LoginStep::LoadingLibrary)).await;
+    let auth_steam_id = auth.steamid;
     let params = LogOnParams {
         account_name: &account_name,
         refresh_token: &tokens.refresh_token,
@@ -492,75 +469,6 @@ fn begin_failed(error: &AuthError, account: &str, connection: CmConnection) -> L
     }
 }
 
-fn begin_qr_failed(error: &AuthError, connection: CmConnection) -> LoginEnd {
-    match eresult_of(error) {
-        Some(84) => LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Other,
-            message: TOO_MANY_ATTEMPTS.to_string(),
-        },
-        Some(3 | 13 | 20) => LoginEnd::Failed {
-            connection: None,
-            kind: LoginErrorKind::Network,
-            message: OFFLINE_MESSAGE.to_string(),
-        },
-        Some(_) => LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Other,
-            message: FAILED.to_string(),
-        },
-        None => match error {
-            AuthError::TimedOut => LoginEnd::Failed {
-                connection: None,
-                kind: LoginErrorKind::Timeout,
-                message: TIMED_OUT.to_string(),
-            },
-            _ => LoginEnd::Failed {
-                connection: None,
-                kind: LoginErrorKind::Network,
-                message: OFFLINE_MESSAGE.to_string(),
-            },
-        },
-    }
-}
-
-fn qr_poll_failed(error: &AuthError, connection: CmConnection) -> LoginEnd {
-    if let AuthError::TimedOut = error {
-        return LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Timeout,
-            message: NOT_CONFIRMED.to_string(),
-        };
-    }
-    match eresult_of(error) {
-        Some(5 | 27 | 65) => LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Expired,
-            message: QR_EXPIRED.to_string(),
-        },
-        Some(84) => LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Other,
-            message: TOO_MANY_ATTEMPTS.to_string(),
-        },
-        Some(3 | 13 | 20) => LoginEnd::Failed {
-            connection: None,
-            kind: LoginErrorKind::Network,
-            message: OFFLINE_MESSAGE.to_string(),
-        },
-        Some(_) => LoginEnd::Failed {
-            connection: Some(connection),
-            kind: LoginErrorKind::Other,
-            message: FAILED.to_string(),
-        },
-        None => LoginEnd::Failed {
-            connection: None,
-            kind: LoginErrorKind::Network,
-            message: OFFLINE_MESSAGE.to_string(),
-        },
-    }
-}
-
 fn code_failed(
     error: AuthError,
     connection: CmConnection,
@@ -669,6 +577,45 @@ fn confirm_poll_failed(error: AuthError, connection: CmConnection) -> LoginEnd {
             connection: Some(connection),
             kind: LoginErrorKind::Expired,
             message: EXPIRED.to_string(),
+        },
+        Some(84) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+    }
+}
+
+/// A QR poll or its time budget failed. An expired or cancelled QR session
+/// gets its own text, because starting again is the only fix.
+fn qr_poll_failed(error: AuthError, connection: CmConnection) -> LoginEnd {
+    if let AuthError::TimedOut = error {
+        return LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Timeout,
+            message: NOT_CONFIRMED.to_string(),
+        };
+    }
+    match eresult_of(&error) {
+        Some(5 | 27 | 65) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Expired,
+            message: QR_EXPIRED.to_string(),
         },
         Some(84) => LoginEnd::Failed {
             connection: Some(connection),

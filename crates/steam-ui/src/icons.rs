@@ -140,6 +140,15 @@ svg_icon!(
        <path d="M15.2 15.2L20 20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#
 );
 svg_icon!(PLAY, r#"<path d="M7 4.5v15l13-7.5z"/>"#);
+svg_icon!(PLUS, r#"<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#);
+svg_icon!(
+    USERS,
+    r#"<circle cx="9" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 19c.6-3 2.8-4.6 5.5-4.6s4.9 1.6 5.5 4.6M16 5.4a3 3 0 0 1 0 5.6M17.2 14.6c1.8.5 2.9 1.9 3.3 4.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#
+);
+svg_icon!(
+    QR,
+    r#"<rect x="4" y="4" width="6" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="4" width="6" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="4" y="14" width="6" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z" fill="currentColor"/>"#
+);
 svg_icon!(
     CHECK,
     r#"<path d="M4.5 12.5l5 5 10-11" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -189,19 +198,6 @@ svg_icon!(
     SHIELD,
     r#"<path d="M12 3l7.5 3v5.6c0 4.5-3.1 7.9-7.5 9.9-4.4-2-7.5-5.4-7.5-9.9V6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
        <path d="M8.8 12l2.3 2.3 4.2-4.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
-);
-svg_icon!(
-    QR,
-    r#"<rect x="3.2" y="3.2" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.9"/>
-       <rect x="14.2" y="3.2" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.9"/>
-       <rect x="3.2" y="14.2" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.9"/>
-       <rect x="5.9" y="5.9" width="1.2" height="1.2" rx="0.3"/>
-       <rect x="16.9" y="5.9" width="1.2" height="1.2" rx="0.3"/>
-       <rect x="5.9" y="16.9" width="1.2" height="1.2" rx="0.3"/>
-       <rect x="14.2" y="14.2" width="2.9" height="2.9" rx="0.8"/>
-       <rect x="18.6" y="14.2" width="2.2" height="2.2" rx="0.6"/>
-       <rect x="14.2" y="18.6" width="2.2" height="2.2" rx="0.6"/>
-       <rect x="18.1" y="18.1" width="2.7" height="2.7" rx="0.7"/>"#
 );
 svg_icon!(
     TRASH,

@@ -12,9 +12,6 @@
 //!   Guard code (or waits for approval in the Steam app / by e-mail), polls
 //!   for the tokens and `steam-session` sends the real logon. The refresh
 //!   token stays in memory only, for as long as the app runs;
-//! * [`Command::LoginWithQr`] is the same idea without a password: a QR code
-//!   is shown ([`Event::LoginQrCode`]) and approving it in the Steam app
-//!   finishes the sign-in the same way;
 //! * after signing in the library comes from Steam (`Player.GetOwnedGames`),
 //!   installed games come from the manifests on disk, and cover/hero art is
 //!   downloaded into a local cache;
@@ -634,10 +631,12 @@ struct Actor {
     login_remember: bool,
     /// Whether the running sign-in uses a saved session token.
     login_is_auto: bool,
+    /// Whether the running sign-in is the QR sign-in.
+    login_is_qr: bool,
     /// A sign-in that arrived while the connection attempt was still running.
     pending_login: Option<(String, String, bool)>,
     /// A QR sign-in that arrived while the connection attempt was still running.
-    pending_qr_login: bool,
+    pending_qr: Option<bool>,
     /// The running sign-in flow, if any.
     login: Option<LoginFuture>,
     /// Steam asked for a typed code for this sign-in.
@@ -805,8 +804,9 @@ impl Actor {
             saved: None,
             login_remember: false,
             login_is_auto: false,
+            login_is_qr: false,
             pending_login: None,
-            pending_qr_login: false,
+            pending_qr: None,
             login: None,
             await_code: None,
             account: None,
@@ -1725,8 +1725,13 @@ impl Actor {
                     }
                 } else if let Some((account, password, remember)) = self.pending_login.take() {
                     self.begin_login(account, password, remember);
-                } else if std::mem::take(&mut self.pending_qr_login) {
-                    self.begin_qr_login();
+                } else if self.saved.is_some() {
+                    // A saved session signs in first; a QR code that was asked
+                    // for at startup is not needed.
+                    self.pending_qr = None;
+                    self.start_resume().await;
+                } else if let Some(remember) = self.pending_qr.take() {
+                    self.begin_qr_login(remember);
                 } else {
                     self.start_resume().await;
                 }
@@ -1734,9 +1739,15 @@ impl Actor {
             None => {
                 self.connection_state = ConnectionState::Offline;
                 self.emit(Event::Connection(ConnectionState::Offline)).await;
-                if self.pending_login.take().is_some() || std::mem::take(&mut self.pending_qr_login) {
+                if self.pending_login.take().is_some() {
                     self.emit(Event::LoginFailed {
                         kind: LoginErrorKind::Network,
+                        message: OFFLINE_MESSAGE.to_string(),
+                    })
+                    .await;
+                } else if self.pending_qr.take().is_some() {
+                    // The QR panel shows the message and a Refresh button.
+                    self.emit(Event::LoginQrFailed {
                         message: OFFLINE_MESSAGE.to_string(),
                     })
                     .await;
@@ -1750,7 +1761,8 @@ impl Actor {
     async fn on_command(&mut self, command: Command) {
         match command {
             Command::Login { account, password, remember } => self.on_login(account, password, remember).await,
-            Command::LoginWithQr => self.on_login_qr().await,
+            Command::LoginQr { remember } => self.on_login_qr(remember).await,
+            Command::QrRemember(remember) => self.on_qr_remember(remember),
             Command::SubmitGuard { code } => self.on_submit_guard(code).await,
             Command::CancelLogin => self.on_cancel_login().await,
             Command::SignOut => self.on_sign_out().await,
@@ -2143,9 +2155,20 @@ impl Actor {
     // -- sign-in (steam-auth + steam-session) -------------------------------
 
     async fn on_login(&mut self, account: String, password: String, remember: bool) {
-        // Already signed in, or a sign-in is still running: nothing to do.
-        if self.session.is_some() || self.login.is_some() || self.await_code.is_some() {
+        // Already signed in, or a password sign-in is still running: nothing
+        // to do.
+        if self.session.is_some() || self.await_code.is_some() {
             return;
+        }
+        if self.login.is_some() {
+            if !self.login_is_qr {
+                return;
+            }
+            // The form and the QR code share one screen: typing a password
+            // replaces the QR sign-in that is still waiting for a phone.
+            self.login = None;
+            self.login_is_qr = false;
+            self.pending_qr = None;
         }
         // A manual sign-in replaces any saved login that is still waiting.
         self.saved = None;
@@ -2179,25 +2202,38 @@ impl Actor {
         };
         self.login_remember = remember;
         self.login_is_auto = false;
+        self.login_is_qr = false;
         self.login = Some(login::begin_login(connection, account, password, self.events.clone()));
     }
 
-    /// Start a QR sign-in. "Remember session" is always on for it: there is
-    /// no password the user would have to retype, so there is nothing to
-    /// trade off by saving the token.
-    async fn on_login_qr(&mut self) {
-        if self.session.is_some() || self.login.is_some() || self.await_code.is_some() {
+    /// Start a QR sign-in. The Steam mobile app scans the code and approves
+    /// the sign-in; no password or Steam Guard code is typed.
+    async fn on_login_qr(&mut self, remember: bool) {
+        if self.session.is_some() {
             return;
         }
+        if self.login.is_some() {
+            if !self.login_is_qr {
+                // A password sign-in is still running; keep it.
+                return;
+            }
+            // Ask for a fresh QR code: drop the old QR sign-in (this closes
+            // its connection, so `begin_qr_login` opens a new one).
+            self.login = None;
+            self.login_is_qr = false;
+        }
+        // A QR code started from the Steam Guard prompt drops that prompt.
+        self.await_code = None;
+        self.pending_login = None;
+        // A manual sign-in replaces any saved login that is still waiting.
         self.saved = None;
         match self.connection_state {
-            ConnectionState::Online => self.begin_qr_login(),
+            ConnectionState::Online => self.begin_qr_login(remember),
             ConnectionState::Connecting => {
-                self.pending_qr_login = true;
+                self.pending_qr = Some(remember);
             }
             ConnectionState::Offline => {
-                self.emit(Event::LoginFailed {
-                    kind: LoginErrorKind::Network,
+                self.emit(Event::LoginQrFailed {
                     message: OFFLINE_MESSAGE.to_string(),
                 })
                 .await;
@@ -2206,15 +2242,27 @@ impl Actor {
         }
     }
 
-    fn begin_qr_login(&mut self) {
+    fn begin_qr_login(&mut self, remember: bool) {
         let Some(connection) = self.connection.take() else {
-            self.pending_qr_login = true;
+            self.pending_qr = Some(remember);
             self.start_connect();
             return;
         };
-        self.login_remember = true;
+        self.login_remember = remember;
         self.login_is_auto = false;
+        self.login_is_qr = true;
         self.login = Some(login::begin_qr_login(connection, self.events.clone()));
+    }
+
+    /// Keep "Remember session" in step with the switch while the QR code is
+    /// on screen and its sign-in is already running.
+    fn on_qr_remember(&mut self, remember: bool) {
+        if self.login_is_qr && self.login.is_some() {
+            self.login_remember = remember;
+        }
+        if let Some(pending) = self.pending_qr.as_mut() {
+            *pending = remember;
+        }
     }
 
     /// Sign in with the saved session token after the first connection is
@@ -2232,6 +2280,7 @@ impl Actor {
         };
         self.login_remember = true;
         self.login_is_auto = true;
+        self.login_is_qr = false;
         self.emit(Event::ResumingSession).await;
         self.login = Some(login::resume_login(
             connection,
@@ -2273,6 +2322,7 @@ impl Actor {
         let persona = self.account.as_ref().map(|account| account.persona_name.clone()).unwrap_or_default();
         self.silent_relogin = true;
         self.login_is_auto = false;
+        self.login_is_qr = false;
         self.login = Some(login::resume_login(connection, stored, persona, self.events.clone()));
     }
 
@@ -2317,7 +2367,7 @@ impl Actor {
 
     async fn on_cancel_login(&mut self) {
         self.pending_login = None;
-        self.pending_qr_login = false;
+        self.pending_qr = None;
         if self.login.take().is_some() && self.connection.is_none() && self.session.is_none() {
             // The running flow owned the connection; dropping it closed the
             // connection. Open a fresh one so the next sign-in is ready.
@@ -2333,6 +2383,8 @@ impl Actor {
 
     async fn on_login_end(&mut self, end: LoginEnd) {
         self.login = None;
+        let was_qr = self.login_is_qr;
+        self.login_is_qr = false;
         match end {
             LoginEnd::NeedCode {
                 connection,
@@ -2520,7 +2572,13 @@ impl Actor {
                     // retry works.
                     None => self.start_connect(),
                 }
-                self.emit(Event::LoginFailed { kind, message }).await;
+                if was_qr {
+                    // The QR panel shows this and offers a refresh button; the
+                    // password form stays as the user left it.
+                    self.emit(Event::LoginQrFailed { message }).await;
+                } else {
+                    self.emit(Event::LoginFailed { kind, message }).await;
+                }
             }
         }
     }
@@ -2767,7 +2825,7 @@ impl Actor {
 
     async fn on_sign_out(&mut self) {
         self.pending_login = None;
-        self.pending_qr_login = false;
+        self.pending_qr = None;
         // Dropping a running sign-in closes the connection it used.
         self.login = None;
         self.await_code = None;

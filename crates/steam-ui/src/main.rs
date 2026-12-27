@@ -18,7 +18,6 @@ mod data;
 mod icons;
 mod logging;
 mod motion;
-mod qr;
 mod screens;
 mod screenshots;
 mod theme;

@@ -9,11 +9,12 @@ pub enum Command {
     /// Start signing in with an account name and password. `remember` asks
     /// the backend to save the session token for the next launch.
     Login { account: String, password: String, remember: bool },
-    /// Start signing in by showing a QR code to scan with the Steam mobile
-    /// app, instead of typing an account name and password. The backend
-    /// answers with `Event::LoginQrCode` as soon as it has one to show, and
-    /// again whenever Steam rotates it before it is scanned.
-    LoginWithQr,
+    /// Start signing in with a QR code that the Steam mobile app scans, or
+    /// ask for a fresh code when the old one expired.
+    LoginQr { remember: bool },
+    /// Keep "Remember session" in step with the switch while the QR code is
+    /// on screen and its sign-in is already running.
+    QrRemember(bool),
     /// Send the Steam Guard code the user typed.
     SubmitGuard { code: String },
     /// Abandon the sign-in that is waiting for a Steam Guard code.
@@ -233,13 +234,14 @@ pub enum Event {
     Connection(ConnectionState),
     /// The sign-in flow reached another step.
     LoginStep(LoginStep),
-    /// A QR code to scan with the Steam mobile app, as a URL ready to encode
-    /// into a QR image. Sent once at the start of `Command::LoginWithQr` and
-    /// again whenever Steam rotates the code before it is scanned - the
-    /// login screen must redraw the image each time this arrives.
-    LoginQrCode { url: String },
     /// Steam wants a Steam Guard code or confirmation.
     Guard(GuardPrompt),
+    /// The link to draw as a QR code for a QR sign-in.
+    LoginQr { url: String },
+    /// The QR sign-in stopped (the code expired, or Steam did not answer).
+    /// The password form stays usable; the QR panel shows the message and a
+    /// refresh button.
+    LoginQrFailed { message: String },
     /// Signing in finished. `remember` says whether the session token was
     /// saved for the next launch.
     LoggedIn { account: Account, remember: bool },

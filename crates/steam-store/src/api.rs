@@ -809,10 +809,19 @@ pub async fn fetch_news(app_id: u32) -> Result<Vec<StoreNewsItem>, String> {
 
 // -- reviews --------------------------------------------------------------
 
+/// The current Steam Web API method for user reviews. The old
+/// `store.steampowered.com/appreviews/<appid>?json=1` route now redirects
+/// to the store home page, so it only returns HTML.
+const REVIEWS: &str = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/";
+
 #[derive(Debug, Deserialize)]
-struct RawReviews {
+struct RawReviewsEnvelope {
     #[serde(default)]
-    success: Option<i32>,
+    response: Option<RawReviewsResponse>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawReviewsResponse {
     #[serde(default)]
     query_summary: Option<RawSummary>,
     #[serde(default)]
@@ -834,6 +843,12 @@ struct RawSummary {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct RawReviewAuthor {
+    #[serde(default)]
+    playtime_forever: u32,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct RawReview {
     #[serde(default)]
     voted_up: bool,
@@ -842,7 +857,7 @@ struct RawReview {
     #[serde(default)]
     timestamp_created: u64,
     #[serde(default)]
-    playtime_forever: u32,
+    author: RawReviewAuthor,
     #[serde(default)]
     votes_up: u32,
     #[serde(default)]
@@ -850,11 +865,11 @@ struct RawReview {
 }
 
 pub fn parse_reviews(body: &str) -> Result<StoreReviews, String> {
-    let raw: RawReviews =
+    let envelope: RawReviewsEnvelope =
         serde_json::from_str(body).map_err(|_| "Steam sent unexpected reviews.".to_string())?;
-    if raw.success == Some(0) {
-        return Err("Steam did not return reviews for this game.".to_string());
-    }
+    let raw = envelope
+        .response
+        .ok_or_else(|| "Steam sent unexpected reviews.".to_string())?;
     if raw.query_summary.is_none() && raw.reviews.is_empty() {
         return Err("This game has no reviews yet.".to_string());
     }
@@ -870,7 +885,7 @@ pub fn parse_reviews(body: &str) -> Result<StoreReviews, String> {
         .into_iter()
         .map(|review| StoreReview {
             recommended: review.voted_up,
-            playtime_minutes: review.playtime_forever,
+            playtime_minutes: review.author.playtime_forever,
             text: clean_text(&review.review),
             timestamp: review.timestamp_created,
             votes_up: review.votes_up,
@@ -882,19 +897,21 @@ pub fn parse_reviews(body: &str) -> Result<StoreReviews, String> {
 
 /// Load the review score and the top 10 reviews of a game.
 pub async fn fetch_reviews(app_id: u32) -> Result<StoreReviews, String> {
-    let url = format!("{STORE}/appreviews/{app_id}");
-    let body = get_text(
-        &url,
-        &[
-            ("json", "1"),
-            ("num_per_page", "10"),
-            ("language", "english"),
-            ("filter", "all"),
-            ("review_type", "all"),
-            ("purchase_type", "all"),
-        ],
-    )
-    .await?;
+    // All filters go in one JSON object in `input_json`. The values are
+    // enums now: filter 0 = helpful, review_type 0 = all, purchase_type
+    // 1 = all purchases. `cursor = "*"` asks for the first page.
+    let input = serde_json::json!({
+        "appid": app_id,
+        "filter": 0,
+        "languages": ["english"],
+        "review_type": 0,
+        "purchase_type": 1,
+        "num_per_page": 10,
+        "cursor": "*",
+        "get_query_summary": true,
+    });
+    let input_text = input.to_string();
+    let body = get_text(REVIEWS, &[("input_json", input_text.as_str())]).await?;
     parse_reviews(&body)
 }
 
@@ -1019,10 +1036,13 @@ mod tests {
 
     #[test]
     fn parses_reviews() {
-        let body = r#"{"success":1,"query_summary":{"review_score":9,"review_score_desc":"Overwhelmingly Positive",
+        // Shape of IUserReviewsService/GetAppReviews: the answer is wrapped
+        // in `response` and playtime is inside `author` now.
+        let body = r#"{"response":{"query_summary":{"num_reviews":10,"review_score":9,"review_score_desc":"Overwhelmingly Positive",
             "total_positive":900,"total_negative":100,"total_reviews":1000},
             "reviews":[{"voted_up":true,"review":"[b]Great[/b] game","timestamp_created":1700000000,
-            "playtime_forever":120,"votes_up":5,"votes_down":1}]}"#;
+            "author":{"steamid":"76561198000000000","playtime_forever":120},"votes_up":5,"weighted_vote_score":0.5}],
+            "cursor":"abc","total_matching":1000}}"#;
         let reviews = parse_reviews(body).unwrap();
         let summary = reviews.summary.unwrap();
         assert_eq!(summary.score_desc, "Overwhelmingly Positive");
@@ -1030,5 +1050,15 @@ mod tests {
         assert_eq!(reviews.reviews[0].text, "Great game");
         assert!(reviews.reviews[0].recommended);
         assert_eq!(reviews.reviews[0].playtime_minutes, 120);
+        assert_eq!(reviews.reviews[0].votes_up, 5);
+        assert_eq!(reviews.reviews[0].votes_down, 0);
+    }
+
+    #[test]
+    fn reviews_without_summary_or_reviews_are_empty() {
+        let body = r#"{"response":{"cursor":"abc","total_matching":0}}"#;
+        assert_eq!(parse_reviews(body).unwrap_err(), "This game has no reviews yet.");
+        // The old store page HTML is not a valid answer.
+        assert_eq!(parse_reviews("<html></html>").unwrap_err(), "Steam sent unexpected reviews.");
     }
 }

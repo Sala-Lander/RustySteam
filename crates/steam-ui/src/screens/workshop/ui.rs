@@ -23,9 +23,8 @@ use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::spinner::Spinner;
 
 const HERO_HEIGHT: f32 = 196.0;
-const CARD_IMAGE_HEIGHT: f32 = 168.0;
 const SIDE_WIDTH: f32 = 360.0;
-const GAP: f32 = 16.0;
+const GAP: f32 = 24.0;
 
 // -- entry --------------------------------------------------------------------
 
@@ -90,20 +89,24 @@ fn page_header<'a>(
     _tokens: Tokens,
 ) -> Element<'a, Message> {
     let title_col = column![
-        text(title).size(28).font(medium()),
-        text(subtitle).size(13).style(text_color(theme::ON_SURFACE_VARIANT)),
+        text(title).size(32).font(medium()),
+        text(subtitle).size(14).style(text_color(theme::ON_SURFACE_VARIANT)),
     ]
     .spacing(2)
     .width(Length::Fill);
-    container(
+    let inner = container(
         row![title_col, row(actions).spacing(8).align_y(Alignment::Center)]
             .spacing(14)
             .align_y(Alignment::Center)
             .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding(theme::padding4(22.0, 34.0, 10.0, 28.0))
-    .into()
+    .max_width(1400.0)
+    .padding(theme::padding4(24.0, 36.0, 12.0, 36.0));
+    container(inner)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
 }
 
 fn scroll_body<'a>(body: Element<'a, Message>) -> Element<'a, Message> {
@@ -111,7 +114,7 @@ fn scroll_body<'a>(body: Element<'a, Message>) -> Element<'a, Message> {
         container(body)
             .width(Length::Fill)
             .max_width(1400.0)
-            .padding(theme::padding4(6.0, 34.0, 40.0, 28.0))
+            .padding(theme::padding4(6.0, 36.0, 40.0, 36.0))
             .align_x(Alignment::Center),
     )
     .width(Length::Fill)
@@ -357,7 +360,7 @@ fn featured_hero<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -
         Length::Fill,
         HERO_HEIGHT,
         tokens,
-        18.0,
+        24.0,
     ));
     layers.push(
         container(theme::space(Length::Fill, Length::Fixed(HERO_HEIGHT)))
@@ -366,7 +369,7 @@ fn featured_hero<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -
             .style(|_t: &Theme| container::Style {
                 background: Some(hero_scrim()),
                 border: Border {
-                    radius: 18.0.into(),
+                    radius: 24.0.into(),
                     ..Border::default()
                 },
                 ..container::Style::default()
@@ -377,7 +380,7 @@ fn featured_hero<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -
         text("FEATURED COLLECTION")
             .size(11)
             .font(medium())
-            .style(text_color(tokens.primary())),
+            .style(text_color(Color::WHITE)),
     )
     .padding([4, 10])
     .style(|_t: &Theme| container::Style {
@@ -409,7 +412,7 @@ fn featured_hero<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -
         column![
             label,
             text(item.title.clone())
-                .size(28)
+                .size(30)
                 .font(medium())
                 .style(text_color(Color::WHITE))
                 .width(Length::Fill),
@@ -423,8 +426,8 @@ fn featured_hero<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -
     )
     .width(Length::Fill)
     .height(Length::Fixed(HERO_HEIGHT))
-    .padding(theme::padding4(18.0, 26.0, 18.0, 26.0))
-    .align_y(Alignment::Center)
+    .padding(theme::padding4(22.0, 32.0, 22.0, 32.0))
+    .align_y(Alignment::Start)
     .align_x(Alignment::Start);
     layers.push(content.into());
     stack(layers)
@@ -567,14 +570,22 @@ fn columns_for(width: f32) -> usize {
     }
 }
 
+/// Height of a card preview: 16:9, like the concept.
+fn card_image_height(width: f32, cols: usize) -> f32 {
+    let cols = cols.max(1) as f32;
+    let cell = ((width - GAP * (cols - 1.0)) / cols).max(120.0);
+    (cell / 1.7778).round()
+}
+
 fn item_grid<'a>(state: &'a State, items: Vec<&'a WorkshopItem>, tokens: Tokens) -> Element<'a, Message> {
     responsive(move |size| {
         let cols = columns_for(size.width);
+        let image_height = card_image_height(size.width, cols);
         let mut rows_out: Vec<Element<'a, Message>> = Vec::new();
         for chunk in items.chunks(cols) {
             let mut cells: Vec<Element<'a, Message>> = chunk
                 .iter()
-                .map(|item| container(item_card(state, item, tokens)).width(Length::Fill).into())
+                .map(|item| container(item_card(state, item, tokens, image_height)).width(Length::Fill).into())
                 .collect();
             while cells.len() < cols {
                 cells.push(theme::space(Length::Fill, Length::Shrink).into());
@@ -596,11 +607,12 @@ fn item_grid<'a>(state: &'a State, items: Vec<&'a WorkshopItem>, tokens: Tokens)
 fn installed_grid<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
     responsive(move |size| {
         let cols = columns_for(size.width);
+        let image_height = card_image_height(size.width, cols);
         let mut rows_out: Vec<Element<'a, Message>> = Vec::new();
         for chunk in state.installed.chunks(cols) {
             let mut cells: Vec<Element<'a, Message>> = chunk
                 .iter()
-                .map(|entry| container(installed_card(state, entry, tokens)).width(Length::Fill).into())
+                .map(|entry| container(installed_card(state, entry, tokens, image_height)).width(Length::Fill).into())
                 .collect();
             while cells.len() < cols {
                 cells.push(theme::space(Length::Fill, Length::Shrink).into());
@@ -619,7 +631,12 @@ fn installed_grid<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> 
     .into()
 }
 
-fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> Element<'a, Message> {
+fn item_card<'a>(
+    state: &'a State,
+    item: &'a WorkshopItem,
+    tokens: Tokens,
+    image_height: f32,
+) -> Element<'a, Message> {
     let installed = state.installed_entry(item.id).is_some();
     let subscribed = state.subscribed_ids.contains(&item.id);
     let update = has_update(state, item);
@@ -629,16 +646,16 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
         state,
         &item.preview_url,
         Length::Fill,
-        CARD_IMAGE_HEIGHT,
+        image_height,
         tokens,
-        10.0,
+        0.0,
     )];
     if let Some(badge_el) = card_badge(download, update, installed, subscribed, tokens) {
         layers.push(
             container(badge_el)
                 .width(Length::Fill)
-                .height(Length::Fixed(CARD_IMAGE_HEIGHT))
-                .padding(10)
+                .height(Length::Fixed(image_height))
+                .padding(12)
                 .align_x(Alignment::Start)
                 .align_y(Alignment::Start)
                 .into(),
@@ -646,11 +663,11 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
     }
     let image_stack = stack(layers)
         .width(Length::Fill)
-        .height(Length::Fixed(CARD_IMAGE_HEIGHT));
+        .height(Length::Fixed(image_height));
     let open_image = mouse_area(image_stack).on_press(Message::OpenItem(item.id));
 
     let title = mouse_area(
-        container(text(item.title.clone()).size(15).font(medium()).width(Length::Fill)).width(Length::Fill),
+        container(text(item.title.clone()).size(17).font(medium()).width(Length::Fill)).width(Length::Fill),
     )
     .on_press(Message::OpenItem(item.id));
 
@@ -668,16 +685,18 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
         meta.push(fmt_disk_bytes(item.file_size));
     }
 
-    let mut body: Vec<Element<'a, Message>> = vec![
-        open_image.into(),
-        title.into(),
-    ];
+    let mut body: Vec<Element<'a, Message>> = vec![title.into()];
     if !meta.is_empty() {
         body.push(
-            text(meta.join(" · "))
-                .size(12)
-                .style(text_color(theme::ON_SURFACE_VARIANT))
-                .into(),
+            row![
+                icon(icons::CLOCK, 13.0, move |_t| theme::ON_SURFACE_VARIANT),
+                text(meta.join(" · "))
+                    .size(12)
+                    .style(text_color(theme::ON_SURFACE_VARIANT)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
         );
     }
 
@@ -702,7 +721,7 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
     }
 
     let subscribers = row![
-        icon(icons::USER, 14.0, move |_t| theme::ON_SURFACE_VARIANT),
+        icon(icons::USERS, 14.0, move |_t| theme::ON_SURFACE_VARIANT),
         text(format!("{} subscribers", fmt_count(item.subscriptions)))
             .size(12)
             .style(text_color(theme::ON_SURFACE_VARIANT)),
@@ -721,9 +740,12 @@ fn item_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
         .into(),
     );
 
-    container(column(body).spacing(9).width(Length::Fill))
+    let info = container(column(body).spacing(10).width(Length::Fill))
         .width(Length::Fill)
-        .padding(12)
+        .padding(16);
+    container(column![open_image, info].spacing(0).width(Length::Fill))
+        .width(Length::Fill)
+        .clip(true)
         .style(card_style())
         .into()
 }
@@ -746,7 +768,7 @@ fn card_badge<'a>(
                 format!("Downloading · {percent}%")
             }
         };
-        return Some(badge(label, Role::Warning, Some(icons::DOWNLOADS), tokens));
+        return Some(badge(label, Role::Accent, Some(icons::DOWNLOADS), tokens));
     }
     if update {
         return Some(badge("Update available", Role::Warning, Some(icons::WARNING), tokens));
@@ -806,6 +828,21 @@ fn card_action<'a>(
         .into();
     }
     let busy = state.subscription_busy == Some(item.id);
+    if state.installed_entry(item.id).is_some() && !subscribed {
+        return AnimatedButton::new(
+            row![
+                icon(icons::CHECK, 13.0, move |_t| tokens.on_secondary_container()),
+                text("Installed").size(12).font(medium()),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(7.0, 14.0, 7.0, 14.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::OpenItem(item.id))
+        .style(theme::button_style::tonal(tokens))
+        .into();
+    }
     if subscribed {
         return AnimatedButton::new(
             row![
@@ -815,20 +852,27 @@ fn card_action<'a>(
             .spacing(5)
             .align_y(Alignment::Center),
         )
-        .padding(theme::padding4(6.0, 12.0, 6.0, 12.0))
+        .padding(theme::padding4(7.0, 14.0, 7.0, 14.0))
         .clip_radius(theme::PILL)
         .on_press_maybe(if busy { None } else { Some(Message::Unsubscribe(item.id)) })
         .disabled(busy)
         .style(theme::button_style::tonal(tokens))
         .into();
     }
-    AnimatedButton::new(text(if busy { "…" } else { "Subscribe" }).size(12).font(medium()))
-        .padding(theme::padding4(6.0, 14.0, 6.0, 14.0))
-        .clip_radius(theme::PILL)
-        .on_press_maybe(if busy { None } else { Some(Message::Subscribe(item.id)) })
-        .disabled(busy)
-        .style(theme::button_style::filled(tokens))
-        .into()
+    AnimatedButton::new(
+        row![
+            icon(icons::PLUS, 13.0, move |_t| tokens.on_primary()),
+            text(if busy { "…" } else { "Subscribe" }).size(12).font(medium()),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding(theme::padding4(7.0, 14.0, 7.0, 14.0))
+    .clip_radius(theme::PILL)
+    .on_press_maybe(if busy { None } else { Some(Message::Subscribe(item.id)) })
+    .disabled(busy)
+    .style(theme::button_style::filled(tokens))
+    .into()
 }
 
 fn download_progress<'a>(download: &DownloadUi, tokens: Tokens) -> Element<'a, Message> {
@@ -860,6 +904,7 @@ fn installed_card<'a>(
     state: &'a State,
     entry: &'a InstalledWorkshopItem,
     tokens: Tokens,
+    image_height: f32,
 ) -> Element<'a, Message> {
     let known = state.known.get(&entry.item_id);
     let title = known
@@ -872,14 +917,14 @@ fn installed_card<'a>(
         state,
         &preview_url,
         Length::Fill,
-        CARD_IMAGE_HEIGHT,
+        image_height,
         tokens,
-        10.0,
+        0.0,
     )];
     layers.push(
         container(badge("Installed", Role::Success, Some(icons::CHECK), tokens))
             .width(Length::Fill)
-            .height(Length::Fixed(CARD_IMAGE_HEIGHT))
+            .height(Length::Fixed(image_height))
             .padding(10)
             .align_x(Alignment::Start)
             .align_y(Alignment::Start)
@@ -889,7 +934,7 @@ fn installed_card<'a>(
         layers.push(
             container(badge("Update available", Role::Warning, Some(icons::WARNING), tokens))
                 .width(Length::Fill)
-                .height(Length::Fixed(CARD_IMAGE_HEIGHT))
+                .height(Length::Fixed(image_height))
                 .padding(10)
                 .align_x(Alignment::Start)
                 .align_y(Alignment::End)
@@ -898,10 +943,10 @@ fn installed_card<'a>(
     }
     let image_stack = stack(layers)
         .width(Length::Fill)
-        .height(Length::Fixed(CARD_IMAGE_HEIGHT));
+        .height(Length::Fixed(image_height));
     let open = mouse_area(image_stack).on_press(Message::OpenItem(entry.item_id));
     let title_el = mouse_area(
-        container(text(title).size(15).font(medium()).width(Length::Fill)).width(Length::Fill),
+        container(text(title).size(17).font(medium()).width(Length::Fill)).width(Length::Fill),
     )
     .on_press(Message::OpenItem(entry.item_id));
 
@@ -941,9 +986,8 @@ fn installed_card<'a>(
         .disabled(removing || state.removing.is_some())
         .style(theme::button_style::tonal(tokens));
 
-    container(
+    let info = container(
         column![
-            open,
             title_el,
             text(meta.join(" · "))
                 .size(12)
@@ -953,13 +997,16 @@ fn installed_card<'a>(
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
         ]
-        .spacing(9)
+        .spacing(10)
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding(12)
-    .style(card_style())
-    .into()
+    .padding(16);
+    container(column![open, info].spacing(0).width(Length::Fill))
+        .width(Length::Fill)
+        .clip(true)
+        .style(card_style())
+        .into()
 }
 
 // -- item page ----------------------------------------------------------------
@@ -1137,11 +1184,11 @@ fn detail_content<'a>(
     for tag in item.tags.iter().take(4) {
         tags.push(chip(tag.clone(), Role::Neutral, tokens));
     }
+    if installed {
+        tags.push(badge("Installed", Role::Success, Some(icons::CHECK), tokens));
+    }
     if update {
         tags.push(badge("Update available", Role::Warning, Some(icons::WARNING), tokens));
-    }
-    if installed && !update {
-        tags.push(badge("Installed", Role::Success, Some(icons::CHECK), tokens));
     }
     if subscribed {
         tags.push(badge("Subscribed", Role::Accent, Some(icons::CHECK), tokens));
@@ -1157,7 +1204,7 @@ fn detail_content<'a>(
     }
     head.push(
         text(item.title.clone())
-            .size(32)
+            .size(36)
             .font(medium())
             .width(Length::Fill)
             .into(),
@@ -1235,17 +1282,23 @@ fn detail_left<'a>(
 
     let main_for_layout = main_url.to_string();
     let big = responsive(move |size| {
-        let height = (size.width * 0.56).clamp(240.0, 540.0);
-        preview_slot(state, &main_for_layout, Length::Fill, height, tokens, 16.0)
+        let height = (size.width / 1.824).clamp(240.0, 540.0);
+        preview_slot(state, &main_for_layout, Length::Fill, height, tokens, 24.0)
     })
     .width(Length::Fill);
     left.push(big.into());
 
     if urls.len() > 1 {
         let mut thumbs: Vec<Element<'a, Message>> = Vec::new();
-        for (index, url) in urls.iter().enumerate().take(5) {
+        for (index, url) in urls.iter().enumerate().take(4) {
             let active = index == selected;
-            let thumb = AnimatedButton::new(preview_slot(state, url, Length::Fill, 86.0, tokens, 8.0))
+            let thumb_url = url.clone();
+            let thumb_image = responsive(move |size| {
+                let height = (size.width / 1.7778).max(56.0);
+                preview_slot(state, &thumb_url, Length::Fill, height, tokens, 8.0)
+            })
+            .width(Length::Fill);
+            let thumb = AnimatedButton::new(thumb_image)
                 .width(Length::Fill)
                 .padding(2)
                 .clip_radius(12.0)
@@ -1261,7 +1314,7 @@ fn detail_left<'a>(
                 });
             thumbs.push(thumb.into());
         }
-        left.push(row(thumbs).spacing(8).width(Length::Fill).into());
+        left.push(row(thumbs).spacing(10).width(Length::Fill).into());
     }
 
     let about_title = if item.is_collection() {
@@ -1269,7 +1322,7 @@ fn detail_left<'a>(
     } else {
         "About this mod"
     };
-    let mut about: Vec<Element<'a, Message>> = vec![text(about_title).size(18).font(medium()).into()];
+    let mut about: Vec<Element<'a, Message>> = vec![text(about_title).size(20).font(medium()).into()];
     if item.description.trim().is_empty() {
         about.push(
             text("This item has no description.")
@@ -1280,16 +1333,16 @@ fn detail_left<'a>(
     } else {
         about.push(
             text(shorten(&item.description, MAX_DESCRIPTION_CHARS))
-                .size(14)
+                .size(15)
                 .style(text_color(theme::hex(0xCFCAD2)))
                 .width(Length::Fill)
                 .into(),
         );
     }
     left.push(
-        container(column(about).spacing(10).width(Length::Fill))
+        container(column(about).spacing(14).width(Length::Fill))
             .width(Length::Fill)
-            .padding(theme::padding4(18.0, 20.0, 18.0, 20.0))
+            .padding(24)
             .style(card_style())
             .into(),
     );
@@ -1340,7 +1393,7 @@ fn detail_left<'a>(
         );
     }
 
-    column(left).spacing(14).width(Length::Fill).into()
+    column(left).spacing(16).width(Length::Fill).into()
 }
 
 fn detail_right<'a>(
@@ -1358,7 +1411,7 @@ fn detail_right<'a>(
     {
         side.push(collection_card(parent, tokens));
     }
-    column(side).spacing(14).width(Length::Fill).into()
+    column(side).spacing(16).width(Length::Fill).into()
 }
 
 fn collection_card<'a>(parent: &'a WorkshopItem, tokens: Tokens) -> Element<'a, Message> {
@@ -1396,7 +1449,7 @@ fn collection_card<'a>(parent: &'a WorkshopItem, tokens: Tokens) -> Element<'a, 
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding(18)
+    .padding(20)
     .style(card_style())
     .into()
 }
@@ -1728,7 +1781,7 @@ fn action_panel<'a>(
 
     container(column(children).spacing(12).width(Length::Fill))
         .width(Length::Fill)
-        .padding(18)
+        .padding(24)
         .style(card_style())
         .into()
 }
@@ -1787,8 +1840,8 @@ fn more_like<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> Op
     }
     let heading = row![
         text("More like this").size(20).font(medium()),
-        text("Other items from this Workshop")
-            .size(12)
+        text("Mods that pair well with this one")
+            .size(13)
             .style(text_color(theme::ON_SURFACE_VARIANT)),
     ]
     .spacing(10)
@@ -1834,24 +1887,25 @@ fn mini_card<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens) -> El
     if item.file_size > 0 {
         meta.push(fmt_disk_bytes(item.file_size));
     }
-    let card = container(
-        column![
-            preview_slot(state, &item.preview_url, Length::Fill, 110.0, tokens, 10.0),
-            text(item.title.clone())
-                .size(14)
-                .font(medium())
-                .width(Length::Fill),
-            text(meta.join(" · "))
-                .size(12)
-                .style(text_color(theme::ON_SURFACE_VARIANT))
-                .width(Length::Fill),
-        ]
-        .spacing(7)
-        .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .padding(10)
-    .style(card_style());
+    let url = item.preview_url.clone();
+    let image = responsive(move |size| {
+        let height = (size.width / 1.7778).max(80.0);
+        preview_slot(state, &url, Length::Fill, height, tokens, 16.0)
+    })
+    .width(Length::Fill);
+    let card = column![
+        image,
+        text(item.title.clone())
+            .size(15)
+            .font(medium())
+            .width(Length::Fill),
+        text(meta.join(" · "))
+            .size(12)
+            .style(text_color(theme::ON_SURFACE_VARIANT))
+            .width(Length::Fill),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
     mouse_area(card)
         .on_press(Message::OpenItem(item.id))
         .into()
@@ -2008,7 +2062,7 @@ fn comments_section<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
                 text(comment.text.clone())
-                    .size(13)
+                    .size(14)
                     .style(text_color(theme::hex(0xD5D0D8)))
                     .width(Length::Fill),
             ]
@@ -2017,7 +2071,7 @@ fn comments_section<'a>(state: &'a State, item: &'a WorkshopItem, tokens: Tokens
             children.push(
                 container(card)
                     .width(Length::Fill)
-                    .padding(theme::padding4(14.0, 16.0, 14.0, 16.0))
+                    .padding(theme::padding4(16.0, 20.0, 16.0, 20.0))
                     .style(card_style())
                     .into(),
             );
@@ -2128,7 +2182,7 @@ fn card_style() -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: theme::OUTLINE_VARIANT,
             width: 1.0,
-            radius: 16.0.into(),
+            radius: 20.0.into(),
         },
         ..container::Style::default()
     }
