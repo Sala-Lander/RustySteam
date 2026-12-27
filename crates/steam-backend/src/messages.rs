@@ -9,6 +9,11 @@ pub enum Command {
     /// Start signing in with an account name and password. `remember` asks
     /// the backend to save the session token for the next launch.
     Login { account: String, password: String, remember: bool },
+    /// Start signing in by showing a QR code to scan with the Steam mobile
+    /// app, instead of typing an account name and password. The backend
+    /// answers with `Event::LoginQrCode` as soon as it has one to show, and
+    /// again whenever Steam rotates it before it is scanned.
+    LoginWithQr,
     /// Send the Steam Guard code the user typed.
     SubmitGuard { code: String },
     /// Abandon the sign-in that is waiting for a Steam Guard code.
@@ -228,6 +233,11 @@ pub enum Event {
     Connection(ConnectionState),
     /// The sign-in flow reached another step.
     LoginStep(LoginStep),
+    /// A QR code to scan with the Steam mobile app, as a URL ready to encode
+    /// into a QR image. Sent once at the start of `Command::LoginWithQr` and
+    /// again whenever Steam rotates the code before it is scanned - the
+    /// login screen must redraw the image each time this arrives.
+    LoginQrCode { url: String },
     /// Steam wants a Steam Guard code or confirmation.
     Guard(GuardPrompt),
     /// Signing in finished. `remember` says whether the session token was

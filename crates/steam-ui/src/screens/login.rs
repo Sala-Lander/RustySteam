@@ -31,6 +31,9 @@ use crate::widgets::wave_progress::WaveProgress;
 pub enum Stage {
     Creds,
     Guard,
+    /// Showing a QR code to scan with the Steam mobile app, waiting for it
+    /// to be approved.
+    Qr,
     Connecting,
 }
 
@@ -59,6 +62,10 @@ pub enum Message {
     Submit,
     SubmitGuard,
     GuardBack,
+    /// "Sign in with QR code" on the credentials form.
+    SwitchToQr,
+    /// Back to the credentials form from the QR stage.
+    QrBack,
 }
 
 /// What the login screen asks the app to do after a message or an event.
@@ -80,6 +87,10 @@ pub struct State {
     error: Option<String>,
     error_field: Option<Field>,
     connect: Option<ConnectState>,
+    /// The QR URL the backend last sent, and its rendered image. Replaced
+    /// together whenever `Event::LoginQrCode` arrives with a new URL.
+    qr_url: Option<String>,
+    qr_image: Option<image::Handle>,
 }
 
 impl State {
@@ -94,6 +105,8 @@ impl State {
             error: None,
             error_field: None,
             connect: None,
+            qr_url: None,
+            qr_image: None,
         }
     }
 
@@ -110,6 +123,8 @@ impl State {
             error: None,
             error_field: None,
             connect: None,
+            qr_url: None,
+            qr_image: None,
         }
     }
 
@@ -199,6 +214,16 @@ impl State {
                 self.set_stage(Stage::Creds);
                 return Outcome::Command(Command::CancelLogin);
             }
+            Message::SwitchToQr => {
+                self.qr_url = None;
+                self.qr_image = None;
+                self.set_stage(Stage::Qr);
+                return Outcome::Command(Command::LoginWithQr);
+            }
+            Message::QrBack => {
+                self.set_stage(Stage::Creds);
+                return Outcome::Command(Command::CancelLogin);
+            }
         }
         Outcome::None
     }
@@ -209,6 +234,12 @@ impl State {
     /// driven by it; steps that arrive while the form is still visible are
     /// the real work happening before the next prompt.
     pub fn on_step(&mut self, step: LoginStep) {
+        if self.stage == Stage::Qr && step == LoginStep::LoadingLibrary {
+            // The phone approved the sign-in: swap the QR code for the same
+            // connecting checklist the credentials flow ends on.
+            self.begin_connect(2);
+            return;
+        }
         if self.stage != Stage::Connecting {
             return;
         }
@@ -222,6 +253,20 @@ impl State {
         };
         if index >= connect.active {
             connect.active = index;
+        }
+    }
+
+    /// A QR code (or a replacement for one Steam rotated before it was
+    /// scanned) to show on the QR stage.
+    pub fn on_qr_code(&mut self, url: String) {
+        if self.stage != Stage::Qr {
+            // Stale event from an attempt the user has since left or
+            // cancelled.
+            return;
+        }
+        if self.qr_url.as_deref() != Some(url.as_str()) {
+            self.qr_image = crate::qr::render(&url);
+            self.qr_url = Some(url);
         }
     }
 
@@ -300,6 +345,7 @@ impl State {
         let body: Element<'_, Message> = match self.stage {
             Stage::Creds => self.creds_view(tokens),
             Stage::Guard => self.guard_view(tokens),
+            Stage::Qr => self.qr_view(tokens),
             Stage::Connecting => self.connecting_view(tokens),
         };
 
@@ -419,6 +465,103 @@ impl State {
         .on_press(Message::Submit)
         .style(theme::button_style::filled(tokens));
         items.push(submit.into());
+
+        let qr_link = AnimatedButton::new(
+            row![
+                icon(icons::QR, 16.0, move |_t| tokens.primary()),
+                text("Sign in with QR code").size(13),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::SwitchToQr)
+        .style(theme::button_style::text(tokens));
+        items.push(container(qr_link).width(Length::Fill).align_x(Alignment::Center).into());
+
+        column(items).spacing(14).width(Length::Fill).into()
+    }
+
+    fn qr_view(&self, tokens: Tokens) -> Element<'_, Message> {
+        let back = AnimatedButton::new(
+            row![
+                icon(icons::BACK, 17.0, move |_t| tokens.primary()),
+                text("Back").size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+        .clip_radius(theme::PILL)
+        .on_press(Message::QrBack)
+        .style(theme::button_style::text(tokens));
+
+        let code_box: Element<'_, Message> = if let Some(handle) = &self.qr_image {
+            container(
+                image(handle.clone())
+                    .width(Length::Fixed(220.0))
+                    .height(Length::Fixed(220.0))
+                    .content_fit(ContentFit::Contain),
+            )
+            .padding(14)
+            .style(|_t: &Theme| container::Style {
+                background: Some(iced::Background::Color(iced::Color::WHITE)),
+                border: iced::Border { radius: 16.0.into(), ..iced::Border::default() },
+                ..container::Style::default()
+            })
+            .into()
+        } else {
+            container(
+                Spinner::new(36.0, tokens.primary())
+                    .track_visible(false)
+                    .thickness(3.4)
+                    .at(theme::now_secs())
+                    .view(),
+            )
+            .width(Length::Fixed(248.0))
+            .height(Length::Fixed(248.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_t: &Theme| container::Style {
+                background: Some(iced::Background::Color(theme::SURFACE_HIGH)),
+                border: iced::Border { color: theme::OUTLINE_VARIANT, width: 1.0, radius: 16.0.into() },
+                ..container::Style::default()
+            })
+            .into()
+        };
+
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        items.push(container(back).width(Length::Fill).align_x(Alignment::Start).into());
+        items.push(
+            text("Scan with the Steam app")
+                .size(24)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        );
+        items.push(
+            text("Open Steam on your phone, tap the camera icon and scan this code to sign in.")
+                .size(13)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        );
+        if let Some(err) = &self.error {
+            items.push(error_banner(err, tokens));
+        }
+        items.push(container(code_box).width(Length::Fill).align_x(Alignment::Center).into());
+        items.push(
+            text("Waiting for approval…")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        );
 
         column(items).spacing(14).width(Length::Fill).into()
     }

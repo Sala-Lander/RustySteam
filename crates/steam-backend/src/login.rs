@@ -11,7 +11,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use steam_auth::{AuthError, AuthSession, GuardKind as AuthGuardKind, LoginTokens, PasswordEncryptError};
+use steam_auth::{
+    AuthError, AuthSession, GuardKind as AuthGuardKind, LoginTokens, PasswordEncryptError, QrPoll,
+};
 use steam_cm::{CmConnection, ServiceMethodError};
 use steam_session::{LogOnError, LogOnParams, LoggedOnSession};
 use tokio::sync::mpsc;
@@ -27,6 +29,11 @@ const DEVICE_NAME: &str = "RustySteam";
 /// How often `PollAuthSessionStatus` is tried (the server suggests about
 /// five seconds between tries).
 const POLL_ATTEMPTS: u32 = 30;
+
+/// QR sign-in waits on the user to find their phone, open the Steam app and
+/// approve the login, so it gets a much longer budget than the credentials
+/// flow's typed-code confirmation.
+const QR_POLL_ATTEMPTS: u32 = 120;
 
 /// Time limit for one call that must answer (start and logon).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,6 +51,7 @@ const EXPIRED: &str = "The sign-in has expired. Try again.";
 const REJECTED: &str = "Steam refused the sign-in. Try again.";
 const FAILED: &str = "Sign-in failed. Try again.";
 const SAVED_EXPIRED: &str = "Your saved session is no longer valid. Sign in again with your password.";
+const QR_EXPIRED: &str = "The QR code has expired. Scan the new one with your phone.";
 
 pub type LoginFuture = Pin<Box<dyn Future<Output = LoginEnd> + Send>>;
 
@@ -146,6 +154,75 @@ pub fn begin_login(
     })
 }
 
+/// Start signing in by showing a QR code to scan with the Steam mobile app.
+/// Emits `Event::LoginQrCode` with the URL to encode as soon as the session
+/// starts, and again whenever Steam rotates the code before it gets scanned
+/// (the caller must redraw it each time). Unlike the credentials flow there
+/// is no Steam Guard prompt to wait for - approving on the phone is the
+/// confirmation - so this polls straight through to `log_on`.
+pub fn begin_qr_login(connection: CmConnection, events: mpsc::Sender<Event>) -> LoginFuture {
+    Box::pin(async move {
+        emit(&events, Event::LoginStep(LoginStep::CheckingAccount)).await;
+        let mut connection = connection;
+        let result = tokio::time::timeout(
+            CALL_TIMEOUT,
+            steam_auth::begin_auth_session_via_qr(&mut connection, DEVICE_NAME),
+        )
+        .await;
+        let mut session = match result {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => return begin_qr_failed(&error, connection),
+            Err(_) => {
+                return LoginEnd::Failed {
+                    connection: None,
+                    kind: LoginErrorKind::Timeout,
+                    message: TIMED_OUT.to_string(),
+                }
+            }
+        };
+
+        emit(&events, Event::LoginQrCode { url: session.challenge_url.clone() }).await;
+        // There is no typed-code step here; "checking guard" doubles as
+        // "waiting for the phone to approve it" for the connecting checklist.
+        emit(&events, Event::LoginStep(LoginStep::CheckingGuard)).await;
+
+        for _ in 0..QR_POLL_ATTEMPTS {
+            tokio::time::sleep(session.poll_interval()).await;
+            let poll = tokio::time::timeout(
+                CALL_TIMEOUT,
+                steam_auth::poll_qr_session(&mut connection, &mut session),
+            )
+            .await;
+            match poll {
+                Ok(Ok(QrPoll::Pending { challenge_url_changed })) => {
+                    if challenge_url_changed {
+                        emit(&events, Event::LoginQrCode { url: session.challenge_url.clone() }).await;
+                    }
+                }
+                Ok(Ok(QrPoll::Done(tokens))) => {
+                    // The QR response never carries a steamid; `log_on` falls
+                    // back to the one its own logon response reports.
+                    return log_on(connection, 0, tokens, "Steam account".to_string(), events).await;
+                }
+                Ok(Err(error)) => return qr_poll_failed(&error, connection),
+                Err(_) => {
+                    return LoginEnd::Failed {
+                        connection: None,
+                        kind: LoginErrorKind::Timeout,
+                        message: TIMED_OUT.to_string(),
+                    }
+                }
+            }
+        }
+
+        LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Timeout,
+            message: NOT_CONFIRMED.to_string(),
+        }
+    })
+}
+
 /// Send the typed Steam Guard code, poll for the tokens and log on.
 pub fn submit_code(
     connection: CmConnection,
@@ -162,7 +239,7 @@ pub fn submit_code(
             return code_failed(error, connection, auth, code_kind, account);
         }
         match steam_auth::poll_until_tokens(&mut connection, &auth, POLL_ATTEMPTS).await {
-            Ok(tokens) => log_on(connection, auth, tokens, account, events).await,
+            Ok(tokens) => log_on(connection, auth.steamid, tokens, account, events).await,
             Err(error) => code_poll_failed(error, connection, auth, code_kind, account),
         }
     })
@@ -178,16 +255,21 @@ async fn confirm_and_log_on(
 ) -> LoginEnd {
     emit(&events, Event::LoginStep(LoginStep::CheckingGuard)).await;
     match steam_auth::poll_until_tokens(&mut connection, &auth, POLL_ATTEMPTS).await {
-        Ok(tokens) => log_on(connection, auth, tokens, account, events).await,
+        Ok(tokens) => log_on(connection, auth.steamid, tokens, account, events).await,
         Err(error) => confirm_poll_failed(error, connection),
     }
 }
 
 /// Send the real `CMsgClientLogon` with the refresh token and hand back the
 /// signed-on session.
+///
+/// `auth_steam_id` is the steamid the auth session already knew (the
+/// credentials flow gets one from `BeginAuthSessionViaCredentials`); the QR
+/// flow never learns one until `log_on` itself answers, so it passes `0`
+/// here and relies on the fallback below.
 async fn log_on(
     connection: CmConnection,
-    auth: AuthSession,
+    auth_steam_id: u64,
     tokens: LoginTokens,
     fallback_account: String,
     events: mpsc::Sender<Event>,
@@ -198,7 +280,6 @@ async fn log_on(
         .filter(|name| !name.is_empty())
         .unwrap_or(fallback_account);
     emit(&events, Event::LoginStep(LoginStep::LoadingLibrary)).await;
-    let auth_steam_id = auth.steamid;
     let params = LogOnParams {
         account_name: &account_name,
         refresh_token: &tokens.refresh_token,
@@ -407,6 +488,75 @@ fn begin_failed(error: &AuthError, account: &str, connection: CmConnection) -> L
                 kind: LoginErrorKind::Network,
                 message: OFFLINE_MESSAGE.to_string(),
             },
+        },
+    }
+}
+
+fn begin_qr_failed(error: &AuthError, connection: CmConnection) -> LoginEnd {
+    match eresult_of(error) {
+        Some(84) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => match error {
+            AuthError::TimedOut => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Timeout,
+                message: TIMED_OUT.to_string(),
+            },
+            _ => LoginEnd::Failed {
+                connection: None,
+                kind: LoginErrorKind::Network,
+                message: OFFLINE_MESSAGE.to_string(),
+            },
+        },
+    }
+}
+
+fn qr_poll_failed(error: &AuthError, connection: CmConnection) -> LoginEnd {
+    if let AuthError::TimedOut = error {
+        return LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Timeout,
+            message: NOT_CONFIRMED.to_string(),
+        };
+    }
+    match eresult_of(error) {
+        Some(5 | 27 | 65) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Expired,
+            message: QR_EXPIRED.to_string(),
+        },
+        Some(84) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: TOO_MANY_ATTEMPTS.to_string(),
+        },
+        Some(3 | 13 | 20) => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
+        },
+        Some(_) => LoginEnd::Failed {
+            connection: Some(connection),
+            kind: LoginErrorKind::Other,
+            message: FAILED.to_string(),
+        },
+        None => LoginEnd::Failed {
+            connection: None,
+            kind: LoginErrorKind::Network,
+            message: OFFLINE_MESSAGE.to_string(),
         },
     }
 }

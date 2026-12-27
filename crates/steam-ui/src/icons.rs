@@ -191,6 +191,19 @@ svg_icon!(
        <path d="M8.8 12l2.3 2.3 4.2-4.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 svg_icon!(
+    QR,
+    r#"<rect x="3.2" y="3.2" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+       <rect x="14.2" y="3.2" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+       <rect x="3.2" y="14.2" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+       <rect x="5.9" y="5.9" width="1.2" height="1.2" rx="0.3"/>
+       <rect x="16.9" y="5.9" width="1.2" height="1.2" rx="0.3"/>
+       <rect x="5.9" y="16.9" width="1.2" height="1.2" rx="0.3"/>
+       <rect x="14.2" y="14.2" width="2.9" height="2.9" rx="0.8"/>
+       <rect x="18.6" y="14.2" width="2.2" height="2.2" rx="0.6"/>
+       <rect x="14.2" y="18.6" width="2.2" height="2.2" rx="0.6"/>
+       <rect x="18.1" y="18.1" width="2.7" height="2.7" rx="0.7"/>"#
+);
+svg_icon!(
     TRASH,
     r#"<path d="M5 7h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>
        <path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>

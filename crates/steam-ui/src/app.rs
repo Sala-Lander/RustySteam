@@ -865,6 +865,13 @@ impl App {
                     }
                 }
             }
+            backend::Event::LoginQrCode { url } => {
+                if self.screen == ScreenKind::Login {
+                    if let Some(state) = self.login.as_mut() {
+                        state.on_qr_code(url);
+                    }
+                }
+            }
             backend::Event::LoggedIn { account, remember } => {
                 if self.screen == ScreenKind::Login {
                     // The backend knows whether the session is saved (it also

@@ -40,6 +40,7 @@
 
 mod flow;
 mod password;
+mod qr;
 mod store;
 
 pub use flow::{
@@ -47,6 +48,7 @@ pub use flow::{
     AuthError, AuthSession, GuardKind, LoginTokens,
 };
 pub use password::{encrypt_password, EncryptedPassword, PasswordEncryptError};
+pub use qr::{begin_auth_session_via_qr, poll_qr_session, QrPoll, QrSession};
 pub use store::{
     default_session_path, load_session, remove_session, save_session, StoredLogin, StoreError,
 };
