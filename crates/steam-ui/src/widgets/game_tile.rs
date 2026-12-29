@@ -1,7 +1,3 @@
-//! Shared building blocks for the library list, the downloads cards and
-//! the big detail panel: cover art, status pills and the animated wave
-//! progress readouts.
-
 use iced::widget::{column, container, image, row, text};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
 
@@ -13,13 +9,9 @@ use crate::widgets::m3button::AnimatedButton;
 use crate::widgets::motion::Pop;
 use crate::widgets::wave_progress::WaveProgress;
 
-/// A rounded portrait cover image at a fixed size (a plain rounded panel
-/// when this build has no art for the game).
 pub fn cover<'a, M: 'a>(art_cache: &art::ArtCache, game: &Game, width: f32, height: f32) -> Element<'a, M> {
     match art_cache.cover(game) {
-        // `Fill` keeps the drawn image exactly inside its rounded box (a
-        // `Cover` image draws larger than its box for non-matching aspect
-        // ratios and could bleed into neighbouring text while scrolling).
+
         Some(handle) => image(handle)
             .width(Length::Fixed(width))
             .height(Length::Fixed(height))
@@ -46,7 +38,6 @@ pub fn dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {
         .into()
 }
 
-/// Short status label used in chips, rows and properties.
 pub fn status_label(status: &InstallStatus) -> String {
     match status {
         InstallStatus::NotInstalled => "Not installed".into(),
@@ -62,7 +53,6 @@ pub fn status_label(status: &InstallStatus) -> String {
     }
 }
 
-/// The small status pill (24 px high) used in the list and on cards.
 pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element<'a, M> {
     let label = status_label(status);
     let (role, dot_color, text_color): (theme::Role, Color, Option<Color>) = match status {
@@ -86,8 +76,6 @@ pub fn status_chip<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element
     container(inner).height(Length::Fixed(24.0)).padding([0, 9]).align_y(Alignment::Center).style(move |t: &Theme| style(t)).into()
 }
 
-/// The status pill on top of the hero banner: translucent dark glass with a
-/// light border, readable on any artwork.
 pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> Element<'a, M> {
     let label = status_label(status);
     let (dot_color, fg) = match status {
@@ -117,10 +105,7 @@ pub fn status_chip_hero<'a, M: 'a>(status: &InstallStatus, tokens: Tokens) -> El
         .into()
 }
 
-/// One animated row in the library sidebar list: cover thumbnail, title and
-/// status line, and a trailing mini wave (downloading) or play glyph
-/// (running). Selection moves the accent bar in with a spring pop.
-#[allow(clippy::too_many_arguments)] // one helper for all parts of a row.
+#[allow(clippy::too_many_arguments)]
 pub fn library_row<'a, M: Clone + 'a>(
     art_cache: &art::ArtCache,
     game: &Game,
@@ -218,7 +203,6 @@ pub fn library_row<'a, M: Clone + 'a>(
         .into()
 }
 
-/// Wave bar + metrics line for a download (detail panel / downloads card).
 pub fn install_progress<'a, M: 'a>(
     progress: &Progress,
     size_label: &str,
@@ -241,4 +225,3 @@ pub fn install_progress<'a, M: 'a>(
     .spacing(9)
     .into()
 }
-

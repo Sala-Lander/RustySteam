@@ -1,10 +1,3 @@
-//! Screenshots screen: pick a game and look at its local screenshots
-//! (RustySteam captures and the screenshots of the official Steam client).
-//!
-//! The screen has two views. One game shows a big viewer with a filmstrip,
-//! a details panel and a grid with the other shots. "All games" groups the
-//! shots per game and has a search field.
-
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -19,53 +12,57 @@ use crate::theme::{self, Tokens};
 use crate::widgets::flow::FlowRow;
 use crate::widgets::m3button::AnimatedButton;
 
-/// How many cards one game shows in the "All games" overview. The rest is
-/// one click away with "Open game".
 const OVERVIEW_LIMIT: usize = 10;
+const OVERVIEW_GAMES: usize = 8;
 const THUMB_WIDTH: f32 = 116.0;
 const THUMB_HEIGHT: f32 = 65.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Show the screenshots of this game.
+
     ChooseGame(AppId),
-    /// Show the screenshots of every game, grouped per game.
+
+    ChooseShot(AppId, usize),
+
     ChooseAll,
-    /// Search text of the "All games" view changed.
+
     QueryChanged(String),
-    /// Read the screenshot folder again.
+
     Refresh,
-    /// Show this screenshot in the big viewer.
+
+    ShowMoreOverview,
+
     Select(usize),
-    /// Show the previous screenshot of this game.
+
     Prev,
-    /// Show the next screenshot of this game.
+
     Next,
-    /// Open the screenshot folder of this game in the file manager.
+
     OpenFolder,
-    /// Open the folder that holds the selected screenshot.
+
     ShowInFolder,
-    /// Open the selected screenshot in the default image viewer.
+
     OpenScreenshot,
 }
 
-/// State of the Screenshots screen while the app runs.
 pub struct State {
-    /// The game whose screenshots are shown. `None` shows every game.
+
     pub game: Option<AppId>,
     pub items: Vec<Screenshot>,
     pub loading: bool,
     pub selected: usize,
-    /// Screenshot lists per game, so the overview and the chip counts stay
-    /// in sync with what the backend sent.
+
     pub cache: HashMap<AppId, Vec<Screenshot>>,
-    /// Games whose list is requested but has not arrived yet.
+
     pub pending: HashSet<AppId>,
-    /// Search text of the "All games" view.
+
     pub query: String,
-    /// True after an "All games" load finished at least once.
+
     pub overview_loaded: bool,
-    /// Cached image handles, so iced can reuse the decoded texture.
+    overview_limit: usize,
+
+    wanted: Option<usize>,
+
     art: art::ArtCache,
 }
 
@@ -80,13 +77,12 @@ impl State {
             pending: HashSet::new(),
             query: String::new(),
             overview_loaded: false,
-            art: art::ArtCache::new(),
+            overview_limit: OVERVIEW_GAMES,
+            wanted: None,
+            art: art::ArtCache::with_limit(192),
         }
     }
 
-    /// Apply the screenshot list the backend sent. Handles for screenshots
-    /// that are no longer in the new list are dropped, the same way
-    /// `library`/`store` forget art that scrolled out of view.
     pub fn apply(&mut self, app_id: AppId, items: Vec<Screenshot>) {
         let had_pending = !self.pending.is_empty();
         self.pending.remove(&app_id);
@@ -99,34 +95,67 @@ impl State {
             }
             self.items = items;
             self.loading = false;
+            if let Some(index) = self.wanted.take() {
+                self.selected = index.min(self.items.len().saturating_sub(1));
+            }
             if self.selected >= self.items.len() {
                 self.selected = 0;
             }
         }
-        // A whole-library load is done when the last requested game arrives,
-        // even when the user opened one game in the meantime.
+
         if had_pending && self.pending.is_empty() {
             self.overview_loaded = true;
         }
     }
 
-    /// Show all screenshots, grouped per game.
+    pub fn apply_overview(&mut self, cache: HashMap<AppId, Vec<Screenshot>>) {
+        self.cache = cache;
+        self.pending.clear();
+        self.overview_loaded = true;
+        if self.game.is_none() {
+            self.loading = false;
+        }
+    }
+
+    pub fn show_more_overview(&mut self) {
+        self.overview_limit = self.overview_limit.saturating_add(OVERVIEW_GAMES);
+    }
+
     pub fn show_all(&mut self) {
+        for item in &self.items {
+            self.art.forget(&item.path);
+        }
         self.game = None;
         self.items.clear();
         self.selected = 0;
+        self.wanted = None;
         self.loading = false;
+        self.overview_limit = OVERVIEW_GAMES;
     }
 
-    /// Show one game. A cached list shows at once; the backend refreshes it.
     pub fn open_game(&mut self, app_id: AppId) {
+        if self.game != Some(app_id) {
+            for item in &self.items {
+                self.art.forget(&item.path);
+            }
+        }
         self.game = Some(app_id);
         self.items = self.cache.get(&app_id).cloned().unwrap_or_default();
         self.selected = 0;
+        self.wanted = None;
         self.loading = self.items.is_empty();
     }
 
-    /// The selected screenshot of the open game, when there is one.
+    pub fn open_game_at(&mut self, app_id: AppId, index: usize) {
+        self.open_game(app_id);
+        if self.items.is_empty() {
+
+            self.wanted = Some(index);
+        } else {
+            self.selected = index.min(self.items.len() - 1);
+        }
+    }
+
     pub fn current(&self) -> Option<&Screenshot> {
         if self.items.is_empty() {
             return None;
@@ -134,7 +163,6 @@ impl State {
         self.items.get(self.selected.min(self.items.len() - 1))
     }
 
-    /// Move the selection with wrap-around.
     pub fn step(&mut self, delta: isize) {
         let len = self.items.len();
         if len == 0 {
@@ -144,17 +172,14 @@ impl State {
         self.selected = (current + delta).rem_euclid(len as isize) as usize;
     }
 
-    /// How many screenshots a game has, when its list is known.
     pub fn count(&self, app_id: AppId) -> Option<usize> {
         self.cache.get(&app_id).map(Vec::len)
     }
 
-    /// Total number of known screenshots across all games.
     pub fn total_known(&self) -> usize {
         self.cache.values().map(Vec::len).sum()
     }
 
-    /// True while the "All games" view is loading and has nothing to show yet.
     pub fn overview_loading(&self) -> bool {
         !self.pending.is_empty() && self.total_known() == 0
     }
@@ -188,14 +213,13 @@ fn source_label(shot: &Screenshot) -> &str {
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/// Split a unix time into (year, month, day, hour, minute) in UTC.
 fn unix_parts(ts: u64) -> (i64, u32, u32, u32, u32) {
     let secs = ts as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = (rem / 3600) as u32;
     let minute = ((rem % 3600) / 60) as u32;
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -229,7 +253,6 @@ fn fmt_taken_short(ts: u64) -> String {
     format!("{day} {} · {hour:02}:{minute:02}", month_name(month))
 }
 
-/// Pill with a translucent dark background for text over a screenshot.
 fn overlay_pill<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
         .padding(theme::padding4(6.0, 12.0, 6.0, 12.0))
@@ -394,7 +417,6 @@ fn detail_row<'a>(label: &'static str, value: String) -> Element<'a, Message> {
     .into()
 }
 
-/// Small caption above a value in the details panel.
 fn field_block<'a>(label: &'static str, value: String, muted_value: bool) -> Element<'a, Message> {
     let color = if muted_value { theme::ON_SURFACE_VARIANT } else { theme::ON_SURFACE };
     column![
@@ -406,8 +428,6 @@ fn field_block<'a>(label: &'static str, value: String, muted_value: bool) -> Ele
     .into()
 }
 
-/// One screenshot as a large card: picture, date, size. Clicking it selects
-/// the shot (in one game) or opens the game (in the overview).
 fn screenshot_card<'a>(state: &'a State, shot: &'a Screenshot, on_press: Message, image_height: f32) -> Element<'a, Message> {
     let content = column![
         image(state.art.file(&shot.path))
@@ -474,7 +494,6 @@ fn empty_panel<'a>(title: &str) -> Element<'a, Message> {
     .into()
 }
 
-/// The big viewer, the filmstrip and "More from this game".
 fn viewer_card<'a>(
     state: &'a State,
     game_title: &'a str,
@@ -604,7 +623,6 @@ fn viewer_card<'a>(
         .into()
 }
 
-/// Details panel and the "About this folder" note.
 fn side_panel<'a>(game_title: &'a str, shot: &'a Screenshot, tokens: Tokens) -> Element<'a, Message> {
     let folder = Path::new(&shot.path)
         .parent()
@@ -706,7 +724,6 @@ fn side_panel<'a>(game_title: &'a str, shot: &'a Screenshot, tokens: Tokens) -> 
     column![details, tip].spacing(16).width(Length::Fill).into()
 }
 
-/// "More from this game": a grid with the other screenshots.
 fn more_section<'a>(state: &'a State, game_title: &'a str, selected: usize) -> Element<'a, Message> {
     let mut cards: Vec<Element<'a, Message>> = Vec::new();
     for (index, item) in state.items.iter().enumerate() {
@@ -737,7 +754,6 @@ fn more_section<'a>(state: &'a State, game_title: &'a str, selected: usize) -> E
     .into()
 }
 
-/// One game: loading state, empty state, or the viewer with its details.
 fn game_body<'a>(state: &'a State, game_title: &'a str, tokens: Tokens, width: f32) -> Element<'a, Message> {
     if state.items.is_empty() {
         if state.loading {
@@ -781,7 +797,6 @@ fn overview_badge_style(tokens: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// All games: screenshots grouped per game, with the search filter applied.
 fn overview_body<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -> Element<'a, Message> {
     let games = library.all_games();
     if games.is_empty() {
@@ -792,6 +807,7 @@ fn overview_body<'a>(state: &'a State, library: &'a library::State, tokens: Toke
     }
     let query = state.query.trim().to_lowercase();
     let mut sections: Vec<Element<'a, Message>> = Vec::new();
+    let mut has_more = false;
     for game in games {
         let Some(items) = state.cache.get(&game.app_id) else {
             continue;
@@ -812,10 +828,19 @@ fn overview_body<'a>(state: &'a State, library: &'a library::State, tokens: Toke
         if shown.is_empty() {
             continue;
         }
+        if sections.len() >= state.overview_limit {
+            has_more = true;
+            break;
+        }
         let total = items.len();
         let mut cards: Vec<Element<'a, Message>> = Vec::new();
-        for (_, item) in shown.iter().take(OVERVIEW_LIMIT) {
-            cards.push(screenshot_card(state, item, Message::ChooseGame(game.app_id), 150.0));
+        for (index, item) in shown.iter().take(OVERVIEW_LIMIT) {
+            cards.push(screenshot_card(
+                state,
+                item,
+                Message::ChooseShot(game.app_id, *index),
+                150.0,
+            ));
         }
         let initial = game
             .name
@@ -892,6 +917,14 @@ fn overview_body<'a>(state: &'a State, library: &'a library::State, tokens: Toke
         }
         return note_panel(format!("No screenshots match \"{}\".", state.query.trim()));
     }
+    if has_more {
+        let more = AnimatedButton::new(text("Show more games").size(13))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::ShowMoreOverview)
+            .style(theme::button_style::tonal(tokens));
+        sections.push(container(more).width(Length::Fill).align_x(Alignment::Center).into());
+    }
     column(sections).spacing(24).width(Length::Fill).into()
 }
 
@@ -931,8 +964,6 @@ pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -
     .width(Length::Fill)
     .padding(theme::padding4(24.0, 28.0, 12.0, 28.0));
 
-    // The body rebuilds with its real width: wide windows show the viewer and
-    // the details side by side, narrow windows stack them.
     let body: Element<'a, Message> = responsive(move |size| {
         let mut children: Vec<Element<'a, Message>> = vec![game_chips(state, library, tokens)];
         if state.game.is_none() {
@@ -992,7 +1023,7 @@ mod tests {
         state.apply(one, vec![shot("a.png", 10), shot("b.png", 20)]);
         assert_eq!(state.count(one), Some(2));
         assert_eq!(state.total_known(), 2);
-        // There is something to show now, so the loading note goes away.
+
         assert!(!state.overview_loading());
         assert!(!state.overview_loaded);
         state.apply(two, Vec::new());
@@ -1007,7 +1038,7 @@ mod tests {
         let mut state = State::new();
         let game = AppId(3);
         state.open_game(game);
-        // No pending set was filled, so this is a one-game request.
+
         assert!(state.pending.is_empty());
         state.apply(game, vec![shot("one.png", 5)]);
         assert!(!state.overview_loaded);
@@ -1027,5 +1058,19 @@ mod tests {
         assert_eq!(state.current().map(|item| item.file_name.as_str()), Some("c.png"));
         state.step(1);
         assert_eq!(state.current().map(|item| item.file_name.as_str()), Some("a.png"));
+    }
+
+    #[test]
+    fn opening_a_shot_card_selects_that_screenshot() {
+        let game = AppId(7);
+        let mut state = State::new();
+        state.cache.insert(game, vec![shot("a.png", 1), shot("b.png", 2), shot("c.png", 3)]);
+        state.open_game_at(game, 2);
+        assert_eq!(state.current().map(|item| item.file_name.as_str()), Some("c.png"));
+
+        let uncached = AppId(8);
+        state.open_game_at(uncached, 1);
+        state.apply(uncached, vec![shot("x.png", 1), shot("y.png", 2), shot("z.png", 3)]);
+        assert_eq!(state.current().map(|item| item.file_name.as_str()), Some("y.png"));
     }
 }

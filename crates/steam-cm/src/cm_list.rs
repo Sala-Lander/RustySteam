@@ -1,43 +1,12 @@
-//! Finding a CM server to connect to.
-//!
-//! Mirrors what every Steam client does: ask the public
-//! `ISteamDirectory/GetCMListForConnect` Web API for a fresh list, and fall
-//! back to a well-known DNS name if that call fails for any reason (no
-//! network yet, the API having a bad day, etc).
-//!
-//! Two completely different kinds of CM server come out of this one Web
-//! API, selected by its `cmtype` parameter: `netfilter` (plain TCP, with
-//! this crate's own channel-encryption handshake - see `connection.rs`)
-//! and `websockets` (a `wss://` endpoint, TLS-secured, no extra
-//! application-level encryption needed on top - see
-//! `CmConnection::connect_websocket`). **The websocket kind is the one to
-//! prefer**: cross-checked against two independent, actively maintained
-//! open-source Rust Steam clients (the `steam-vent` crate - its
-//! `ServerList::pick_ws()` in `serverlist.rs`, and the `vapour-protocol`
-//! crate, formerly published as `steam-cm-protocol` and used by the
-//! `LargeModGames/steamie` client - its `CmServer::websocket_url()` in
-//! `serverlist.rs`), both default to `cmtype=websockets` and build a
-//! `wss://{endpoint}/cmsocket/` URL from each entry's `endpoint` field -
-//! neither one uses `netfilter` as its primary path. The plain-TCP
-//! `netfilter` list this module already fetched for phases 1-5 still
-//! works as a protocol, but Valve's netfilter CM fleet has shrunk and
-//! become comparatively unreliable for new, non-official clients
-//! specifically at the "no session yet" stage (DNS-discovered or
-//! directory-returned addresses that accept the initial TCP+handshake
-//! fine, as our phase-2 tests confirmed against a fake server, but then
-//! silently never reply to the first *unauthenticated service-method*
-//! call - `BeginAuthSessionViaCredentials` - which is exactly the hang
-//! this project hit): websocket CM is the path the real Steam client and
-//! both reference crates above actually rely on today.
-
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::net::lookup_host;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
-/// `cm0.steampowered.com:27017` - the documented last-resort fallback used
-/// by reference Steam clients when the directory Web API can't be reached.
+use crate::network::NetworkConfig;
+
 pub const FALLBACK_CM_HOST: &str = "cm0.steampowered.com:27017";
 
 #[derive(Debug, Error)]
@@ -56,6 +25,8 @@ pub enum CmListError {
     },
     #[error("resolving {host} returned no addresses")]
     NoAddresses { host: String },
+    #[error("the proxy settings could not be used for the server list request: {0}")]
+    Proxy(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,19 +43,24 @@ struct DirectoryResponseBody {
 
 #[derive(Debug, Deserialize)]
 struct DirectoryServerEntry {
-    /// "ip:port" for the plain TCP ("netfilter") listener we want here.
+
     endpoint: String,
 }
 
-/// Ask Valve's directory API for a fresh list of CM servers that accept
-/// plain TCP ("netfilter") connections, closest to the given Steam cell id
-/// (`0` is a reasonable default if you don't know your cell).
 pub async fn fetch_cm_server_list(cell_id: u32) -> Result<Vec<SocketAddr>, CmListError> {
+    fetch_cm_server_list_with(cell_id, &NetworkConfig::default()).await
+}
+
+pub async fn fetch_cm_server_list_with(
+    cell_id: u32,
+    config: &NetworkConfig,
+) -> Result<Vec<SocketAddr>, CmListError> {
     let url = format!(
         "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid={cell_id}&cmtype=netfilter&format=json"
     );
 
-    let body: DirectoryResponse = reqwest::get(url).await?.json().await?;
+    let client = http_client(config).await?;
+    let body: DirectoryResponse = client.get(url).send().await?.json().await?;
     if !body.response.success {
         return Err(CmListError::ApiReportedFailure);
     }
@@ -105,7 +81,6 @@ pub async fn fetch_cm_server_list(cell_id: u32) -> Result<Vec<SocketAddr>, CmLis
     Ok(addrs)
 }
 
-/// Resolve the hardcoded DNS fallback.
 pub async fn resolve_fallback() -> Result<Vec<SocketAddr>, CmListError> {
     let addrs: Vec<SocketAddr> = lookup_host(FALLBACK_CM_HOST)
         .await
@@ -123,42 +98,34 @@ pub async fn resolve_fallback() -> Result<Vec<SocketAddr>, CmListError> {
     Ok(addrs)
 }
 
-/// The list every real client actually uses: try the Web API first, and
-/// only fall back to DNS if that didn't work.
-///
-/// Kept for completeness and for anything that specifically wants a raw TCP
-/// connection, but [`discover_cm_websocket_servers`] is the one new code
-/// should reach for - see this module's own doc comment for why.
 pub async fn discover_cm_servers(cell_id: u32) -> Result<Vec<SocketAddr>, CmListError> {
-    match fetch_cm_server_list(cell_id).await {
+    discover_cm_servers_with(cell_id, &NetworkConfig::default()).await
+}
+
+pub async fn discover_cm_servers_with(
+    cell_id: u32,
+    config: &NetworkConfig,
+) -> Result<Vec<SocketAddr>, CmListError> {
+    match fetch_cm_server_list_with(cell_id, config).await {
         Ok(addrs) => Ok(addrs),
         Err(_) => resolve_fallback().await,
     }
 }
 
-/// Ask Valve's directory API for a fresh list of CM servers that accept
-/// WebSocket connections (`cmtype=websockets`), returning each one's
-/// `wss://.../cmsocket/` URL, pre-built and ready to hand to
-/// [`crate::CmConnection::connect_websocket`].
-///
-/// There is no DNS-name fallback here the way [`resolve_fallback`] gives
-/// `netfilter` connections one: `cm0.steampowered.com:27017` is
-/// specifically a plain-TCP ("netfilter") listener (its very port number,
-/// 27017, is the classic netfilter CM port), not a websocket endpoint, and
-/// no equivalent well-known hostname:port for the websocket gateway is
-/// documented anywhere we could find - both reference crates cited in this
-/// module's doc comment only ever get their server list from this same Web
-/// API call, with no hardcoded fallback of their own either. So a failure
-/// here is returned as-is; a caller that wants one more fallback has
-/// `discover_cm_servers` + `CmConnection::connect` (plain TCP) available to
-/// fall back to instead - see `steam-cli` for exactly that two-level
-/// fallback.
 pub async fn discover_cm_websocket_servers(cell_id: u32) -> Result<Vec<String>, CmListError> {
+    discover_cm_websocket_servers_with(cell_id, &NetworkConfig::default()).await
+}
+
+pub async fn discover_cm_websocket_servers_with(
+    cell_id: u32,
+    config: &NetworkConfig,
+) -> Result<Vec<String>, CmListError> {
     let url = format!(
         "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid={cell_id}&cmtype=websockets&format=json"
     );
 
-    let body: DirectoryResponse = reqwest::get(url).await?.json().await?;
+    let client = http_client(config).await?;
+    let body: DirectoryResponse = client.get(url).send().await?.json().await?;
     if !body.response.success {
         return Err(CmListError::ApiReportedFailure);
     }
@@ -175,11 +142,25 @@ pub async fn discover_cm_websocket_servers(cell_id: u32) -> Result<Vec<String>, 
     Ok(urls)
 }
 
-/// `"host:port"` -> `"wss://host:port/cmsocket/"` - split out so the URL
-/// shape (confirmed against `steam-vent`'s `pick_ws()` and
-/// `vapour-protocol`'s `CmServer::websocket_url()`, both cited in this
-/// module's doc comment) is unit-testable without a live directory
-/// response.
+async fn http_client(config: &NetworkConfig) -> Result<reqwest::Client, CmListError> {
+    let builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    let mut effective = NetworkConfig::default();
+    if let Some(proxy) = &config.proxy {
+        let direct = match crate::network::resolve_for_direct_check("api.steampowered.com", 443).await {
+            Some(ips) => ips.iter().any(|ip| config.skips_proxy(*ip)),
+            None => false,
+        };
+        if !direct {
+            effective.proxy = Some(proxy.clone());
+            effective.direct = config.direct.clone();
+        }
+    }
+    crate::network::apply_http_config(builder, &effective)
+        .map_err(|error| CmListError::Proxy(error.to_string()))?
+        .build()
+        .map_err(|error| CmListError::Proxy(error.to_string()))
+}
+
 fn websocket_url(endpoint: &str) -> String {
     format!("wss://{endpoint}/cmsocket/")
 }

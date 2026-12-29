@@ -1,25 +1,6 @@
-//! A minimal parser for Valve's "text VDF" format (also called KeyValues) -
-//! the classic `"key" "value"` / `"key" { ... }` quoted-string format used
-//! throughout the Steam client, including the `app_info.buffer` field
-//! returned by `CMsgClientPICSProductInfoResponse` (confirmed as *text*
-//! VDF, not the separate binary-KeyValues format, by reading
-//! `SteamApps/Callbacks.cs`'s `TryReadTextBuffer` -> `KeyValue.ReadAsText`
-//! in SteamKit2 - see steam-content's pics.rs).
-//!
-//! This is deliberately small: just enough to walk the structure of an
-//! app-info blob (`depots.<id>.manifests.public.gid`, and friends), not a
-//! general-purpose or fully spec-compliant VDF library. No existing crate
-//! was vetted for this at the time it was written, so it's hand-rolled.
-
 use std::fmt;
 use thiserror::Error;
 
-/// A parsed VDF value: either a leaf string, or a nested object made of
-/// ordered `(key, value)` pairs.
-///
-/// Pairs are kept in a `Vec` rather than a map because VDF allows (and
-/// Steam's own files occasionally contain) duplicate keys at the same
-/// level - collapsing them into a map would silently drop data.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Vdf {
     Str(String),
@@ -41,9 +22,6 @@ impl Vdf {
         }
     }
 
-    /// Look up a direct child by key, case-insensitively (Steam's own VDF
-    /// files are inconsistent about key casing between tools). Returns the
-    /// *first* match if the key repeats.
     pub fn get(&self, key: &str) -> Option<&Vdf> {
         self.as_obj()?
             .iter()
@@ -51,8 +29,6 @@ impl Vdf {
             .map(|(_, v)| v)
     }
 
-    /// Walk a dotted path of keys (e.g. `"depots.2347770.manifests.public.gid"`),
-    /// looking up each segment case-insensitively.
     pub fn path(&self, dotted_path: &str) -> Option<&Vdf> {
         let mut node = self;
         for segment in dotted_path.split('.') {
@@ -76,12 +52,6 @@ pub enum VdfError {
     UnterminatedString { offset: usize },
 }
 
-/// Parse a complete text-VDF document: `"root_key" { ... }`.
-///
-/// Returns the root key together with its value (almost always an
-/// [`Vdf::Obj`]). Steam's own app-info buffers are a single root key
-/// (`"appinfo"` or the app's own numeric id, depending on which tool wrote
-/// it) wrapping everything else.
 pub fn parse(input: &str) -> Result<(String, Vdf), VdfError> {
     let mut p = Parser::new(input);
     p.skip_trivia();
@@ -91,14 +61,6 @@ pub fn parse(input: &str) -> Result<(String, Vdf), VdfError> {
     Ok((key, value))
 }
 
-/// Parse Valve's binary KeyValues format into the same [`Vdf`] tree that
-/// [`parse`] returns: nested blocks and strings. Scalar types (numbers,
-/// pointers, colors, wide strings) become their text form, because the
-/// binary KeyValues this workspace reads - Steam's user-stats achievement
-/// schema - keeps every field it needs in strings and nested blocks.
-///
-/// The document is one nested block (usually with an empty root key) that
-/// holds the top-level pairs; the returned object is that block's content.
 pub fn parse_binary(data: &[u8]) -> Result<Vdf, VdfError> {
     let mut p = BinaryParser { data, pos: 0 };
     let ty = p.byte()?;
@@ -110,8 +72,7 @@ pub fn parse_binary(data: &[u8]) -> Result<Vdf, VdfError> {
     }
     let root_key = p.cstring()?;
     let pairs = p.object()?;
-    // A document that starts straight with `stats { ... }` has no outer root
-    // block: keep the key so lookups for `stats` still work.
+
     if root_key.eq_ignore_ascii_case("stats") && !pairs.iter().any(|(key, _)| key.eq_ignore_ascii_case("stats")) {
         return Ok(Vdf::Obj(vec![(root_key, Vdf::Obj(pairs))]));
     }
@@ -144,7 +105,6 @@ impl<'a> BinaryParser<'a> {
         Ok(slice)
     }
 
-    /// A NUL-terminated UTF-8 string.
     fn cstring(&mut self) -> Result<String, VdfError> {
         let rest = &self.data[self.pos..];
         let Some(end) = rest.iter().position(|byte| *byte == 0) else {
@@ -187,7 +147,7 @@ impl<'a> BinaryParser<'a> {
                 Ok(Vdf::Str(format!("0x{:08x}", u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))))
             }
             0x05 => {
-                // Wide string: NUL-terminated UTF-16LE.
+
                 let mut units = Vec::new();
                 loop {
                     let bytes = self.take(2)?;
@@ -247,8 +207,6 @@ impl<'a> Parser<'a> {
         self.chars.next().map(|(_, c)| c)
     }
 
-    /// Skip whitespace, `//` line comments, and NUL padding bytes
-    /// (app-info buffers are occasionally NUL-terminated).
     fn skip_trivia(&mut self) {
         loop {
             match self.peek() {
@@ -256,9 +214,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
                 Some('/') => {
-                    // Only treat as a comment if followed by a second '/';
-                    // a lone '/' is not valid VDF syntax anyway, so either
-                    // way we don't want to loop forever on it.
+
                     let mut lookahead = self.chars.clone();
                     lookahead.next();
                     if matches!(lookahead.peek(), Some(&(_, '/'))) {
@@ -276,15 +232,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Reads one quoted or unquoted token. Steam's app-info is always
-    /// quoted in practice, but bare (unquoted) tokens are valid VDF too, so
-    /// both are supported.
     fn read_token(&mut self, context: &'static str) -> Result<String, VdfError> {
         match self.peek() {
             None => Err(VdfError::UnexpectedEof { context }),
             Some('"') => {
                 let start = self.peek_offset();
-                self.bump(); // opening quote
+                self.bump();
                 let mut out = String::new();
                 loop {
                     match self.bump() {
@@ -325,10 +278,6 @@ impl<'a> Parser<'a> {
         self.read_token(context)
     }
 
-    /// Skip an optional `[$WINDOWS]`/`[$OSX]`/... platform conditional that
-    /// may follow a key-value pair. We don't evaluate these (the content
-    /// system doesn't need platform filtering for the fields it reads) -
-    /// just discard them so they don't get mistaken for the next key.
     fn skip_conditional(&mut self) {
         self.skip_trivia();
         if self.peek() == Some('[') {
@@ -378,22 +327,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Render `value` (almost always a [`Vdf::Obj`]) back into text VDF, under
-/// `root_key`, matching the exact on-disk formatting real Steam itself
-/// writes: one literal tab character per nesting level, a tab (not a
-/// space) between a same-line key and its value, and the opening/closing
-/// `{`/`}` of a nested object each on their own line at the owning key's
-/// indent depth. Confirmed byte-for-byte (`od -c`) against a real
-/// `libraryfolders.vdf` fixture bundled with the `keyvalues-parser` crate
-/// (`LovecraftianHorror/vdf-rs`, `keyvalues-serde/examples/libraryfolders.vdf`) -
-/// every line is `{tabs}"key"\t"value"\n` or `{tabs}"key"\n{tabs}{\n...{tabs}}\n`,
-/// and the file ends with exactly one trailing newline after the final `}`.
-///
-/// This is the writer side of this module's hand-rolled, intentionally
-/// small VDF support (see module docs for why no existing crate was used),
-/// needed now that `steam-install`'s `acf` module writes real
-/// `appmanifest_<id>.acf` files rather than only ever parsing VDF that
-/// Steam itself produced.
 pub fn write(root_key: &str, value: &Vdf) -> String {
     let mut out = String::new();
     write_quoted_key(&mut out, root_key);
@@ -419,9 +352,7 @@ fn write_quoted_key(out: &mut String, s: &str) {
 
 fn write_value(out: &mut String, value: &Vdf, depth: usize) {
     match value {
-        // A bare top-level string value (no real appmanifest needs this -
-        // the root is always an object - but handled so `write` never
-        // panics on an unusual tree).
+
         Vdf::Str(s) => write_quoted_key(out, s),
         Vdf::Obj(pairs) => {
             out.push_str(&"\t".repeat(depth));
@@ -443,10 +374,7 @@ fn write_value(out: &mut String, value: &Vdf, depth: usize) {
             }
             out.push_str(&"\t".repeat(depth));
             out.push('}');
-            // A nested object's closing brace needs its own newline too,
-            // except the very last one (the root's), which `write` itself
-            // appends - handled by always adding it here and letting
-            // `write` add exactly one more after the top-level call.
+
             if depth > 0 {
                 out.push('\n');
             }
@@ -473,37 +401,35 @@ impl fmt::Display for Vdf {
 mod tests {
     use super::*;
 
-    /// Build a binary-KV schema blob: nested blocks are `0x00 key\0 ... 0x08`,
-    /// strings are `0x01 key\0 value\0`.
     fn binary_schema() -> Vec<u8> {
         let mut data = Vec::new();
-        data.push(0x00); // root block, empty key
         data.push(0x00);
-        data.push(0x00); // stats block
+        data.push(0x00);
+        data.push(0x00);
         data.extend_from_slice(b"stats\0");
-        data.push(0x00); // stat "4"
+        data.push(0x00);
         data.extend_from_slice(b"4\0");
-        data.push(0x00); // bits
+        data.push(0x00);
         data.extend_from_slice(b"bits\0");
-        data.push(0x00); // bit "0"
+        data.push(0x00);
         data.extend_from_slice(b"0\0");
         data.push(0x01);
         data.extend_from_slice(b"name\0");
         data.extend_from_slice(b"ACH_FIRST\0");
-        data.push(0x00); // display
+        data.push(0x00);
         data.extend_from_slice(b"display\0");
-        data.push(0x00); // name
+        data.push(0x00);
         data.extend_from_slice(b"name\0");
         data.push(0x01);
         data.extend_from_slice(b"english\0");
         data.extend_from_slice(b"First!\0");
-        data.push(0x08); // end display/name
-        data.push(0x08); // end display
-        data.push(0x08); // end bit 0
-        data.push(0x08); // end bits
-        data.push(0x08); // end stat 4
-        data.push(0x08); // end stats
-        data.push(0x08); // end root
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
         data
     }
 
@@ -625,10 +551,7 @@ mod tests {
 
     #[test]
     fn write_matches_real_steam_formatting_byte_for_byte() {
-        // Matches the exact bytes of a real libraryfolders.vdf fixture
-        // (od -c'd against keyvalues-parser's bundled example): one tab
-        // per depth, tab (not space) between a same-line key and value,
-        // braces on their own line, one trailing newline.
+
         let value = Vdf::Obj(vec![(
             "0".to_string(),
             Vdf::Obj(vec![("path".to_string(), Vdf::Str("C:\\Steam".to_string()))]),
@@ -666,8 +589,41 @@ mod tests {
         let value = Vdf::Obj(vec![("na\"me".to_string(), Vdf::Str("C:\\Games\\Foo".to_string()))]);
         let rendered = write("root", &value);
         assert_eq!(rendered, "\"root\"\n{\n\t\"na\\\"me\"\t\"C:\\\\Games\\\\Foo\"\n}\n");
-        // and it parses back to the original, unescaped values
+
         let (_, parsed) = parse(&rendered).unwrap();
         assert_eq!(parsed.get("na\"me").unwrap().as_str(), Some("C:\\Games\\Foo"));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn any_vdf() -> impl Strategy<Value = Vdf> {
+        let leaf = any::<String>().prop_map(Vdf::Str);
+        leaf.prop_recursive(4, 32, 5, |inner| {
+            prop::collection::vec((any::<String>(), inner), 0..5).prop_map(Vdf::Obj)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn write_then_parse_gives_the_same_tree(value in any_vdf()) {
+            let text = write("root", &value);
+            let (key, parsed) = parse(&text).unwrap();
+            prop_assert_eq!(key, "root");
+            prop_assert_eq!(parsed, value);
+        }
+
+        #[test]
+        fn text_parse_never_panics(input in any::<String>()) {
+            let _ = parse(&input);
+        }
+
+        #[test]
+        fn binary_parse_never_panics(data in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = parse_binary(&data);
+        }
     }
 }

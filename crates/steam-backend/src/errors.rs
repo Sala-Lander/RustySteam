@@ -1,10 +1,3 @@
-//! Friendly error texts for downloads, updates and game launches.
-//!
-//! Raw errors from the operating system, the CDN client and the launcher are
-//! often one line of jargon ("os error 112"). These helpers keep the useful
-//! part, explain what happened and say what the user can do.
-
-/// Turn a download, update or file-check error into a clear message.
 pub fn download_error(message: &str) -> String {
     let cleaned = message.trim();
     let cleaned = cleaned.strip_prefix("Download failed:").map(str::trim).unwrap_or(cleaned);
@@ -29,7 +22,7 @@ pub fn download_error(message: &str) -> String {
     if has("os error 2") || has("os error 3") || has("cannot find the path") || has("cannot find the file") || has("no such file") {
         return "A folder or file of the game is missing. Check the install folder in Settings and try again.".to_string();
     }
-    // These already say what is wrong in plain words.
+
     if has("steam refused")
         || has("no downloadable content")
         || has("no download server")
@@ -69,7 +62,6 @@ pub fn download_error(message: &str) -> String {
     format!("The download did not finish: {cleaned}")
 }
 
-/// Turn a launch error into a clear message.
 pub fn launch_error(message: &str) -> String {
     let cleaned = message.trim();
     let cleaned = cleaned
@@ -79,7 +71,6 @@ pub fn launch_error(message: &str) -> String {
     let lower = cleaned.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
 
-    // Friendly messages made by the backend itself stay as they are.
     if has("install the game first") || has("stop the game first") || has("not installed") {
         return cleaned.to_string();
     }

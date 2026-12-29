@@ -1,18 +1,3 @@
-//! Steam achievements: the achievement list of a game and the account's
-//! unlock state.
-//!
-//! Reading uses Steam's `Player` service: `GetGameAchievements` gives the
-//! list (names, descriptions, icons, hidden flag, global unlock share) and
-//! `GetUserAchievements` gives what the account unlocked and when.
-//!
-//! Changing an unlock goes back the way the real game does it: Steam keeps
-//! achievements as bits in a stats block, so the client asks for the game's
-//! stats and schema (`CMsgClientGetUserStats`), flips the bit, and stores
-//! all stats again (`CMsgClientStoreUserStats2`). Steam only shares an
-//! account's own stats while it is "playing" the game, so these two calls
-//! briefly mark the game as played and put the real playing state back
-//! straight after.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,14 +19,10 @@ use steam_vdf::Vdf;
 use crate::model::{Achievement, AppId};
 use crate::paths;
 
-/// `EResult::OK`.
 const ERESULT_OK: i32 = 1;
-/// Steam only serves private user stats while the game is marked as played.
-/// Wait this long after marking it before asking again.
+
 const PLAYING_DELAY: Duration = Duration::from_millis(600);
 
-/// One achievement definition from the binary stats schema: which stats
-/// block and bit it lives in, plus the text fields the schema carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AchievementDef {
     pub stat_id: u32,
@@ -51,12 +32,10 @@ pub(crate) struct AchievementDef {
     pub description: Option<String>,
 }
 
-/// Why loading or saving achievements failed, with a message ready for the
-/// user.
 #[derive(Debug)]
 pub enum SetError {
     Session(SessionError),
-    /// Steam answered, but refused or could not handle the change.
+
     Refused(String),
 }
 
@@ -77,7 +56,6 @@ impl SetError {
     }
 }
 
-/// A friendly text for a failed achievements read.
 pub fn load_error(error: &SessionError) -> String {
     match error {
         SessionError::ServiceMethodFailed { eresult, .. } => {
@@ -88,9 +66,6 @@ pub fn load_error(error: &SessionError) -> String {
     }
 }
 
-// -- reading from Steam ------------------------------------------------------
-
-/// Read the achievements of one game and the account's unlock state.
 pub async fn fetch(session: &mut LoggedOnSession, steam_id: u64, app_id: AppId) -> Result<Vec<Achievement>, SessionError> {
     let request = CPlayerGetGameAchievementsRequest {
         appid: Some(app_id.0),
@@ -113,7 +88,6 @@ pub async fn fetch(session: &mut LoggedOnSession, steam_id: u64, app_id: AppId) 
     Ok(build_achievements(app_id, &schema, &user))
 }
 
-/// Join the game's achievement list with the account's unlocked ones.
 fn build_achievements(
     app_id: AppId,
     schema: &CPlayerGetGameAchievementsResponse,
@@ -158,7 +132,7 @@ fn build_achievements(
             .filter(|desc| !desc.is_empty())
             .map(str::to_string)
             .unwrap_or_default();
-        // Steam hides the name and description of a locked secret achievement.
+
         let (name, description) = if hidden && !unlocked {
             (
                 "Hidden achievement".to_string(),
@@ -175,7 +149,7 @@ fn build_achievements(
             .or_else(|| color_url.clone());
         let cached_icon = |gray: bool| -> Option<String> {
             let path = icon_cache_path(&dir, app_id, internal_name, gray);
-            path.is_file().then(|| path.to_string_lossy().into_owned())
+            non_empty_file(&path).then(|| path.to_string_lossy().into_owned())
         };
         let icon_path = cached_icon(false);
         let icon_gray_path = cached_icon(true);
@@ -203,7 +177,6 @@ fn build_achievements(
     list
 }
 
-/// Turn the icon path Steam sent into a full image URL.
 fn icon_url(app_id: AppId, raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -227,7 +200,6 @@ fn icon_url(app_id: AppId, raw: &str) -> Option<String> {
     ))
 }
 
-/// Where one achievement icon is cached on disk.
 pub(crate) fn icon_cache_path(dir: &Path, app_id: AppId, internal_name: &str, gray: bool) -> PathBuf {
     let mut hasher = Sha1::new();
     hasher.update(internal_name.as_bytes());
@@ -236,17 +208,18 @@ pub(crate) fn icon_cache_path(dir: &Path, app_id: AppId, internal_name: &str, gr
     dir.join(format!("{}-{}-{look}.img", app_id.0, &digest[..16]))
 }
 
-// -- icon downloads ----------------------------------------------------------
-
-/// One icon fetch the background task should do for an achievement.
 pub(crate) struct IconTask {
     pub internal_name: String,
-    /// Cached color icon path (already on disk), when there is one.
+
     pub color_path: Option<String>,
-    /// URL and target file of the color icon, when it still must download.
+
     pub color_download: Option<(String, PathBuf)>,
     pub gray_path: Option<String>,
     pub gray_download: Option<(String, PathBuf)>,
+}
+
+fn non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).map(|meta| meta.is_file() && meta.len() > 0).unwrap_or(false)
 }
 
 fn plan_icon(
@@ -257,7 +230,7 @@ fn plan_icon(
     url: Option<&str>,
 ) -> (Option<String>, Option<(String, PathBuf)>) {
     let path = icon_cache_path(dir, app_id, internal_name, gray);
-    if path.is_file() {
+    if non_empty_file(&path) {
         return (Some(path.to_string_lossy().into_owned()), None);
     }
     match url.map(str::trim).filter(|url| !url.is_empty()) {
@@ -266,8 +239,6 @@ fn plan_icon(
     }
 }
 
-/// The icon work still left for a list of achievements: missing files to
-/// download and cached paths the snapshot does not know yet.
 pub(crate) fn plan_icons(dir: &Path, app_id: AppId, achievements: &[Achievement]) -> Vec<IconTask> {
     let mut tasks = Vec::new();
     for achievement in achievements {
@@ -299,21 +270,36 @@ pub(crate) fn plan_icons(dir: &Path, app_id: AppId, achievements: &[Achievement]
     tasks
 }
 
-/// Download one icon file into the cache. Returns its path on success.
 pub(crate) async fn download_icon(http: &reqwest::Client, url: &str, path: &Path) -> Option<String> {
     let bytes = crate::art::fetch(http, url).await?;
+    if bytes.is_empty() {
+        return None;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    std::fs::write(path, bytes).ok()?;
+
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "img-tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::write(&temp, &bytes).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return None;
+    }
+    if std::fs::rename(&temp, path).is_err() {
+
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&temp, path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        }
+    }
     Some(path.to_string_lossy().into_owned())
 }
 
-// -- changing an unlock ------------------------------------------------------
-
-/// A game the account is "playing" on Steam. RustySteam reports it with
-/// `CMsgClientGamesPlayed`, so friends see what is being played and Steam
-/// treats the account as in-game while the process runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayingGame {
     pub game_id: u64,
@@ -321,7 +307,6 @@ pub struct PlayingGame {
     pub process_id: Option<u32>,
 }
 
-/// Tell Steam which game the client is in (`None`: no game).
 pub(crate) async fn send_presence(session: &mut LoggedOnSession, game: Option<&PlayingGame>) -> Result<(), SessionError> {
     let games_played = match game {
         Some(game) => vec![GamePlayed {
@@ -339,17 +324,12 @@ pub(crate) async fn send_presence(session: &mut LoggedOnSession, game: Option<&P
     session.send_message(K_EMSG_CLIENT_GAMES_PLAYED, &message).await
 }
 
-/// The game's stats and achievement data as loaded from Steam.
 struct LegacyStats {
     response: CMsgClientGetUserStatsResponse,
     crc_stats: u32,
     blocks: Vec<AchievementBlocks>,
 }
 
-/// Unlock or lock one achievement on Steam. Returns the unlock time to show
-/// (the existing time when it was already in that state, or now for a new
-/// unlock; 0 for a lock). `running` is the game that is already reported as
-/// playing, if any; the playing state is put back the way it was afterwards.
 pub async fn set_unlocked(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -367,14 +347,12 @@ pub async fn set_unlocked(
     let mut marked = target_is_running;
     let outcome = set_unlocked_step(session, steam_id, app_id, internal_name, unlocked, &mut marked, &target).await;
     if marked && !target_is_running {
-        // Put back what Steam knew before (the running game, or no game).
+
         let _ = send_presence(session, running).await;
     }
     outcome
 }
 
-/// One unlock/lock change while Steam treats `target` as the played game.
-/// `marked` tracks whether Steam was told that `target` is played.
 async fn set_unlocked_step(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -475,7 +453,6 @@ async fn set_unlocked_step(
     }
 }
 
-/// The achievement block's value with one bit set or cleared.
 fn next_stat_value(current: u32, bit: u32, unlocked: bool) -> u32 {
     let mask = 1u32 << bit;
     if unlocked {
@@ -485,9 +462,6 @@ fn next_stat_value(current: u32, bit: u32, unlocked: bool) -> u32 {
     }
 }
 
-/// The current bitfield value of an achievement block stat. Steam sends the
-/// stats list with every value; when a block is missing from it, rebuild
-/// the bits from the unlock times instead.
 fn current_bits(stats: &LegacyStats, stat_id: u32) -> u32 {
     if let Some(stat) = stats
         .response
@@ -514,9 +488,7 @@ fn current_bits(stats: &LegacyStats, stat_id: u32) -> u32 {
 
 fn store_refused(eresult: i32, unlocked: bool) -> String {
     match eresult {
-        // InvalidParam / AccessDenied: Steam rejects a whole batch when one
-        // achievement belongs to DLC the account does not own or to an
-        // archived set.
+
         8 | 15 if unlocked => {
             "Steam refused this change. The achievement may belong to DLC you do not own, or to an archived set."
                 .to_string()
@@ -527,7 +499,6 @@ fn store_refused(eresult: i32, unlocked: bool) -> String {
     }
 }
 
-/// Ask Steam for the game's stats and achievement schema once.
 async fn get_legacy_stats(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -551,9 +522,6 @@ async fn get_legacy_stats(
         .await
 }
 
-/// Read the game's stats and schema. When Steam does not serve the account's
-/// own stats right away, mark the game as played for a moment and ask
-/// again. The caller puts the playing state back afterwards.
 async fn load_legacy_stats(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -586,11 +554,6 @@ async fn load_legacy_stats(
     })
 }
 
-// -- binary stats schema -----------------------------------------------------
-
-/// Read the achievement definitions out of Steam's binary stats schema.
-/// Achievements are the `bits` under a numbered stat; their bits carry the
-/// API name and a `display` block with the localized name and description.
 pub(crate) fn parse_schema(schema: &[u8]) -> Vec<AchievementDef> {
     let Ok(root) = steam_vdf::parse_binary(schema) else {
         return Vec::new();
@@ -634,8 +597,6 @@ pub(crate) fn parse_schema(schema: &[u8]) -> Vec<AchievementDef> {
     defs
 }
 
-/// The `stats` block of a schema tree. Some games wrap the schema in one
-/// extra block (the app id); some send the stat entries at the top level.
 fn find_stats(root: &Vdf) -> Option<&Vdf> {
     if let Some(stats) = root.get("stats") {
         return Some(stats);
@@ -655,8 +616,6 @@ fn find_stats(root: &Vdf) -> Option<&Vdf> {
     None
 }
 
-/// A `display` text field: either a plain string or a block keyed by
-/// language, where English is preferred and any non-empty text is next.
 fn localized(node: &Vdf, key: &str) -> Option<String> {
     let field = node.get(key)?;
     if let Some(text) = field.as_str() {
@@ -682,6 +641,467 @@ fn localized(node: &Vdf, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+use super::*;
+
+impl Actor {
+
+    pub(crate) async fn on_achievements_load(&mut self, app_id: AppId) {
+        let snapshot = match self.ach_snapshots.get(&app_id) {
+            Some(existing) => {
+                let mut copy = existing.clone();
+                copy.loading = true;
+                copy.error = None;
+                copy
+            }
+            None => AchievementsSnapshot {
+                app_id,
+                loading: true,
+                error: None,
+                achievements: Vec::new(),
+                updated_unix: 0,
+            },
+        };
+        self.ach_snapshots.insert(app_id, snapshot.clone());
+        self.emit(Event::Achievements(snapshot)).await;
+        let running_this = matches!(&self.ach_running, Some(AchJob::Load(id)) if *id == app_id);
+
+        self.pending_ach.retain(|job| match job {
+            AchJob::Load(id) => *id == app_id,
+            AchJob::Set { .. } | AchJob::Presence { .. } => true,
+        });
+        let queued = self
+            .pending_ach
+            .iter()
+            .any(|job| matches!(job, AchJob::Load(id) if *id == app_id));
+        if !queued && !running_this {
+            self.pending_ach.push_back(AchJob::Load(app_id));
+            self.start_ach_job();
+        }
+    }
+
+    pub(crate) async fn on_achievement_set(&mut self, app_id: AppId, internal_name: String, unlocked: bool) {
+        if self.account.is_none() {
+            return;
+        }
+
+        if !self.developer_mode {
+            self.emit(Event::AchievementSet {
+                app_id,
+                internal_name,
+                unlocked,
+                failed: Some("Developer mode is off. Turn it on in Settings to change achievements.".to_string()),
+            })
+            .await;
+            return;
+        }
+
+        if self.read_only {
+            self.emit(Event::AchievementSet {
+                app_id,
+                internal_name,
+                unlocked,
+                failed: Some("Read-only mode is on. Turn it off in Settings to change achievements.".to_string()),
+            })
+            .await;
+            return;
+        }
+
+        if update_pending_ach(&mut self.pending_ach, app_id, &internal_name, unlocked) {
+            return;
+        }
+        if self.pending_ach.len() >= 64 {
+            self.emit(Event::AchievementSet {
+                app_id,
+                internal_name,
+                unlocked,
+                failed: Some("Too many changes are waiting. Try again in a moment.".to_string()),
+            })
+            .await;
+            return;
+        }
+        let running = self.running_presence();
+        self.pending_ach.push_back(AchJob::Set { app_id, internal_name, unlocked, running });
+        self.start_ach_job();
+    }
+
+    pub(crate) fn running_presence(&self) -> Option<PlayingGame> {
+        let running = self.running.as_ref()?;
+        Some(PlayingGame {
+            game_id: running.session.app_id.0 as u64,
+            name: self.game_name(running.session.app_id),
+            process_id: Some(running.child.id()),
+        })
+    }
+
+    pub(crate) fn enqueue_presence(&mut self, game: Option<PlayingGame>) {
+        if self.account.is_none() {
+            return;
+        }
+        self.pending_ach.push_back(AchJob::Presence { game });
+    }
+
+    pub(crate) fn queue_presence(&mut self, game: Option<PlayingGame>) {
+        self.enqueue_presence(game);
+        self.start_ach_job();
+    }
+
+    pub(crate) fn start_ach_job(&mut self) {
+        if self.ach_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(job) = self.pending_ach.pop_front() else {
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            self.pending_ach.push_front(job);
+            return;
+        };
+        let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        self.ach_running = Some(job.clone());
+        self.ach_task = Some(Box::pin(run_ach_job(session, steam_id, job)));
+    }
+
+    pub(crate) async fn on_ach_end(&mut self, end: AchEnd) {
+        self.ach_task = None;
+        self.ach_running = None;
+        let friends_changed = self.apply_pushes(end.pushes);
+        if end.dead || end.session.is_none() {
+            self.session = None;
+            self.on_dead_connection();
+        } else if let Some(session) = end.session {
+            self.session = Some(session);
+        }
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        match end.outcome {
+            AchOutcome::Loaded { app_id, result } => {
+                let mut start_icons = false;
+                let snapshot = self
+                    .ach_snapshots
+                    .entry(app_id)
+                    .or_insert_with(|| AchievementsSnapshot {
+                        app_id,
+                        loading: false,
+                        error: None,
+                        achievements: Vec::new(),
+                        updated_unix: 0,
+                    });
+                snapshot.loading = false;
+                let had_snapshot = snapshot.updated_unix != 0 && !snapshot.achievements.is_empty();
+                let before: Vec<String> = snapshot
+                    .achievements
+                    .iter()
+                    .filter(|achievement| achievement.unlocked)
+                    .map(|achievement| achievement.internal_name.clone())
+                    .collect();
+                let mut fresh_achievements: Vec<String> = Vec::new();
+                match result {
+                    Ok(list) => {
+                        start_icons = !list.is_empty();
+                        if had_snapshot {
+                            fresh_achievements = list
+                                .iter()
+                                .filter(|achievement| achievement.unlocked && !before.contains(&achievement.internal_name))
+                                .map(|achievement| achievement.name.clone())
+                                .collect();
+                        }
+                        snapshot.achievements = list;
+                        snapshot.error = None;
+                        snapshot.updated_unix = library::unix_now();
+                    }
+                    Err(error) => snapshot.error = Some(achievements::load_error(&error)),
+                }
+                let snapshot = snapshot.clone();
+                self.emit(Event::Achievements(snapshot)).await;
+                for name in fresh_achievements {
+                    let game = self.game_name(app_id);
+                    self.notify(
+                        NotificationKind::Achievement,
+                        format!("Achievement unlocked: {name}"),
+                        format!("{game} · {name}"),
+                    )
+                    .await;
+                }
+                if start_icons {
+                    self.start_ach_icons(app_id);
+                }
+            }
+            AchOutcome::Saved { app_id, internal_name, unlocked, unlock_time } => {
+                let mut updated = None;
+                if let Some(snapshot) = self.ach_snapshots.get_mut(&app_id) {
+                    if let Some(achievement) = snapshot
+                        .achievements
+                        .iter_mut()
+                        .find(|achievement| achievement.internal_name == internal_name)
+                    {
+                        achievement.unlocked = unlocked;
+                        achievement.unlock_time = unlock_time;
+                        snapshot.updated_unix = library::unix_now();
+                    }
+                    updated = Some(snapshot.clone());
+                }
+                if let Some(snapshot) = updated {
+                    self.emit(Event::Achievements(snapshot)).await;
+                }
+                self.emit(Event::AchievementSet {
+                    app_id,
+                    internal_name: internal_name.clone(),
+                    unlocked,
+                    failed: None,
+                })
+                .await;
+                if unlocked {
+                    let name = self
+                        .ach_snapshots
+                        .get(&app_id)
+                        .and_then(|snapshot| {
+                            snapshot
+                                .achievements
+                                .iter()
+                                .find(|achievement| achievement.internal_name == internal_name)
+                                .map(|achievement| achievement.name.clone())
+                        })
+                        .unwrap_or_else(|| internal_name.clone());
+                    let game = self.game_name(app_id);
+                    self.notify(
+                        NotificationKind::Achievement,
+                        format!("Achievement unlocked: {name}"),
+                        format!("{game} · {name}"),
+                    )
+                    .await;
+                }
+            }
+            AchOutcome::SaveFailed { app_id, internal_name, unlocked, message } => {
+                self.emit(Event::AchievementSet {
+                    app_id,
+                    internal_name,
+                    unlocked,
+                    failed: Some(message),
+                })
+                .await;
+            }
+            AchOutcome::Presence => {}
+        }
+        self.resume_pending().await;
+    }
+
+    pub(crate) fn start_ach_icons(&mut self, app_id: AppId) {
+        if self.ach_icons_task.is_some() {
+            self.ach_icons_wanted = Some(app_id);
+            return;
+        }
+        let Some(snapshot) = self.ach_snapshots.get(&app_id) else {
+            return;
+        };
+        let tasks = achievements::plan_icons(&paths::achievement_icon_dir(), app_id, &snapshot.achievements);
+        if tasks.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let http = self.art_http.clone();
+        self.ach_icons_task = Some(Box::pin(async move {
+            for task in tasks {
+                let mut color = task.color_path;
+                if let Some((url, path)) = task.color_download {
+                    color = achievements::download_icon(&http, &url, &path).await;
+                }
+                let mut gray = task.gray_path;
+                if let Some((url, path)) = task.gray_download {
+                    gray = achievements::download_icon(&http, &url, &path).await;
+                }
+                if tx.send((app_id, task.internal_name, color, gray)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.ach_icons_rx = Some(rx);
+    }
+
+    pub(crate) async fn apply_ach_icon(&mut self, message: AchIconMsg) {
+        let (app_id, internal_name, icon_path, icon_gray_path) = message;
+        let mut updated = None;
+        if let Some(snapshot) = self.ach_snapshots.get_mut(&app_id) {
+            if let Some(achievement) = snapshot
+                .achievements
+                .iter_mut()
+                .find(|achievement| achievement.internal_name == internal_name)
+            {
+                achievement.icon_path = icon_path;
+                achievement.icon_gray_path = icon_gray_path;
+                updated = Some(snapshot.clone());
+            }
+        }
+        if let Some(snapshot) = updated {
+            self.emit(Event::Achievements(snapshot)).await;
+        }
+    }
+
+    pub(crate) async fn on_ach_icons(&mut self, message: Option<AchIconMsg>) {
+        match message {
+            Some(message) => self.apply_ach_icon(message).await,
+            None => {
+                self.ach_icons_task = None;
+                self.ach_icons_rx = None;
+                if let Some(next) = self.ach_icons_wanted.take() {
+                    self.start_ach_icons(next);
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn on_ach_icons_job(&mut self) {
+
+        let mut pending = Vec::new();
+        if let Some(rx) = self.ach_icons_rx.as_mut() {
+            while let Ok(message) = rx.try_recv() {
+                pending.push(message);
+            }
+        }
+        self.ach_icons_task = None;
+        self.ach_icons_rx = None;
+        for message in pending {
+            self.apply_ach_icon(message).await;
+        }
+        if let Some(next) = self.ach_icons_wanted.take() {
+            self.start_ach_icons(next);
+        }
+    }
+
+    pub(crate) fn queue_achievements_refresh(&mut self, app_id: AppId) {
+        if self.account.is_none() || !self.ach_snapshots.contains_key(&app_id) {
+            return;
+        }
+        let queued = self
+            .pending_ach
+            .iter()
+            .any(|job| matches!(job, AchJob::Load(id) if *id == app_id));
+        if !queued {
+            self.pending_ach.push_back(AchJob::Load(app_id));
+        }
+        self.start_ach_job();
+    }
+}
+
+pub(crate) type AchFuture = Pin<Box<dyn Future<Output = AchEnd> + Send>>;
+
+pub(crate) type AchIconsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[derive(Debug, Clone)]
+pub(crate) enum AchJob {
+    Load(AppId),
+    Set {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        running: Option<PlayingGame>,
+    },
+    Presence { game: Option<PlayingGame> },
+}
+
+fn update_pending_ach(
+    pending: &mut std::collections::VecDeque<AchJob>,
+    app_id: AppId,
+    internal_name: &str,
+    unlocked: bool,
+) -> bool {
+    for job in pending.iter_mut() {
+        if let AchJob::Set {
+            app_id: queued_app,
+            internal_name: queued_name,
+            unlocked: queued_unlocked,
+            ..
+        } = job
+        {
+            if *queued_app == app_id && queued_name == internal_name {
+                *queued_unlocked = unlocked;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) struct AchEnd {
+    session: Option<LoggedOnSession>,
+    outcome: AchOutcome,
+    pushes: Vec<RawMessage>,
+    dead: bool,
+}
+
+pub(crate) enum AchOutcome {
+    Loaded {
+        app_id: AppId,
+        result: Result<Vec<Achievement>, SessionError>,
+    },
+    Saved {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        unlock_time: u64,
+    },
+    SaveFailed {
+        app_id: AppId,
+        internal_name: String,
+        unlocked: bool,
+        message: String,
+    },
+
+    Presence,
+}
+
+pub(crate) type AchIconMsg = (AppId, String, Option<String>, Option<String>);
+
+pub(crate) async fn run_ach_job(mut session: LoggedOnSession, steam_id: u64, job: AchJob) -> AchEnd {
+    match job {
+        AchJob::Load(app_id) => {
+            let result = achievements::fetch(&mut session, steam_id, app_id).await;
+            let dead = matches!(&result, Err(error) if library::session_dead(error));
+            let pushes = session.take_unsolicited();
+            AchEnd {
+                session: if dead { None } else { Some(session) },
+                outcome: AchOutcome::Loaded { app_id, result },
+                pushes,
+                dead,
+            }
+        }
+        AchJob::Set { app_id, internal_name, unlocked, running } => {
+            let result = achievements::set_unlocked(
+                &mut session,
+                steam_id,
+                app_id,
+                &internal_name,
+                unlocked,
+                running.as_ref(),
+            )
+            .await;
+            let dead = matches!(&result, Err(error) if error.dead());
+            let pushes = session.take_unsolicited();
+            let outcome = match result {
+                Ok(unlock_time) => AchOutcome::Saved { app_id, internal_name, unlocked, unlock_time },
+                Err(error) => AchOutcome::SaveFailed { app_id, internal_name, unlocked, message: error.message() },
+            };
+            AchEnd {
+                session: if dead { None } else { Some(session) },
+                outcome,
+                pushes,
+                dead,
+            }
+        }
+        AchJob::Presence { game } => {
+            let result = achievements::send_presence(&mut session, game.as_ref()).await;
+            let dead = matches!(&result, Err(error) if library::session_dead(error));
+            let pushes = session.take_unsolicited();
+            AchEnd {
+                session: if dead { None } else { Some(session) },
+                outcome: AchOutcome::Presence,
+                pushes,
+                dead,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,11 +1109,10 @@ mod tests {
         c_player_get_game_achievements_response as game_ach, c_player_get_user_achievements_response as user_ach,
     };
 
-    /// Binary-KV schema with one stats block (stat 4) and two achievements.
     fn synthetic_schema() -> Vec<u8> {
         let mut data = Vec::new();
         data.push(0x00);
-        data.push(0x00); // root block, empty key
+        data.push(0x00);
         data.push(0x00);
         data.extend_from_slice(b"stats\0");
         data.push(0x00);
@@ -715,22 +1134,43 @@ mod tests {
             data.extend_from_slice(b"english\0");
             data.extend_from_slice(display.as_bytes());
             data.push(0);
-            data.push(0x08); // end display/name
+            data.push(0x08);
             data.push(0x00);
             data.extend_from_slice(b"desc\0");
             data.push(0x01);
             data.extend_from_slice(b"english\0");
             data.extend_from_slice(format!("Do {name}").as_bytes());
             data.push(0);
-            data.push(0x08); // end display/desc
-            data.push(0x08); // end display
-            data.push(0x08); // end bit
+            data.push(0x08);
+            data.push(0x08);
+            data.push(0x08);
         }
-        data.push(0x08); // end bits
-        data.push(0x08); // end stat 4
-        data.push(0x08); // end stats
-        data.push(0x08); // end root
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
+        data.push(0x08);
         data
+    }
+
+    #[test]
+    fn a_second_change_updates_the_waiting_job() {
+        let mut pending = std::collections::VecDeque::new();
+        pending.push_back(AchJob::Set {
+            app_id: AppId(440),
+            internal_name: "ACH_FIRST".to_string(),
+            unlocked: true,
+            running: None,
+        });
+        assert!(update_pending_ach(&mut pending, AppId(440), "ACH_FIRST", false));
+        assert_eq!(pending.len(), 1);
+        match &pending[0] {
+            AchJob::Set { unlocked, .. } => assert!(!unlocked),
+            other => panic!("unexpected job: {other:?}"),
+        }
+
+        assert!(!update_pending_ach(&mut pending, AppId(440), "ACH_SECOND", true));
+        assert!(!update_pending_ach(&mut pending, AppId(620), "ACH_FIRST", true));
+        assert_eq!(pending.len(), 1);
     }
 
     #[test]

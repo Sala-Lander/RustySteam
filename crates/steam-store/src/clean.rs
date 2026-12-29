@@ -1,6 +1,3 @@
-//! Turn Steam Store BBCode and HTML descriptions into clean text for iced.
-
-/// Strip HTML tags, BBCode tags and decode the common HTML entities.
 pub fn clean_text(input: &str) -> String {
     let without_html = strip_html(input);
     let without_bbcode = strip_bbcode(&without_html);
@@ -14,7 +11,7 @@ fn strip_html(input: &str) -> String {
     while let Some(pos) = rest.find('<') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
-        // A '<' with no '>' is literal text.
+
         let Some(end) = after.find('>') else {
             out.push_str(&rest[pos..]);
             return out;
@@ -31,21 +28,20 @@ fn strip_html(input: &str) -> String {
         let self_closing = tag.trim_end().ends_with('/');
         match name.as_str() {
             "br" => {
-                // A closing tag such as </br> adds no extra line.
+
                 if !closing {
                     push_break(&mut out);
                 }
             }
             "p" | "div" | "li" | "ul" | "ol" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
                 push_break(&mut out);
-                // Only an opening <li> gets a bullet. A closing </li> only
-                // starts a new line, so there are no empty bullets.
+
                 if name == "li" && !closing {
                     out.push_str("• ");
                 }
             }
             "script" | "style" | "svg" if !closing && !self_closing => {
-                // Drop the element's text too, up to its closing tag.
+
                 let remainder = &after[end + 1..];
                 let lower = remainder.to_ascii_lowercase();
                 let close = format!("</{name}");
@@ -55,7 +51,7 @@ fn strip_html(input: &str) -> String {
                         continue;
                     }
                 }
-                // No closing tag: the rest of the text belongs to the element.
+
                 return out;
             }
             _ => {}
@@ -66,9 +62,6 @@ fn strip_html(input: &str) -> String {
     out
 }
 
-/// Start a new line, unless the text already ends with a line break (or is
-/// still empty). This keeps `<li>...</li><li>...` on clean separate lines
-/// without empty lines between the items.
 fn push_break(out: &mut String) {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
@@ -82,7 +75,7 @@ fn strip_bbcode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'[' {
-            // Copy one full UTF-8 char.
+
             if let Some(ch) = input[i..].chars().next() {
                 out.push(ch);
                 i += ch.len_utf8();
@@ -107,7 +100,7 @@ fn strip_bbcode(input: &str) -> String {
             .to_string();
         match tag_name.as_str() {
             "img" => {
-                // Drop the image tag and everything up to its closing tag.
+
                 if let Some(close_rel) = lower[end..].find("[/img]") {
                     i = end + close_rel + "[/img]".len();
                 } else if let Some(close_rel) = lower[end..].find("[/IMG]") {
@@ -139,7 +132,7 @@ fn strip_bbcode(input: &str) -> String {
             }
             _ => {}
         }
-        // Unknown bracket text (for example [PC] in a game title): keep it.
+
         out.push('[');
         i += 1;
     }
@@ -204,7 +197,7 @@ fn tidy_lines(input: &str) -> String {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
     for raw_line in normalized.split('\n') {
-        // Keep intentional indentation out; collapse runs of spaces and tabs.
+
         let mut line = String::new();
         let mut last_space = false;
         for ch in raw_line.chars() {
@@ -220,7 +213,7 @@ fn tidy_lines(input: &str) -> String {
             }
         }
         let line = line.trim().to_string();
-        // Drop a bullet with no text behind it (for example from an empty <li>).
+
         if line == "•" {
             continue;
         }
@@ -238,7 +231,6 @@ fn tidy_lines(input: &str) -> String {
     lines.join("\n")
 }
 
-/// Shorten clean text for a card without cutting a word in the middle.
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();

@@ -1,11 +1,3 @@
-//! Fetching a depot's AES decryption key: `CMsgClientGetDepotDecryptionKey`
-//! request/response, a plain job-correlated message pair (not a service
-//! method) - `LoggedOnSession::call_message`, EMsg 5438/5439.
-//!
-//! The key comes back already plaintext: the CM channel itself is already
-//! encrypted end-to-end, so no additional wrapping is applied to the key
-//! in transit.
-
 use steam_cm::emsg::{
     K_EMSG_CLIENT_GET_DEPOT_DECRYPTION_KEY, K_EMSG_CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE,
     K_ERESULT_OK,
@@ -27,8 +19,6 @@ pub enum DepotKeyError {
     WrongKeyLength { got: usize },
 }
 
-/// Fetch and return the 32-byte AES depot key for `depot_id` (owned under
-/// `app_id`), used to decrypt that depot's manifest filenames and chunks.
 pub async fn get_depot_decryption_key(
     session: &mut LoggedOnSession,
     app_id: u32,

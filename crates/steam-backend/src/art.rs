@@ -1,23 +1,13 @@
-//! Game artwork from Steam's public image CDNs, stored in a local cache so
-//! the UI can show it.
-//!
-//! Newer apps only have art on the `shared.akamai.steamstatic.com` host with
-//! the `store_item_assets` path, while older apps use the Cloudflare host.
-//! Try both hosts and several file names, and use the store API's
-//! `header_image` / `background` as a last fallback, so a missing file on one
-//! host never leaves a game without art.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::model::AppId;
 
-/// Base URLs that serve Steam game art, in the order we try them.
 const HOSTS: [&str; 2] = [
     "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps",
     "https://cdn.cloudflare.steamstatic.com/steam/apps",
 ];
-/// Portrait cover files, then wide fallbacks (the UI crops them).
+
 const COVER_FILES: [&str; 5] = [
     "library_600x900.jpg",
     "library_600x900_2x.jpg",
@@ -25,7 +15,7 @@ const COVER_FILES: [&str; 5] = [
     "header.jpg",
     "capsule_616x353.jpg",
 ];
-/// Wide hero files, then wide fallbacks.
+
 const HERO_FILES: [&str; 4] = [
     "library_hero.jpg",
     "library_hero_2x.jpg",
@@ -33,10 +23,8 @@ const HERO_FILES: [&str; 4] = [
     "capsule_616x353.jpg",
 ];
 
-/// One HTTP client for all art downloads. Steam's image hosts expect a
-/// browser-like User-Agent; some of them refuse requests without one.
 pub fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::network_client_builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RustySteam/0.1")
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(8))
@@ -44,7 +32,6 @@ pub fn client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// Paths of the two cached files for one app.
 pub fn paths_for(cache_dir: &Path, app_id: AppId) -> (PathBuf, PathBuf) {
     (
         cache_dir.join(format!("{}-cover.jpg", app_id.0)),
@@ -52,7 +39,6 @@ pub fn paths_for(cache_dir: &Path, app_id: AppId) -> (PathBuf, PathBuf) {
     )
 }
 
-/// The cached art paths, when both files already exist.
 pub fn cached(cache_dir: &Path, app_id: AppId) -> Option<(String, String)> {
     let (cover, hero) = paths_for(cache_dir, app_id);
     if cover.is_file() && hero.is_file() {
@@ -62,7 +48,6 @@ pub fn cached(cache_dir: &Path, app_id: AppId) -> Option<(String, String)> {
     }
 }
 
-/// A small sanity check so an HTML error page is never saved as art.
 fn looks_like_image(bytes: &[u8]) -> bool {
     if bytes.len() < 12 {
         return false;
@@ -96,7 +81,6 @@ pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> 
     }
 }
 
-/// Try every host and file name for one kind of art.
 async fn fetch_candidates(http: &reqwest::Client, app_id: AppId, files: &[&str]) -> Option<Vec<u8>> {
     for host in HOSTS {
         for file in files {
@@ -109,8 +93,6 @@ async fn fetch_candidates(http: &reqwest::Client, app_id: AppId, files: &[&str])
     None
 }
 
-/// Pull the `header_image` and a wide background URL out of a store API
-/// reply. Used as a last fallback when every CDN file name failed.
 fn parse_store_assets(app_id: AppId, bytes: &[u8]) -> (Option<String>, Option<String>) {
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return (None, None);
@@ -148,9 +130,6 @@ async fn store_assets(http: &reqwest::Client, app_id: AppId) -> (Option<String>,
     parse_store_assets(app_id, &bytes)
 }
 
-/// Download the cover and hero for one app into the cache folder. A missing
-/// file is fetched again; existing valid files are reused. The hero falls
-/// back to the cover, and the cover falls back to the store API's header.
 pub async fn fetch_art(http: &reqwest::Client, cache_dir: &Path, app_id: AppId) -> Option<(String, String)> {
     let (cover_path, hero_path) = paths_for(cache_dir, app_id);
     let mut cover = read_existing(&cover_path);
@@ -184,8 +163,6 @@ pub async fn fetch_art(http: &reqwest::Client, cache_dir: &Path, app_id: AppId) 
         }
     }
 
-    // When only one of the two was found, use it for both so the game still
-    // gets artwork.
     if cover.is_none() && hero.is_none() {
         return None;
     }

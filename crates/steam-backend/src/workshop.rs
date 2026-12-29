@@ -1,8 +1,3 @@
-//! Background jobs for Steam Workshop: CM calls (browse, search, subscribed
-//! items, subscribe/unsubscribe, download preparation) and the download
-//! itself, using `steam-workshop`. The actor methods that drive them live
-//! here too.
-
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -15,41 +10,44 @@ use crate::library;
 use crate::model::{account_id_from_steam_id, AppId};
 use crate::{Actor, Event};
 
-/// "The game is not installed yet" message for Workshop downloads.
 pub const INSTALL_FIRST: &str = "Install the game first. Workshop items go into the game's library folder.";
-/// "One download at a time" message for Workshop downloads.
+
 pub const ONE_AT_A_TIME: &str = "Another Workshop item is downloading. Wait for it to finish.";
 
-/// One Workshop job that uses the CM session.
 #[derive(Debug, Clone)]
 pub enum WorkshopCmJob {
-    /// Browse or search the Workshop of one app, one page.
+
     Browse { app_id: AppId, sort: ws::WorkshopSort, search: String, page: u32 },
-    /// The account's subscribed items for one app.
+
     Subscribed { app_id: AppId },
-    /// Details of some item ids.
+
     Details { ids: Vec<u64> },
-    /// Subscribe to one item.
+
     Subscribe { app_id: AppId, item_id: u64 },
-    /// Remove one item from the subscriptions.
+
     Unsubscribe { app_id: AppId, item_id: u64 },
-    /// Get the depot key, manifest and server for one download.
+
     PrepareDownload { app_id: AppId, item: Box<ws::WorkshopItem> },
-    /// The account's votes for these items.
+
     UserVotes { ids: Vec<u64> },
-    /// Vote up (or take the vote back) on one item.
+
     Vote { item_id: u64, vote_up: bool },
-    /// The comment thread of one item.
+
     Comments { item: Box<ws::WorkshopItem> },
-    /// Post a comment on one item.
+
     PostComment { item: Box<ws::WorkshopItem>, text: String },
-    /// Subscribe to all items of one collection.
+
     SubscribeCollection { app_id: AppId, item_id: u64 },
 }
 
-/// What a CM Workshop job produced.
 pub enum WorkshopCmOutcome {
-    Browse { app_id: AppId, page: u32, result: Result<ws::WorkshopPage, String> },
+    Browse {
+        app_id: AppId,
+        page: u32,
+        sort: ws::WorkshopSort,
+        search: String,
+        result: Result<ws::WorkshopPage, String>,
+    },
     Subscribed { app_id: AppId, result: Result<ws::WorkshopPage, String> },
     Details { ids: Vec<u64>, result: Result<Vec<ws::WorkshopItem>, String> },
     Subscription { app_id: AppId, item_id: u64, subscribed: bool, failed: Option<String> },
@@ -61,8 +59,6 @@ pub enum WorkshopCmOutcome {
     CollectionSubscribed { app_id: AppId, item_id: u64, failed: Option<String> },
 }
 
-/// The end of one CM Workshop job: the session goes back to the actor, with
-/// any unsolicited pushes that arrived in the meantime.
 pub struct WorkshopCmEnd {
     pub session: Option<LoggedOnSession>,
     pub outcome: WorkshopCmOutcome,
@@ -77,7 +73,6 @@ fn fail(error: ws::WorkshopError, dead: &mut bool) -> String {
     error.user_message()
 }
 
-/// Run one CM Workshop job and hand the session back when it is done.
 pub async fn run_cm(
     mut session: LoggedOnSession,
     steam_id: u64,
@@ -90,7 +85,13 @@ pub async fn run_cm(
             let result = ws::query_files(&mut session, app_id.0, sort, &search, page)
                 .await
                 .map_err(|error| fail(error, &mut dead));
-            WorkshopCmOutcome::Browse { app_id, page, result }
+            WorkshopCmOutcome::Browse {
+                app_id,
+                page,
+                sort,
+                search,
+                result,
+            }
         }
         WorkshopCmJob::Subscribed { app_id } => {
             let result = ws::fetch_subscribed(&mut session, steam_id, app_id.0)
@@ -202,7 +203,6 @@ pub async fn run_cm(
 
 pub type WorkshopDownloadFuture = Pin<Box<dyn Future<Output = WorkshopDownloadEnd> + Send>>;
 
-/// The end of one Workshop download.
 pub struct WorkshopDownloadEnd {
     pub app_id: AppId,
     pub item_id: u64,
@@ -210,7 +210,6 @@ pub struct WorkshopDownloadEnd {
     pub result: Result<ws::Downloaded, String>,
 }
 
-/// Run one prepared download (no session needed) and report the result.
 pub async fn run_download(
     plan: ws::DownloadPlan,
     library_root: PathBuf,
@@ -231,7 +230,6 @@ pub async fn run_download(
     }
 }
 
-/// Unix time in seconds (for the Workshop record).
 pub fn now_unix() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -240,10 +238,6 @@ pub fn now_unix() -> u32 {
         .unwrap_or(0)
 }
 
-/// The folder that holds a game folder, and with it the `workshop` folder.
-/// RustySteam installs games at `<library>/<game folder>`. A game that the
-/// Steam client installed sits at `<library>/steamapps/common/<game folder>`;
-/// its `workshop` folder is `<library>/steamapps/workshop`.
 fn library_root_for(install_dir: &std::path::Path) -> Option<PathBuf> {
     let parent = install_dir.parent()?;
     let named = |path: &std::path::Path, name: &str| {
@@ -261,18 +255,15 @@ fn library_root_for(install_dir: &std::path::Path) -> Option<PathBuf> {
     Some(parent.to_path_buf())
 }
 
-/// The Workshop download that is running or about to run.
 pub struct WorkshopDownloadInfo {
     pub app_id: AppId,
     pub item_id: u64,
-    /// The library root that holds the game folder.
+
     pub root: PathBuf,
 }
 
 impl Actor {
-    // -- Steam Workshop -----------------------------------------------------
 
-    /// Clear all Workshop work (sign-out, new sign-in).
     pub(crate) fn reset_workshop(&mut self) {
         self.workshop_cm_task = None;
         self.workshop_cm_running = None;
@@ -285,13 +276,10 @@ impl Actor {
         self.workshop_items.clear();
     }
 
-    /// The library folder of a game: the folder that holds its game folder.
-    /// Workshop files go next to the game folder, like in Steam.
     fn library_root_of(&self, app_id: AppId) -> Option<PathBuf> {
         library_root_for(&self.installed_dir(app_id)?)
     }
 
-    /// Keep the items of a list for later details and downloads.
     fn remember_workshop_items(&mut self, items: &[ws::WorkshopItem]) {
         if self.workshop_items.len() > 8192 {
             self.workshop_items.clear();
@@ -321,7 +309,7 @@ impl Actor {
             return;
         };
         let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         self.workshop_cm_running = Some(job.clone());
         self.workshop_cm_task = Some(Box::pin(run_cm(session, steam_id, http, job)));
     }
@@ -340,13 +328,21 @@ impl Actor {
             self.emit_friends().await;
         }
         match end.outcome {
-            WorkshopCmOutcome::Browse { app_id, page, result } => {
+            WorkshopCmOutcome::Browse {
+                app_id,
+                page,
+                sort,
+                search,
+                result,
+            } => {
                 if let Ok(list) = &result {
                     self.remember_workshop_items(&list.items);
                 }
                 self.emit(Event::Workshop(ws::WorkshopEvent::Browse {
                     app_id: app_id.0,
                     page,
+                    sort,
+                    search,
                     result,
                 }))
                 .await;
@@ -382,12 +378,13 @@ impl Actor {
                 }))
                 .await;
             }
-            WorkshopCmOutcome::Votes { result } => {
-                self.emit(Event::Workshop(ws::WorkshopEvent::Votes {
-                    votes: result.unwrap_or_default(),
-                }))
-                .await;
-            }
+            WorkshopCmOutcome::Votes { result } => match result {
+                Ok(votes) => {
+                    self.emit(Event::Workshop(ws::WorkshopEvent::Votes { votes })).await;
+                }
+
+                Err(error) => tracing::warn!(error = %error, "workshop votes fetch failed"),
+            },
             WorkshopCmOutcome::Voted { item_id, vote_up, failed } => {
                 if failed.is_none() {
                     if let Some(item) = self.workshop_items.get_mut(&item_id) {
@@ -434,11 +431,10 @@ impl Actor {
                 .await;
             }
             WorkshopCmOutcome::DownloadReady { app_id, item_id, plan } => {
-                // A cancel during prepare is already reported when the user
-                // presses Cancel, so do not report it a second time here.
+
                 let cancelled = std::mem::take(&mut self.workshop_cancel_prepare);
                 if cancelled {
-                    // Drop the plan; the user already saw the cancel notice.
+
                 } else {
                     match *plan {
                         Ok(plan) => match self.library_root_of(app_id) {
@@ -546,7 +542,6 @@ impl Actor {
         .await;
     }
 
-    /// Send the installed items from the Workshop record of one game.
     async fn emit_workshop_installed(&mut self, app_id: AppId) {
         let items = self
             .library_root_of(app_id)
@@ -650,7 +645,9 @@ impl Actor {
     }
 
     pub(crate) async fn on_workshop_download(&mut self, app_id: AppId, item_id: u64) {
-        let preparing = matches!(self.workshop_cm_running, Some(WorkshopCmJob::PrepareDownload { .. }))
+
+        let preparing = (matches!(self.workshop_cm_running, Some(WorkshopCmJob::PrepareDownload { .. }))
+            && !self.workshop_cancel_prepare)
             || self
                 .pending_workshop_cm
                 .iter()
@@ -679,7 +676,7 @@ impl Actor {
             return;
         }
         let Some(item) = self.workshop_items.get(&item_id).cloned() else {
-            // Ask Steam for the details; the user can press Download again.
+
             self.queue_workshop_cm(WorkshopCmJob::Details { ids: vec![item_id] });
             self.emit(Event::Workshop(ws::WorkshopEvent::DownloadFailed {
                 app_id: app_id.0,
@@ -698,8 +695,6 @@ impl Actor {
         self.queue_workshop_cm(WorkshopCmJob::PrepareDownload { app_id, item: Box::new(item) });
     }
 
-    /// Pause the running Workshop download. Dropping the download stops it;
-    /// the staging folder stays on disk, and Resume starts it again there.
     pub(crate) async fn on_workshop_pause_download(&mut self) {
         let Some(info) = &self.workshop_download_info else {
             return;
@@ -725,8 +720,6 @@ impl Actor {
         .await;
     }
 
-    /// Continue a paused Workshop download: ask Steam for the plan again and
-    /// start the download in the staging folder that is already on disk.
     pub(crate) async fn on_workshop_resume_download(&mut self) {
         if !self.workshop_download_paused {
             return;
@@ -771,7 +764,7 @@ impl Actor {
             .await;
             return;
         }
-        // Still asking Steam for the key and manifest: drop that work.
+
         let mut queued_cancelled: Vec<(u32, u64)> = Vec::new();
         self.pending_workshop_cm.retain(|job| match job {
             WorkshopCmJob::PrepareDownload { app_id, item } => {
@@ -787,7 +780,7 @@ impl Actor {
         if let Some(WorkshopCmJob::PrepareDownload { app_id, item }) = &self.workshop_cm_running {
             let app_id = app_id.0;
             let item_id = item.id;
-            // Report the cancel once, when the user presses Cancel.
+
             if !self.workshop_cancel_prepare {
                 self.workshop_cancel_prepare = true;
                 self.emit(Event::Workshop(ws::WorkshopEvent::DownloadCancelled { app_id, item_id }))
@@ -806,7 +799,7 @@ impl Actor {
             .await;
             return;
         };
-        // Stop a running download of this item before its folders are removed.
+
         if self
             .workshop_download_info
             .as_ref()
@@ -818,7 +811,7 @@ impl Actor {
             self.workshop_download_paused = false;
             self.workshop_progress = None;
         }
-        // Also stop a prepare of this item that is still running or queued.
+
         if let Some(WorkshopCmJob::PrepareDownload { app_id: run_app, item }) = &self.workshop_cm_running {
             if run_app.0 == app_id.0 && item.id == item_id {
                 self.workshop_cancel_prepare = true;
@@ -858,12 +851,12 @@ mod tests {
 
     #[test]
     fn library_root_follows_both_game_layouts() {
-        // Installed by RustySteam: <library>/<game folder>.
+
         assert_eq!(
             library_root_for(Path::new("C:/Games/Helltaker")),
             Some(PathBuf::from("C:/Games"))
         );
-        // Installed by the Steam client: <library>/steamapps/common/<game>.
+
         assert_eq!(
             library_root_for(Path::new("D:/SteamLibrary/steamapps/common/Half-Life")),
             Some(PathBuf::from("D:/SteamLibrary/steamapps"))
@@ -872,7 +865,7 @@ mod tests {
             library_root_for(Path::new("D:/SteamLibrary/steamapps/common/Half-Life 2")),
             Some(PathBuf::from("D:/SteamLibrary/steamapps"))
         );
-        // A folder named common that is not in steamapps keeps its parent.
+
         assert_eq!(
             library_root_for(Path::new("C:/Games/common/Game")),
             Some(PathBuf::from("C:/Games/common"))

@@ -1,22 +1,3 @@
-//! Material 3 wavy progress indicator.
-//!
-//! The iced app draws its own instead of using a stock bar so it can match
-//! the M3 spec and the mock-up:
-//!
-//! * the track is a **straight, thin** line (`secondary-container`);
-//! * only the active indicator is **thick and wavy** (3 dp amplitude, 40 dp
-//!   wavelength, round caps, 4.6 dp stroke);
-//! * the wave moves one wavelength per second, the crests travel forward;
-//! * the amplitude flattens to zero at 0% and 100% (stop indicator);
-//! * a gap and a small stop dot trail the active head;
-//! * `paused` freezes the wave at the supplied `at(seconds)` time and greys
-//!   it out;
-//! * `indeterminate` shows two wavy bars chasing each other along the
-//!   straight track (used while connecting to Steam);
-//! * `mini` is the compact version for cards (25 dp wavelength).
-//!
-//! All motion is a pure function of `time`; the app advances it every frame.
-
 use std::f32::consts::TAU;
 
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
@@ -57,7 +38,7 @@ pub struct WaveProgress {
 }
 
 impl WaveProgress {
-    /// A determinate progress bar; `fraction` in `0..=1`.
+
     pub fn new(fraction: f32) -> Self {
         Self {
             fraction: fraction.clamp(0.0, 1.0),
@@ -71,7 +52,6 @@ impl WaveProgress {
         }
     }
 
-    /// Two wavy bars chasing each other (connecting to Steam).
     pub fn indeterminate() -> Self {
         Self { indeterminate: true, ..Self::new(0.0) }
     }
@@ -86,7 +66,6 @@ impl WaveProgress {
         self
     }
 
-    /// Explicit clock in seconds. Pass a frozen value when paused.
     pub fn at(mut self, seconds: f32) -> Self {
         self.time = seconds;
         self
@@ -169,7 +148,6 @@ impl WaveProgress {
             return;
         }
 
-        // 100%: flat, full-width active line and no stop indicator.
         if frac >= 0.999 {
             let path = Path::line(Point::new(left, mid), Point::new(w - left, mid));
             frame.stroke(
@@ -182,7 +160,6 @@ impl WaveProgress {
         let head_x = left + frac * (right - left);
         let amp_factor = motion::smoothstep(0.0, 0.08, frac) * (1.0 - motion::smoothstep(0.92, 1.0, frac));
 
-        // Straight thin track, starting after the gap behind the active head.
         let track_start = if frac <= 0.001 {
             left + spec.gap * 0.5
         } else {
@@ -196,8 +173,6 @@ impl WaveProgress {
             );
         }
 
-        // Active indicator: dot at 0%, wavy line in between (flattening at
-        // both ends).
         let active_len = head_x - left;
         if active_len <= spec.stroke * 0.55 {
             frame.fill(&Path::circle(Point::new(left + spec.stroke * 0.25, mid), spec.stroke * 0.5), active);
@@ -213,8 +188,6 @@ impl WaveProgress {
             );
         }
 
-        // Stop indicator at the end of the track; shrinks away as the bar
-        // fills.
         if spec.stop_radius > 0.0 {
             let shrink = 1.0 - motion::smoothstep(0.94, 1.0, frac);
             let r = spec.stop_radius * shrink;
@@ -238,7 +211,7 @@ impl WaveProgress {
         );
 
         let color = self.primary;
-        let period = 1.8_f32; // seconds per cycle, one bar starts half-way
+        let period = 1.8_f32;
         for i in 0..2 {
             let local = ((self.time + i as f32 * 0.9) % period) / period;
             let (tail, head) = if local < 0.6 {

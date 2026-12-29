@@ -1,22 +1,16 @@
-//! Memory + disk cache for Store images (capsules, headers, screenshots).
-//!
-//! On Windows the disk folder is `%APPDATA%\RustySteam\cache\store`.
-
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::client;
 
-/// Largest image the Store cache accepts (bytes).
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
-/// Soft size limit for the Store image folder on disk (bytes). When it is
-/// exceeded, the oldest files are removed first.
+
 const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Where Store images are cached on disk.
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         let appdata = appdata.trim();
@@ -33,7 +27,6 @@ pub fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("RustySteam-store-cache")
 }
 
-/// Process-wide Store image cache.
 pub fn global() -> &'static ImageCache {
     static CACHE: OnceLock<ImageCache> = OnceLock::new();
     CACHE.get_or_init(|| ImageCache::new(default_cache_dir()))
@@ -42,6 +35,7 @@ pub fn global() -> &'static ImageCache {
 pub struct ImageCache {
     dir: PathBuf,
     memory: Mutex<HashMap<String, PathBuf>>,
+    bytes_hint: AtomicU64,
 }
 
 impl ImageCache {
@@ -49,6 +43,7 @@ impl ImageCache {
         Self {
             dir,
             memory: Mutex::new(HashMap::new()),
+            bytes_hint: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -56,7 +51,6 @@ impl ImageCache {
         &self.dir
     }
 
-    /// Return the local file for `url`, downloading it once when needed.
     pub async fn fetch(&self, url: &str) -> Result<PathBuf, String> {
         let url = url.trim();
         if !url.starts_with("https://") {
@@ -67,8 +61,7 @@ impl ImageCache {
                 return Ok(hit);
             }
         }
-        let target = self.path_for(url);
-        if tokio::fs::metadata(&target).await.map(|meta| meta.len() > 0).unwrap_or(false) {
+        if let Some(target) = find_cached(&self.dir, url).await {
             if let Ok(mut map) = self.memory.lock() {
                 map.insert(url.to_string(), target.clone());
             }
@@ -102,48 +95,89 @@ impl ImageCache {
         let Some(ext) = sniff_image(&bytes) else {
             return Err("Steam sent a file that is not an image.".to_string());
         };
-        // Save with the extension of the real file type, not of the URL.
-        let target = self.dir.join(format!(
-            "{:016x}.{ext}",
-            {
-                let mut hasher = DefaultHasher::new();
-                url.hash(&mut hasher);
-                hasher.finish()
-            }
-        ));
+
+        let target = self.dir.join(format!("{}.{ext}", url_hash(url)));
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|_| "Could not open the Store cache folder.".to_string())?;
-        let part = target.with_extension("part");
-        tokio::fs::write(&part, &bytes)
-            .await
-            .map_err(|_| "Could not write the image to the Store cache.".to_string())?;
-        // Windows will not replace an existing file with rename.
-        let _ = tokio::fs::remove_file(&target).await;
-        tokio::fs::rename(&part, &target)
-            .await
-            .map_err(|_| "Could not save the image in the Store cache.".to_string())?;
+
+        static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+        let part = self.dir.join(format!(
+            "{}.{ext}.{}.{}.part",
+            url_hash(url),
+            std::process::id(),
+            NEXT_PART.fetch_add(1, Ordering::Relaxed)
+        ));
+        if tokio::fs::write(&part, &bytes).await.is_err() {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err("Could not write the image to the Store cache.".to_string());
+        }
+        if tokio::fs::rename(&part, &target).await.is_err() {
+
+            let _ = tokio::fs::remove_file(&target).await;
+            if tokio::fs::rename(&part, &target).await.is_err() {
+                let _ = tokio::fs::remove_file(&part).await;
+                if !tokio::fs::metadata(&target).await.map(|meta| meta.len() > 0).unwrap_or(false) {
+                    return Err("Could not save the image in the Store cache.".to_string());
+                }
+            }
+        }
         if let Ok(mut map) = self.memory.lock() {
             map.insert(url.to_string(), target.clone());
         }
-        prune_disk_cache(&self.dir, &target, MAX_CACHE_BYTES).await;
+        let hint = self.bytes_hint.load(Ordering::Relaxed);
+        let estimate = if hint == u64::MAX {
+            u64::MAX
+        } else {
+            hint.saturating_add(bytes.len() as u64)
+        };
+        if estimate > MAX_CACHE_BYTES {
+            let (total, removed) = prune_disk_cache(&self.dir, &target, MAX_CACHE_BYTES).await;
+            self.bytes_hint.store(total, Ordering::Relaxed);
+            if !removed.is_empty() {
+                if let Ok(mut map) = self.memory.lock() {
+                    map.retain(|_, path| !removed.contains(path));
+                }
+            }
+        } else {
+            self.bytes_hint.store(estimate, Ordering::Relaxed);
+        }
         Ok(target)
     }
 
+    #[cfg(test)]
     fn path_for(&self, url: &str) -> PathBuf {
-        let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
-        let hash = format!("{:016x}", hasher.finish());
         let ext = image_extension(url);
-        self.dir.join(format!("{hash}.{ext}"))
+        self.dir.join(format!("{}.{ext}", url_hash(url)))
     }
 }
 
-/// Remove the oldest cached images when the folder grows past `max_bytes`.
-/// The image that was just saved and unfinished `.part` files are kept.
-async fn prune_disk_cache(dir: &Path, keep: &Path, max_bytes: u64) {
+fn url_hash(url: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+async fn find_cached(dir: &Path, url: &str) -> Option<PathBuf> {
+    let hash = url_hash(url);
+    let mut extensions = vec![image_extension(url)];
+    for ext in ["jpg", "png", "webp", "gif"] {
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    for ext in extensions {
+        let candidate = dir.join(format!("{hash}.{ext}"));
+        if tokio::fs::metadata(&candidate).await.map(|meta| meta.len() > 0).unwrap_or(false) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn prune_disk_cache(dir: &Path, keep: &Path, max_bytes: u64) -> (u64, Vec<PathBuf>) {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return;
+        return (0, Vec::new());
     };
     let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut total = 0u64;
@@ -161,8 +195,9 @@ async fn prune_disk_cache(dir: &Path, keep: &Path, max_bytes: u64) {
             files.push((path, len, meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
         }
     }
+    let mut removed = Vec::new();
     if total <= max_bytes {
-        return;
+        return (total, removed);
     }
     files.sort_by_key(|(_, _, modified)| *modified);
     for (path, len, _) in files {
@@ -171,14 +206,12 @@ async fn prune_disk_cache(dir: &Path, keep: &Path, max_bytes: u64) {
         }
         if tokio::fs::remove_file(&path).await.is_ok() {
             total = total.saturating_sub(len);
+            removed.push(path);
         }
     }
+    (total, removed)
 }
 
-/// Detect the real image type from the file header. Steam sometimes serves a
-/// PNG or WebP from a URL that ends in `.jpg`, and iced picks the decoder by
-/// the file extension. Returns `None` for anything that is not an image (an
-/// HTML error page, for example).
 fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
         return None;
@@ -210,12 +243,10 @@ fn image_extension(url: &str) -> &'static str {
     }
 }
 
-/// Download one image into the global cache and return its local path.
 pub async fn fetch_image(url: &str) -> Result<PathBuf, String> {
     global().fetch(url).await
 }
 
-/// Remove every cached Store image. Returns the number of bytes freed.
 pub async fn clear() -> u64 {
     let dir = default_cache_dir();
     let mut freed = 0u64;
@@ -234,6 +265,7 @@ pub async fn clear() -> u64 {
     if let Ok(mut map) = global().memory.lock() {
         map.clear();
     }
+    global().bytes_hint.store(u64::MAX, Ordering::Relaxed);
     freed
 }
 
@@ -252,6 +284,18 @@ mod tests {
         assert_eq!(sniff_image(&[0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 0]), Some("png"));
         assert_eq!(sniff_image(b"<html>error</html>"), None);
         assert_eq!(cache.path_for("https://cdn.example.com/a/b?x=1.jpg"), cache.path_for("https://cdn.example.com/a/b?x=1.jpg"));
+    }
+
+    #[tokio::test]
+    async fn finds_an_image_saved_with_its_real_extension() {
+        let dir = std::env::temp_dir().join(format!("rustysteam-store-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://cdn.example.com/a/b/capsule.jpg?t=1";
+        let saved = dir.join(format!("{}.png", url_hash(url)));
+        std::fs::write(&saved, b"png").unwrap();
+        assert_eq!(find_cached(&dir, url).await, Some(saved));
+        assert_eq!(find_cached(&dir, "https://cdn.example.com/other.jpg").await, None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

@@ -1,12 +1,4 @@
-//! Local install state: which depot is installed where, at which manifest
-//! id - a small JSON file, analogous to (much simpler than) DepotDownloader's
-//! `DepotConfigStore`. This is our own design (no protocol/wire format to
-//! cross-check against a reference client), kept deliberately minimal:
-//! enough for [`crate::install::install_depot`] to know whether it's doing
-//! a fresh install or an update, and to report what's installed where.
-
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +24,8 @@ pub enum StateError {
         #[source]
         source: std::io::Error,
     },
+    #[error("encoding install state: {0}")]
+    Encode(#[from] serde_json::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +35,6 @@ pub struct InstalledDepot {
     pub install_dir: PathBuf,
 }
 
-/// All depots this client has installed, keyed by depot id.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstallState {
     #[serde(default)]
@@ -49,9 +42,7 @@ pub struct InstallState {
 }
 
 impl InstallState {
-    /// Load state from `path`. A missing file is not an error - it just
-    /// means nothing has been installed yet - and returns the default
-    /// (empty) state.
+
     pub fn load(path: &Path) -> Result<Self, StateError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -69,30 +60,9 @@ impl InstallState {
         })
     }
 
-    /// Save state to `path`, atomically: write to a sibling temp file and
-    /// rename it over the real path, so a crash mid-write (or a concurrent
-    /// reader) never observes a half-written file.
     pub fn save(&self, path: &Path) -> Result<(), StateError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| StateError::Write {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            }
-        }
-
-        let tmp_path = path.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(self).expect("InstallState is always serializable");
-
-        let write = |tmp_path: &Path| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(tmp_path, path)?;
-            Ok(())
-        };
-        write(&tmp_path).map_err(|source| StateError::Write {
+        let json = serde_json::to_string_pretty(self)?;
+        crate::atomic::write(path, json.as_bytes()).map_err(|source| StateError::Write {
             path: path.to_path_buf(),
             source,
         })

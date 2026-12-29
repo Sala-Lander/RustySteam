@@ -1,52 +1,20 @@
-//! Saving a login between runs: the refresh token Steam hands back after a
-//! successful login, plus the few extra fields needed to reuse it.
-//!
-//! Once a login has produced tokens, logging on again later does not need
-//! the password or a Steam Guard code at all - `steam-session`'s
-//! `CMsgClientLogon` only needs the *refresh token* (see
-//! `steam_session::LogOnParams`), so a stored [`StoredLogin`] lets the next
-//! run skip straight to the logon step.
-//!
-//! `guard_data` is slightly different: it is not used for logon. It goes
-//! back into `BeginAuthSessionViaCredentials` (its `guard_data` field) when
-//! a fresh password login *is* needed, e.g. after the refresh token got
-//! revoked - Steam uses it to recognize this device/account pair and skip
-//! asking for a Steam Guard code again.
-//!
-//! # Where and how it is stored
-//!
-//! Plain JSON in the user's config directory - `session.json` under
-//! `%APPDATA%\RustySteam\` on Windows, or under
-//! `$XDG_CONFIG_HOME/rustysteam/` (`~/.config/rustysteam/` if that is not
-//! set) elsewhere. On Unix-like systems the file is created `0600`.
-//!
-//! There is no encryption: a refresh token is as good as the account's
-//! password for as long as Steam accepts it, so treat `session.json` like
-//! a password file and do not share or commit it. (Wrapping it in Windows
-//! DPAPI would be a reasonable follow-up for the desktop client.)
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Everything needed to log back on without a password, as saved to
-/// `session.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredLogin {
-    /// The Steam account name this login belongs to (shown in errors and
-    /// passed back to `CMsgClientLogon`).
+
     pub account_name: String,
-    /// The account's 64-bit SteamID, from `AuthSession::steamid`.
+
     pub steam_id: u64,
-    /// The refresh token from `LoginTokens::refresh_token`.
+
     pub refresh_token: String,
-    /// Steam's `new_guard_data` from the login that produced this token -
-    /// echo it back on a future password login so Steam may skip Steam
-    /// Guard for this device.
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_data: Option<String>,
-    /// Unix timestamp (seconds) of when this entry was saved - informational.
+
     #[serde(default)]
     pub saved_at: u64,
 }
@@ -73,11 +41,6 @@ pub enum StoreError {
     },
 }
 
-/// The default per-user location of `session.json`:
-/// `%APPDATA%\RustySteam\session.json` on Windows, and
-/// `$XDG_CONFIG_HOME/rustysteam/session.json` (falling back to
-/// `~/.config/rustysteam/session.json`) elsewhere. `None` if the relevant
-/// environment variable is not set.
 pub fn default_session_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -93,9 +56,6 @@ pub fn default_session_path() -> Option<PathBuf> {
     }
 }
 
-/// Load a previously saved login. `Ok(None)` means "no file there" (never
-/// logged in / logged out); a file that exists but cannot be read or parsed
-/// is an error, so a corrupt file is visible instead of silently ignored.
 pub fn load_session(path: &Path) -> Result<Option<StoredLogin>, StoreError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -115,9 +75,6 @@ pub fn load_session(path: &Path) -> Result<Option<StoredLogin>, StoreError> {
         })
 }
 
-/// Save `login` to `path`, creating parent directories as needed. Writes to
-/// a temporary sibling file first and renames it into place, so an
-/// interrupted write never leaves a half-written `session.json`.
 pub fn save_session(path: &Path, login: &StoredLogin) -> Result<(), StoreError> {
     let json = serde_json::to_string_pretty(login).expect("StoredLogin always serializes");
     if let Some(parent) = path.parent() {
@@ -144,8 +101,6 @@ pub fn save_session(path: &Path, login: &StoredLogin) -> Result<(), StoreError> 
     Ok(())
 }
 
-/// Delete a saved login (e.g. after Steam rejected the stored refresh token,
-/// or when the user asks to log out). A missing file is not an error.
 pub fn remove_session(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -157,8 +112,6 @@ pub fn remove_session(path: &Path) -> Result<(), StoreError> {
     }
 }
 
-/// Create/truncate `path` with owner-only permissions on Unix. Windows has
-/// no equivalent mode bit here; the file lives in the user's own `%APPDATA%`.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -207,12 +160,11 @@ mod tests {
         save_session(&path, &login).unwrap();
         assert_eq!(load_session(&path).unwrap(), Some(login));
 
-        // No stray temp file left behind after the rename.
         assert!(!path.with_extension("json.tmp").exists());
 
         remove_session(&path).unwrap();
         assert_eq!(load_session(&path).unwrap(), None);
-        // Removing an already-missing file is fine too.
+
         remove_session(&path).unwrap();
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

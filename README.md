@@ -1,200 +1,249 @@
 # RustySteam
 
-RustySteam is a free Steam client for Windows. It is written in Rust and it is one native app. There is no browser engine inside, and the official Steam client does not need to run.
+**A fast, free and native Steam desktop client for Windows.**
 
-> **Status: work in progress.** RustySteam is not ready for daily use. Many things work, but some games and some Steam features do not. Use it at your own risk.
+RustySteam lets you sign in to your Steam account, manage your library, download and update games, use the Steam Store and Workshop, play with friends and much more. It is a single native app written in Rust: there is no browser engine inside, and the official Steam client does not need to be running.
+
+> **Version 1.0** · Windows 10/11 (64-bit) · Free and open source (MIT)
 
 RustySteam is not made by Valve and has no link to Valve. Steam is a trademark of Valve Corporation.
 
-## What can it do?
+---
+
+## Contents
+
+- [Why RustySteam?](#why-rustysteam)
+- [Quick start](#quick-start)
+- [Features](#features)
+  - [Sign in](#sign-in)
+  - [Library](#library)
+  - [Store](#store)
+  - [Downloads and updates](#downloads-and-updates)
+  - [Playing games](#playing-games)
+  - [Big Picture](#big-picture)
+  - [Friends and chat](#friends-and-chat)
+  - [Steam Workshop](#steam-workshop)
+  - [Cloud saves](#cloud-saves)
+  - [Achievements](#achievements)
+  - [Screenshots](#screenshots)
+  - [Settings and personalization](#settings-and-personalization)
+- [Good to know](#good-to-know)
+- [Safety and privacy](#safety-and-privacy)
+- [Where RustySteam keeps files](#where-rustysteam-keeps-files)
+- [Troubleshooting](#troubleshooting)
+- [System requirements](#system-requirements)
+- [For developers](#for-developers)
+- [License](#license)
+
+---
+
+## Why RustySteam?
+
+- **Lightweight and fast.** One native app, no embedded browser, no background services you did not ask for.
+- **Familiar and clear.** A dark, calm design with a sidebar, big cover art and smooth animations.
+- **Everything in one place.** Library, Store, Workshop, downloads, friends, cloud saves, achievements and screenshots share the same window.
+- **Real Steam downloads.** Games are fetched from Steam's own download servers, installed to the folder you choose and verified file by file.
+- **Updates that pick up where they stopped.** Pause an update, close the app, come back later and RustySteam continues with the parts it already downloaded.
+- **Store in your region.** Pick your country in Settings and the Store shows prices and availability in that region and currency.
+- **In control of your account.** Read-only mode is on by default, so nothing can change your Steam account until you turn it off.
+- **Your games, your rules for launching.** Play games directly, add launch options per game, or hand a game to the official Steam client when it needs Steam's online features.
+- **Free and open.** MIT-licensed source code, transparent logging and a built-in diagnostics export for bug reports.
+
+## Quick start
+
+1. Download and run `RustySteam-Setup-<version>.exe` (or build the app from source; see [For developers](#for-developers)).
+2. Sign in with your Steam account name and password, or scan the QR code with the Steam mobile app.
+3. Choose your install folder on first use, or keep the default `Downloads\Games`.
+4. Pick a game in your Library and press **Install** or **Play**.
+
+Your login can be remembered on this PC. RustySteam stores a login token, not your password, and Windows encrypts it for your Windows user account.
+
+---
+
+## Features
 
 ### Sign in
-- Sign in with your Steam account name and password.
-- **Sign in with QR code**: scan the code with the Steam mobile app to sign in without a password.
-- Steam Guard is supported: a code from the app or e-mail, or a confirmation in the Steam mobile app.
-- **Remember me** saves your login on this PC, so you do not have to type your password and code again next time.
-- The saved login is a token, not your password. Windows encrypts it for your Windows user account. **Sign out** removes it.
+
+- Account name and password, with full **Steam Guard** support (app code, e-mail code or mobile confirmation).
+- **QR sign-in**: scan the code with the Steam mobile app and you are in, no password needed.
+- **Remember me** keeps you signed in on this PC. **Sign out** removes the saved login.
+- Clear messages for wrong passwords, expired codes, connection problems and Steam maintenance.
 
 ### Library
-- Shows the games on your account, with cover art, size, playtime and the date you last played.
-- Search, filter and sort your games.
-- Also shows the games that the official Steam client installed on this PC.
-- Gives every game a page with the store info: developer, genre and description.
+
+- All games on your account with cover art, size, playtime and the date you last played.
+- Also shows games installed by the official Steam client on this PC.
+- Search, sort and filter your games.
+- Every game has a detail page with developer, genre, description, achievements and quick actions (Install, Play, Update, Check files, Uninstall, Properties).
 
 ### Store
-- Native Steam Store tab in the sidebar, with the same dark cards and badges as the rest of the app.
-- Search the Store: results load 50 at a time and **Show more** adds the next 50, up to all results Steam reports.
-- Browse the featured categories: specials, top sellers, new releases and coming soon.
-- Browse by genre, tag or feature (for example Strategy, Co-op or Single-player) with chips on the Store home. Results load 50 at a time with **Show more**.
-- A game page also shows **More like this** (games Steam recommends to players of this game) and **Community guides** from Steam Community. DLC cards open their own Store page.
-- A game page like the Steam page: on the left the media bar with the trailer first and then the screenshots, with a thumbnail strip and arrows; on the right the game image, short description, review score, release date, developer, publisher, genres and platforms. A trailer opens in your browser. The description shows clean paragraphs, headings and bullet points; system requirements show clean label / value rows. Below that: price, discount, DLC cards with name and price, news and reviews.
-- A clear **In Library** badge on games that are already on your account.
-- News and patch notes (BBCode/HTML cleaned to plain text), plus the review score and top user reviews.
-- **Add to Library** for free games. RustySteam claims the free licence over the Steam connection and refreshes your library.
-- **Activate a Product on Steam** opens a dialog for product keys (CD keys), with clear feedback for success and Steam error codes.
-- Wishlist: add or remove games with the heart on cards and game pages, see the wishlist with the **Wishlist** button, and load it from your Steam account.
-- **Buy on Steam** and **Open in Browser** open the game page in your default browser. Payment stays in the browser; RustySteam does not handle payments.
-- Store images are cached in memory and on disk.
-- The wishlist loads from your Steam account, also when your Steam profile is private. It loads 24 games at a time; **Show more** adds the next 24. Games without a Store page (for example soundtracks) are skipped.
 
-### Steam Workshop
-- Workshop tab in the sidebar. It opens a list of your games (installed games first) and you pick the game yourself. The **Games** button at the top goes back to that list. The **Workshop** button on a game page opens the Workshop of that game.
-- Browse the Workshop of a game by Popular, Most subscribed, Newest or Collections, search it, and load more pages.
-- Browse, Subscribed and Installed share one bar with the three tabs and a search field. The Browse list shows a featured collection banner when the list has a collection, sort chips and a three-column card grid (one or two columns on a small window) with status badges for Installed, Subscribed, Update available and a running download. The Subscribed and Installed lists use the same card grid.
-- An item page has a back button with a breadcrumb, a large preview with a thumbnail gallery, an About card, and a right panel with the actions (Download, Update, Update now, Reinstall, Pause, Resume, Cancel, Subscribe, Unsubscribe, Remove, Vote up, Subscribe to all), your copy, facts and the item id. Below it are the collection the item belongs to, More like this and the comments.
-- Vote up on an item (a second click takes the vote back). The item page shows the comment thread from Steam Community and lets you post a comment.
-- A collection shows its items and has a **Subscribe to all** button that subscribes to every item in it.
-- **Subscribe** and **Unsubscribe** work on your real Steam account. The **Subscribed** list shows the items you follow for that game.
-- **Download** puts the files of an item in `workshop/content/<app>/<item>` in the library folder of the game, next to the game folder (for a game from a Steam library: `steamapps/workshop/content/<app>/<item>`). Workshop downloads use the same download servers, depot key and manifest as game installs: the item's manifest comes from the game's Workshop depot (`depots.workshopdepot`, or the app id when the game has none).
-- Old single-file items download from their Steam URL.
-- **Update** appears when Steam has a newer manifest of an item. **Download** builds the new version next to the old one and replaces it when it is complete.
-- Each download shows progress, can be paused, resumed and cancelled, and keeps its progress when you open another game. One Workshop item downloads at a time. Up to six preview images load at the same time; a card shows a spinner while its preview loads and "No preview" when Steam has none.
-- Installed items are listed in the **Installed** view and recorded in `workshop/appworkshop_<app>.acf` in Valve's format. Entries of the official Steam client are kept. **Remove** deletes the files and the record entry.
-- The game must be fully installed (with RustySteam or the Steam client) before you can download Workshop items for it.
+- Native Steam Store with the same dark cards and badges as the rest of the app.
+- Search the Store, browse featured categories (specials, top sellers, new releases, coming soon) and browse by genre, tag or feature such as Strategy, Co-op or Single-player.
+- Results load 50 at a time; **Show more** adds the next page.
+- Rich game pages: media bar with trailer and screenshots, description, review score, release date, developer, publisher, genres, platforms, price and discount, DLC cards, news and patch notes, user reviews, **More like this** and **Community guides**.
+- **Wishlist**: add or remove games with the heart, see your wishlist in one place and load it from your Steam account (also when your Steam profile is private).
+- **Add to Library** claims free games on your account.
+- **Activate a Product** lets you redeem a product key (CD key) with clear feedback.
+- **Buy on Steam** and **Open in Browser** open the game page in your default browser. Payments always happen on Steam's website; RustySteam never handles payment details.
+- **Region and currency**: choose your country under **Settings → Store** and the Store uses that region's prices, discounts and availability. The Store text stays in English.
+- Store images are cached, so pages open quickly the next time.
 
-### Install and download
-- Downloads games from the Steam download servers.
-- You can pick the install folder. The default is `Downloads\Games`.
-- Queue: one game downloads at a time. You can move a queued game up or down.
-- Pause, resume or cancel a download. A paused download continues where it stopped.
-- Speed limit in Settings, with an optional schedule: a lower limit between two hours of the day (the window can run past midnight).
-- Clear error messages when a download or a launch fails, with a hint for common causes.
-- **Check files**: finds broken or missing files and downloads them again.
-- **Updates**: when you sign in, RustySteam checks your installed games for a newer version on Steam. A game with an update gets an **Update** button. The update downloads only the parts of the game that changed. You can pause, resume or cancel an update, like a normal download.
-- Updates work for games that RustySteam installed. Games from the official Steam client are updated by Steam itself.
+### Downloads and updates
 
-### Play
-- Starts a game from the library, and stops it again from RustySteam.
-- Extra launch options per game (Properties > General).
-- **Launch via Steam**: for games that use the Steam library (`steam_api64.dll` or `steam_api.dll`). RustySteam asks the official Steam client on this PC to start the game. Use this for online play, invites, the Steam overlay and anti-cheat. It works only when the official Steam client is installed and has its own copy of the game.
+- Downloads go directly from Steam's download servers, to the folder you pick.
+- **Queue**: one download at a time, with a clear progress view. Move queued games up or down.
+- **Pause, resume and cancel** downloads at any time. A paused download continues where it stopped.
+- **Speed limit** with a slider from Unlimited down to 100 MB/s, plus an optional schedule that applies a lower limit between two hours of the day (the window may run past midnight).
+- **Check files** finds damaged or missing files and downloads only what is needed.
+- **Game updates**: RustySteam checks your installed games for newer versions when you sign in. An update downloads only the parts that changed, and the game stays on its old version until the update is complete.
+- **Pausing an update is safe.** Staged files are kept on disk. When you resume, RustySteam reuses every part that is still valid and downloads only the rest. Cancelling an update cleans up the staged files.
+- Works for games installed by RustySteam. Games from the official Steam client are updated by Steam itself.
 
-### Cloud saves
-- Shows the Steam Cloud files of a game with the size and date of the local and cloud copy, and says what a sync will change.
-- Syncs saves up to the cloud or down to your PC, or syncs one file.
-- Lets you pick which copy wins when a file changed on both sides.
-- Syncs your saves without asking: it downloads newer cloud saves before a game starts and uploads newer local saves after the game stops. The Cloud tab is for looking at the files and for conflicts.
+### Playing games
 
-### Achievements
-- Shows the achievements of a game, with icons, names and descriptions.
-- Shows the latest unlocked achievements on the game page in the library.
-- Changing achievements is protected. Turn on **Developer mode** in Settings to show the Unlock and Lock buttons. Every change asks for confirmation first, because it changes your real Steam account and its unlock times. With Developer mode off, achievements are read-only.
+- **Play** starts a game directly from RustySteam, and **Stop** closes it again.
+- **Launch options** per game (Properties → General), for example `-windowed -novid`.
+- **Launch via Steam** for games that ship the Steam library (`steam_api64.dll` / `steam_api.dll`): RustySteam asks the official Steam client on this PC to start the game. Use this for online play, invitations, the Steam overlay and games with anti-cheat. It requires the official Steam client with its own copy of the game.
+- **Hands-free tray**: when you press **Play**, RustySteam hides to the notification area while the game runs. When the game stops or exits, the window comes back. **Launch via Steam** is not tracked, because Steam starts that game.
+
+### Big Picture
+
+- A full-screen, console-style mode for a TV or couch, with large tiles and controller-friendly navigation.
+- Home (last played and recent games), Library, game page, Downloads and Workshop.
+- Navigate with arrow keys, the gamepad D-pad or the left stick (hold to repeat), accept with Enter or A, go back with Esc or B, switch tabs with Tab or the shoulder buttons (LB / RB), and leave with Esc or Start.
+- The **Store page** and **Screenshots** buttons on a game page leave Big Picture and open the desktop screen.
+- Shares the same library, downloads and Workshop data as the desktop screens.
 
 ### Friends and chat
-- Friends list, with who is online and which game they play.
-- Opens a chat, loads recent messages and sends new messages.
-- Shows a counter for unread messages.
-- **Profile** shows the Steam profile of a friend: avatar, status, privacy, member since, location, game count, total hours and most played games.
-- **Block** and **Unblock** block a friend on Steam. Blocked friends are listed at the bottom of the friend list.
-- In game details: rich presence lines and the game server of a friend are shown in the chat header.
-- **Group chats** tab: make a group chat with your friends, open your group chats, read and send messages, invite friends and leave a group.
-- A notification bell in the sidebar shows friend-online, achievement, download-done and game-update notices.
+
+- Friends list with presence (Online, Away, Do not disturb, Invisible, Offline), the game a friend is playing, rich presence lines and the game server they are on.
+- **Profile photos** load for you (bottom-left corner and Settings) and for friends in the list, chat header and profile panel.
+- One-to-one chat: recent messages load automatically, new messages send over the Steam connection, and unread counts are shown.
+- **Profile** shows a friend's avatar, status, privacy, member since, location, game count, total hours and most played games.
+- **Block** and **Unblock** friends on Steam; blocked friends appear at the bottom of the list.
+- **Group chats**: create a group, open your groups, read and send messages, invite friends and leave a group.
+- Pick your own status in the profile menu. RustySteam sends it to Steam again after a reconnect or restart.
+- **Notification bell** for friend-online, achievement, download-done, game-update and chat notices.
+
+### Steam Workshop
+
+- Open the Workshop tab in the sidebar, or jump to a game's Workshop from its game page.
+- Browse by Popular, Most subscribed, Newest or Collections, search, and load more pages.
+- **Subscribed** and **Installed** views per game, with badges for Installed, Subscribed, Update available and downloading.
+- Item pages with preview gallery, description, facts, your copy, comments, votes and collection information.
+- **Subscribe**, **Unsubscribe**, **Vote up**, **Post comment** and **Subscribe to all** for collections, all on your real Steam account.
+- **Download, pause, resume, cancel, update, reinstall and remove** items. Files go to `workshop/content/<app>/<item>` next to the game, in Valve's normal layout.
+- Downloads use the same Steam content servers, depot key and manifest as game installs. Old single-file items download from their Steam URL.
+- An item with a newer manifest shows **Update**; the new version is built next to the old one and swapped in when complete.
+- Installed items are recorded in `appworkshop_<app>.acf`; entries from the official Steam client are kept.
+
+### Cloud saves
+
+- Shows the Steam Cloud files of a game with local and cloud size and date, and explains what a sync will change.
+- Sync saves up or down, or sync one file, and choose the winning copy when both sides changed.
+- **Automatic sync**: newer cloud saves download before a game starts, and newer local saves upload after it stops. The Cloud tab is for inspecting files and resolving conflicts.
+- Cloud files encrypted by the official Steam client are shown with a clear message and are never overwritten.
+
+### Achievements
+
+- View a game's achievements with icons, names, descriptions and unlock times; the latest unlocks also show on the game page.
+- Changing achievements is off by default. Turn on **Developer mode** in Settings to show Unlock and Lock buttons.
+- Turning on Developer mode asks for confirmation, and every achievement change asks again, because it changes your real Steam account. This protects against mistakes; it is not a password. **Read-only mode** is the separate guard for account changes.
 
 ### Screenshots
-- Screenshots tab in the sidebar: pick a game and view its local screenshots from RustySteam (`Pictures\RustySteam\<app>`) and from the official Steam client, with a big viewer and thumbnails.
-- Press **F12** while a game is running (Windows) to save a PNG of the screen in `Pictures\RustySteam\<app>`.
 
-### Settings and window
-- Dark Material Design look, with a choice of accent color.
-- **Minimize to tray**: the close button hides the app in the tray. Click the tray icon to open it again.
-- **Start with Windows**: RustySteam opens when you sign in to Windows.
-- **Clear cache**: removes saved cover art, game info, Store images and icons. They come back when needed.
-- **Developer mode**: shows the Unlock and Lock buttons on achievements. It is off by default.
-- **About** (Settings): shows the app version, checks GitHub Releases for a newer RustySteam version and opens the installer or release page in your browser.
-- **Report a bug** (Settings > About): opens the GitHub issue page. **Open logs folder** opens the folder with `rustysteam.log`. The app writes start-up lines and crash (panic) details to that file, so you can attach it to a bug report. The log file is in `%LOCALAPPDATA%\RustySteam\logs`.
+- Screenshots tab with a large viewer and thumbnails for screenshots taken by RustySteam (`Pictures\RustySteam\<app>`) and by the official Steam client.
+- Press **F12** while a game is running (Windows) to save a PNG of the screen.
 
-## What does not work (yet)
+### Settings and personalization
 
-- Only Windows is supported. The code compiles on other systems for development, but the app is made for Windows.
-- The Store cannot buy games inside the app: **Buy on Steam** opens the game page in your browser.
-- There is no voice chat.
-- Screenshots can be saved with F12 and viewed, but cannot be uploaded to Steam.
-- Group chat, voting, comments and collections, friend profiles, blocking and the notification bell are new and not tested against a live Steam account yet.
-- Games with strong anti-cheat or online features usually do not work with the Play button of RustySteam. Use **Launch via Steam** or the official Steam client for those games.
-- Not every game has been tested. Some games may fail to download or start.
-- Updates are not automatic. RustySteam checks for updates when you sign in, and you start an update with the Update button.
-- An update cannot be paused. You can stop it, and then start it again to finish it.
-- There is no published release yet. The installer script (`installer/RustySteam.iss`) and the release workflow are in the repository, but no one has built or signed a release yet. For now you have to build the app from source.
-- RustySteam is a third-party client, and Steam can see that you use it. Use it at your own risk.
+- Dark Material-inspired design with a choice of accent color.
+- **Store**: region and currency picker (see [Store](#store)).
+- **Connection**: one HTTP or SOCKS5 proxy for all RustySteam traffic, plus direct IP ranges that bypass the proxy for the Steam connection. Leave the proxy empty for a direct connection.
+- **Minimize to tray**: the close button hides RustySteam in the notification area; click the tray icon to bring it back. RustySteam also hides to the tray while a game started with **Play** runs and returns when the game stops.
+- **Start with Windows**: open RustySteam when you sign in to Windows.
+- **Clear cache**: removes cached cover art, game info, Store images and icons; they return when needed.
+- **Read-only mode** (on by default, under Account changes): blocks everything that changes your Steam account or sends data to other people, including achievements, claiming free games, product keys, wishlist changes, Workshop subscriptions, votes, comments, chat, group changes and blocking friends. Downloading, installing, playing, cloud saves, changing your own status and local settings keep working.
+- **Developer mode**: shows achievement Unlock and Lock buttons. Off by default and asks for confirmation first.
+- **About**: app version, update check via GitHub Releases (with the installer's SHA-256 when GitHub publishes it), **Report a bug** and **Open logs folder**.
+- **Diagnostics export**: one zip with recent logs and a state summary. The summary has no account name, token or folder paths; log files can contain your persona name and local folder paths.
 
-## Build from source (Windows)
+---
 
-You need:
-- Windows 10 or 11, 64-bit
-- Rust with `rustup` (stable)
-- Visual Studio C++ Build Tools, with "Desktop development with C++"
-- CMake (only the first build needs it, to make `protoc`)
+## Good to know
 
-Build and start:
+RustySteam 1.0 is ready to use, but it is still an independent client. Keep these points in mind:
+
+- **Windows only.** RustySteam is built for Windows 10 and 11 (64-bit). The code compiles on other systems for development, but the app is made for Windows.
+- **Not a replacement for every Steam feature.** There is no voice chat, no in-app purchase screen, no game streaming and no screenshot upload to Steam Community.
+- **Payments stay on Steam's website.** **Buy on Steam** opens the game page in your browser.
+- **Online games and anti-cheat.** Many online games and games with strict anti-cheat need the official Steam client. Use **Launch via Steam** for those, or play them through the official client.
+- **Not every game is tested.** Some games may fail to download or start; the error message and log file help you report it.
+- **Updates are manual.** RustySteam checks for game updates when you sign in; you start each update with the **Update** button. You can pause, resume or cancel an update.
+- **Encrypted cloud saves.** Files encrypted by the official Steam client cannot be read or written by RustySteam. Turn off Steam Cloud encryption for that game in the official client to sync it here.
+- **Workshop preparation is short but not pausable.** While RustySteam fetches an item's depot key and manifest, the item shows **Preparing…** and only **Cancel** is offered. After that, download, pause and resume work as usual.
+- **Achievement Developer mode is a guard, not a lock.** It prevents accidental changes. Anyone who can use your signed-in app can turn it on; use Read-only mode as the separate account guard.
+- **Big Picture and newer social features.** Gamepad input is implemented, but a real controller and some social features may need feedback from your setup. Bug reports with the log file are welcome.
+- **Updates to RustySteam itself are manual.** The About card checks GitHub Releases and opens the installer page; it does not replace the app silently.
+- **You use a third-party client at your own risk.** Steam can see that you use RustySteam. RustySteam is not affiliated with Valve.
+
+## Safety and privacy
+
+- **Your password is never stored.** With **Remember me**, RustySteam saves a login token in `%APPDATA%\RustySteam\ui_session.bin`, encrypted by Windows for your user account. **Sign out** deletes it.
+- **Read-only by default.** Account-changing actions stay blocked until you turn Read-only mode off in Settings.
+- **No telemetry.** RustySteam does not send usage data anywhere. It only talks to Steam and to GitHub Releases for app update checks (at startup and when you press **Check for updates**).
+- **Logs for troubleshooting.** Log files contain events and error messages, never passwords, codes or session tokens. They can contain your Steam persona name and local folder paths; review them before sharing. **Open logs folder** and **Diagnostics export** in Settings make bug reports easy.
+- **One proxy setting.** If you use a proxy, the same proxy carries all RustySteam traffic (Steam connection, downloads, Store, Workshop, Cloud, artwork and update checks).
+
+## Where RustySteam keeps files
+
+| Location | What is stored there |
+| --- | --- |
+| `Downloads\Games` (default, changeable) | Games installed by RustySteam |
+| `Downloads\Games\workshop\content\<app>\<item>` | Files of installed Workshop items |
+| `Downloads\Games\workshop\appworkshop_<app>.acf` | Record of installed Workshop items |
+| `%LOCALAPPDATA%\RustySteam\settings.json` | Settings: region, speed limit, proxy, install folder, appearance, read-only, developer mode, status, launch options |
+| `%LOCALAPPDATA%\RustySteam\downloads.json` | Download queue and unfinished downloads |
+| `%LOCALAPPDATA%\RustySteam\art`, `details`, `achievements` | Caches: cover art, game info and icons |
+| `%LOCALAPPDATA%\RustySteam\cloud` | Cloud save sync records |
+| `%LOCALAPPDATA%\RustySteam\logs` | Log files (up to three days) |
+| `%APPDATA%\RustySteam\cache\store` | Store image cache (capsules, headers, screenshots) |
+| `%APPDATA%\RustySteam\ui_session.bin` | Saved login token, encrypted by Windows |
+
+Removing the app keeps your settings, caches and games in other folders, so reinstalling or updating keeps your login and saves.
+
+## Troubleshooting
+
+- **A game does not start.** Press **Report a bug** in Settings → About and attach the log file from **Open logs folder**. For games that need Steam's online services or anti-cheat, try **Launch via Steam**.
+- **A download fails.** Check your internet connection or proxy in Settings → Connection, then try **Check files** or start the download again. Unfinished downloads resume after you sign in.
+- **Prices are in the wrong currency.** Open **Settings → Store** and choose your country. Prices and availability come from that region's Steam Store.
+- **The Store shows an error.** Steam may be busy or your connection may be blocked; try again in a moment, or check your proxy settings.
+- **Update check says a new version exists but you cannot download it.** Open the release page from the About card in your browser and download the installer there.
+- **Logs.** Settings → About → **Open logs folder** opens `%LOCALAPPDATA%\RustySteam\logs`. Attach the newest file to a bug report.
+
+## System requirements
+
+- Windows 10 or Windows 11, 64-bit
+- An internet connection
+- A Steam account
+- About 300 MB of disk space for the app, plus space for your games
+
+## For developers
+
+RustySteam is a Cargo workspace. The UI never talks to Steam directly: it sends commands to `steam-backend` and receives events back.
 
 ```powershell
 cargo build --release -p steam-ui
 .\target\release\steam-ui.exe
 ```
 
-The first build takes several minutes. Later builds are fast. The Steam `.proto` files are compiled during the build, and `protoc` comes from `protobuf-src`, so you do not need to install Steam's tools.
+- Needs Rust 1.90 or newer, Visual Studio C++ Build Tools and `protoc` 27.1 (on `PATH` or in `PROTOC`).
+- Tests: `cargo test --workspace --locked`.
+- Installer: `ISCC.exe /DMyAppVersion=1.0.0 installer\RustySteam.iss` (Inno Setup 6).
+- AppVeyor builds the Windows app and installer, runs the tests on Rust 1.90.0 and verifies the pinned `protoc` download with SHA-256.
 
-The installer uses `installer/RustySteam.iss` (Inno Setup).
-
-## Project status
-
-RustySteam is a hobby project. It grows step by step.
-
-- [x] Steam protocol messages
-- [x] Crypto and connection to the Steam servers
-- [x] Sign in with password and Steam Guard
-- [x] Download content: servers, depot manifests, chunks, decrypt and verify
-- [x] Install to disk, resume, updates and `.acf` manifest
-- [x] Start a game
-- [x] Desktop app with iced: login, library, downloads, settings, tray
-- [x] Friends and chat, friend profiles, group chats, blocking and notifications
-- [x] Screenshots: save with F12 and view local screenshots
-- [x] Cloud saves
-- [x] Achievements
-- [x] Native Steam Store: search, game pages, news, reviews, free games, product keys and wishlist
-- [x] Steam Workshop: browse, search, subscribe, download, update and remove items per game
-- [ ] Full parity with the Steam client: some parts are done, most are not
-
-## Where RustySteam keeps files
-
-| File or folder | What is in it |
-| --- | --- |
-| `Downloads\Games` (default) | Games that RustySteam installed |
-| `Downloads\Games\workshop\content\<app>\<item>` | Files of installed Workshop items |
-| `Downloads\Games\workshop\appworkshop_<app>.acf` | Workshop record of installed items |
-| `%LOCALAPPDATA%\RustySteam\settings.json` | Settings: tray, startup and launch options |
-| `%LOCALAPPDATA%\RustySteam\art`, `details`, `achievements` | Cache: cover art, game info and icons |
-| `%LOCALAPPDATA%\RustySteam\cloud` | Cloud save sync records |
-| `%APPDATA%\RustySteam\cache\store` | Cache: Store images (capsules, headers, screenshots) |
-| `%APPDATA%\RustySteam\ui_session.bin` | Saved login token, encrypted by Windows |
-
-## For developers
-
-The project is a Cargo workspace. The UI never talks to Steam directly: it sends commands to `steam-backend` and receives events back.
-
-| Crate | What it does |
-| --- | --- |
-| `steam-protos` | Steam `.proto` files and the generated Rust types |
-| `steam-crypto` | RSA key exchange, AES channel crypto and the universe key |
-| `steam-cm` | Connection to the Steam CM servers: discovery, WebSocket, framing |
-| `steam-auth` | Password encryption, Steam Guard, login tokens |
-| `steam-session` | One signed-in Steam session |
-| `steam-vdf` | Valve's VDF / KeyValues format, text and binary |
-| `steam-content` | Content servers, depot manifests, chunks, decompress and verify |
-| `steam-install` | Write game files to disk, resume, verify, `.acf` manifests |
-| `steam-launch` | Read the launch config of a game and start the process |
-| `steam-store` | Store HTTP endpoints, image cache, news, reviews, wishlist, free licences and product keys |
-| `steam-workshop` | Workshop items over the PublishedFile service, the local Workshop layout and `appworkshop_<app>.acf`, item downloads |
-| `steam-backend` | Does the real work for the app: login, library, installs, launch, friends, cloud, achievements, Store, Workshop |
-| `steam-ui` | The desktop app (iced 0.14) |
-| `steam-cli` | Small command-line test tool for developers |
-
-Run the tests with:
-
-```powershell
-cargo test
-```
-
-The CLI (`cargo run -p steam-cli`) is a developer tool. It saves its login as plain text in `%APPDATA%\RustySteam\session.json`. Treat that file like a password. The desktop app uses the encrypted `ui_session.bin` instead.
+Technical notes, architecture and release details are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## License
 

@@ -1,14 +1,3 @@
-//! The symmetric cipher used for every CM message once the channel-
-//! encryption handshake has completed.
-//!
-//! Steam's scheme is: generate a random 16-byte IV, AES-256-ECB-encrypt
-//! *that IV itself* under the session key, prepend the result to an
-//! AES-256-CBC(session key, IV) encryption of the actual payload. Decryption
-//! reverses this: ECB-decrypt the first 16 bytes to recover the IV, then
-//! CBC-decrypt the rest with it. This (unauthenticated - there's no MAC)
-//! construction is identical across every independent Steam client
-//! implementation, so it's reproduced here rather than invented.
-
 use aes::Aes256;
 use cbc::{Decryptor as CbcDecryptor, Encryptor as CbcEncryptor};
 use cipher::block_padding::{NoPadding, Pkcs7};
@@ -29,13 +18,10 @@ pub enum SymmetricError {
     BadPadding,
 }
 
-/// Encrypt `plaintext` for sending over an established CM channel.
 pub fn encrypt(plaintext: &[u8], key: &[u8; KEY_LEN]) -> Vec<u8> {
     let mut iv = [0u8; IV_LEN];
     OsRng.fill_bytes(&mut iv);
 
-    // The IV is exactly one AES block, so no padding is needed when
-    // ECB-encrypting it - NoPadding keeps the output at exactly 16 bytes.
     let encrypted_iv = EcbEncryptor::<Aes256>::new(key.into())
         .encrypt_padded_vec_mut::<NoPadding>(&iv);
 
@@ -48,7 +34,6 @@ pub fn encrypt(plaintext: &[u8], key: &[u8; KEY_LEN]) -> Vec<u8> {
     out
 }
 
-/// Decrypt a message received over an established CM channel.
 pub fn decrypt(ciphertext: &[u8], key: &[u8; KEY_LEN]) -> Result<Vec<u8>, SymmetricError> {
     if ciphertext.len() < IV_LEN {
         return Err(SymmetricError::Truncated);

@@ -1,15 +1,3 @@
-//! Group chat over the Steam `ChatRoom` service.
-//!
-//! * `GetMyChatRoomGroups`: the groups the account is in.
-//! * `CreateChatRoomGroup` with invitees: make a new group.
-//! * `JoinChatRoomGroup` + `GetChatRoomGroupState` + `GetMessageHistory`:
-//!   open a group and read its members and recent messages.
-//! * `SendChatMessage`: post a message.
-//! * `InviteFriendToChatRoomGroup` / `LeaveChatRoomGroup`.
-//!
-//! Incoming messages and changes arrive as `ChatRoomClient` notifications on
-//! the CM connection; `SocialState` turns them into the group list.
-
 use std::time::Duration;
 
 use steam_protos::{
@@ -134,7 +122,6 @@ async fn fetch_history(
     call(session, "ChatRoom.GetMessageHistory#1", &request).await
 }
 
-/// The group chats the account is a member of.
 pub async fn fetch_my_groups(session: &mut LoggedOnSession) -> Result<Vec<GroupChat>, SessionError> {
     let request = CChatRoomGetMyChatRoomGroupsRequest {};
     let response: CChatRoomGetMyChatRoomGroupsResponse =
@@ -164,7 +151,6 @@ pub async fn fetch_my_groups(session: &mut LoggedOnSession) -> Result<Vec<GroupC
     Ok(groups)
 }
 
-/// Make a new group chat and invite the given friends into it.
 pub async fn create_group(
     session: &mut LoggedOnSession,
     name: &str,
@@ -200,15 +186,13 @@ pub async fn create_group(
     Ok(group)
 }
 
-/// Join (if needed) and open one group chat: members and recent messages.
 pub async fn open_group(session: &mut LoggedOnSession, my_steam_id: u64, group_id: u64) -> Result<GroupChat, SessionError> {
     let join = CChatRoomJoinChatRoomGroupRequest {
         chat_group_id: Some(group_id),
         invite_code: None,
         chat_id: Some(0),
     };
-    // Joining an existing group can answer that we are already a member; the
-    // state call below still works in that case.
+
     let joined: Result<CChatRoomJoinChatRoomGroupResponse, SessionError> =
         call(session, "ChatRoom.JoinChatRoomGroup#1", &join).await;
     let state = match fetch_state(session, group_id).await {
@@ -238,7 +222,6 @@ pub async fn open_group(session: &mut LoggedOnSession, my_steam_id: u64, group_i
     Ok(group)
 }
 
-/// Send a message in the default text channel of a group chat.
 pub async fn send_group_message(
     session: &mut LoggedOnSession,
     my_steam_id: u64,
@@ -269,7 +252,6 @@ pub async fn send_group_message(
     })
 }
 
-/// Invite a friend into a group chat.
 pub async fn invite_friend(session: &mut LoggedOnSession, group_id: u64, friend_id: u64) -> Result<(), SessionError> {
     let request = CChatRoomInviteFriendToChatRoomGroupRequest {
         chat_group_id: Some(group_id),
@@ -282,7 +264,6 @@ pub async fn invite_friend(session: &mut LoggedOnSession, group_id: u64, friend_
     Ok(())
 }
 
-/// Leave a group chat.
 pub async fn leave_group(session: &mut LoggedOnSession, group_id: u64) -> Result<(), SessionError> {
     let request = CChatRoomLeaveChatRoomGroupRequest {
         chat_group_id: Some(group_id),

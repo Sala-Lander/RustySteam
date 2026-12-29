@@ -1,5 +1,3 @@
-//! Public Steam Store JSON endpoints.
-
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -7,6 +5,7 @@ use serde_json::Value;
 
 use crate::clean::{clean_text, decode_entities};
 use crate::client;
+use crate::country::{country, currency};
 use crate::model::{
     StoreBrowseBy, StoreFeatured, StoreGameDetails, StoreGuide, StoreListing, StoreMovie, StoreNewsItem, StorePlatforms,
     StorePrice, StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch,
@@ -15,18 +14,20 @@ use crate::model::{
 const STORE: &str = "https://store.steampowered.com";
 const NEWS: &str = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/";
 
-/// Format a cent amount for a currency, e.g. 969 EUR -> "€ 9,69".
 pub fn format_money(currency: &str, cents: u32) -> String {
-    let amount = cents as f64 / 100.0;
     let code = currency.to_ascii_uppercase();
     if code.is_empty() {
-        return format!("{:.2}", amount).replace('.', ",");
+        return format!("{:.2}", cents as f64 / 100.0).replace('.', ",");
     }
+    if matches!(code.as_str(), "KRW" | "JPY" | "VND" | "IDR" | "CLP" | "COP") {
+        return format!("{code} {cents}");
+    }
+    let amount = cents as f64 / 100.0;
     match code.as_str() {
         "EUR" => format!("€ {:.2}", amount).replace('.', ","),
         "USD" => format!("${:.2}", amount),
         "GBP" => format!("£{:.2}", amount),
-        _ => format!("{} {:.2}", currency, amount).replace('.', ","),
+        _ => format!("{code} {:.2}", amount),
     }
 }
 
@@ -60,9 +61,6 @@ async fn get_text(url: &str, query: &[(&str, &str)]) -> Result<String, String> {
         .map_err(|_| "Steam sent an answer that could not be read.".to_string())
 }
 
-// -- search ---------------------------------------------------------------
-
-/// How many search results one Store request asks Steam for.
 pub const SEARCH_PAGE_SIZE: usize = 50;
 
 #[derive(Debug, Deserialize)]
@@ -100,7 +98,6 @@ fn text_after<'a>(text: &'a str, marker: &str, close: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
-/// Price of one search result row from the row's markup.
 fn search_price(row: &str) -> Option<StorePrice> {
     let final_cents: u32 = attr_after(row, "data-price-final=\"")?.parse().ok()?;
     let final_text = text_after(row, "discount_final_price", "<")
@@ -110,12 +107,12 @@ fn search_price(row: &str) -> Option<StorePrice> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     if final_cents == 0 {
-        // A zero price with no "Free" text is an unreleased or unavailable item.
+
         if !final_text.eq_ignore_ascii_case("free") && discount == 0 {
             return None;
         }
         return Some(StorePrice {
-            currency: "EUR".to_string(),
+            currency: currency().to_string(),
             initial: 0,
             final_price: 0,
             discount_percent: 0,
@@ -124,7 +121,7 @@ fn search_price(row: &str) -> Option<StorePrice> {
         });
     }
     let mut price = StorePrice {
-        currency: "EUR".to_string(),
+        currency: currency().to_string(),
         initial: final_cents,
         final_price: final_cents,
         discount_percent: 0,
@@ -132,20 +129,18 @@ fn search_price(row: &str) -> Option<StorePrice> {
         final_formatted: final_text,
     };
     if discount > 0 && discount < 100 {
-        // Steam does not always print the old price; work it back from the
-        // discount percentage and the exact final price in cents.
+
         let initial = ((final_cents as u64 * 100 + (100 - discount) as u64 / 2) / (100 - discount) as u64) as u32;
         price.initial = initial;
         price.discount_percent = discount;
         price.initial_formatted = text_after(row, "discount_original_price", "<")
             .map(clean_text)
             .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| format_money("EUR", initial));
+            .unwrap_or_else(|| format_money(currency(), initial));
     }
     Some(price)
 }
 
-/// Parse one `search/results` answer (JSON with a `results_html` fragment).
 pub fn parse_search_page(body: &str) -> Result<StoreSearch, String> {
     let raw: RawSearchPage =
         serde_json::from_str(body).map_err(|_| "Steam sent an unexpected search answer.".to_string())?;
@@ -159,7 +154,7 @@ pub fn parse_search_page(body: &str) -> Result<StoreSearch, String> {
         }
         rows += 1;
         let Some(app_id) = app_id_from_href(href) else {
-            // Bundles and packages have no Store app page.
+
             continue;
         };
         let name = text_after(row, "class=\"title\"", "</span")
@@ -196,7 +191,6 @@ pub fn parse_search_page(body: &str) -> Result<StoreSearch, String> {
     })
 }
 
-/// Search one page of the Steam Store (English, Belgium region).
 pub async fn fetch_search_page(term: &str, start: usize, count: usize) -> Result<StoreSearch, String> {
     let term = term.trim();
     if term.is_empty() {
@@ -204,6 +198,7 @@ pub async fn fetch_search_page(term: &str, start: usize, count: usize) -> Result
     }
     let start = start.to_string();
     let count = count.max(1).to_string();
+    let cc = country();
     let body = get_text(
         &format!("{STORE}/search/results/"),
         &[
@@ -212,7 +207,7 @@ pub async fn fetch_search_page(term: &str, start: usize, count: usize) -> Result
             ("count", count.as_str()),
             ("term", term),
             ("infinite", "1"),
-            ("cc", "BE"),
+            ("cc", cc),
             ("l", "english"),
         ],
     )
@@ -220,13 +215,11 @@ pub async fn fetch_search_page(term: &str, start: usize, count: usize) -> Result
     parse_search_page(&body)
 }
 
-/// Search the first page of the Steam Store.
 pub async fn fetch_search(term: &str) -> Result<StoreSearch, String> {
     fetch_search_page(term, 0, SEARCH_PAGE_SIZE).await
 }
 
-/// Query parameters for one browse page (pure, so it can be tested).
-pub fn browse_params(filter: &StoreBrowseBy, start: usize, count: usize) -> Vec<(&'static str, String)> {
+pub fn browse_params_for(filter: &StoreBrowseBy, start: usize, count: usize, cc: &str) -> Vec<(&'static str, String)> {
     let (key, value) = filter.query_param();
     vec![
         ("query", String::new()),
@@ -234,12 +227,15 @@ pub fn browse_params(filter: &StoreBrowseBy, start: usize, count: usize) -> Vec<
         ("count", count.max(1).to_string()),
         (key, value),
         ("infinite", "1".to_string()),
-        ("cc", "BE".to_string()),
+        ("cc", cc.to_string()),
         ("l", "english".to_string()),
     ]
 }
 
-/// Browse one page of the Steam Store by genre, tag or category.
+pub fn browse_params(filter: &StoreBrowseBy, start: usize, count: usize) -> Vec<(&'static str, String)> {
+    browse_params_for(filter, start, count, country())
+}
+
 pub async fn fetch_browse_page(filter: &StoreBrowseBy, start: usize, count: usize) -> Result<StoreSearch, String> {
     let owned = browse_params(filter, start, count);
     let query: Vec<(&str, &str)> = owned.iter().map(|(key, value)| (*key, value.as_str())).collect();
@@ -247,9 +243,6 @@ pub async fn fetch_browse_page(filter: &StoreBrowseBy, start: usize, count: usiz
     parse_search_page(&body)
 }
 
-/// "More like this": Steam's similar-games page gives app ids; the ids are
-/// turned into cards (name, image, price) with the normal listing call.
-/// The game itself is left out.
 pub fn parse_more_like_ids(app_id: u32, body: &str) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
     let mut rest = body;
@@ -270,11 +263,10 @@ pub fn parse_more_like_ids(app_id: u32, body: &str) -> Vec<u32> {
     ids
 }
 
-/// Load games like this one (the "More like this" row of a game page).
 pub async fn fetch_more_like(app_id: u32) -> Result<Vec<StoreListing>, String> {
     let body = get_text(
         &format!("{STORE}/recommended/morelike/app/{app_id}"),
-        &[("cc", "BE"), ("l", "english")],
+        &[("cc", country()), ("l", "english")],
     )
     .await?;
     let ids = parse_more_like_ids(app_id, &body);
@@ -284,7 +276,6 @@ pub async fn fetch_more_like(app_id: u32) -> Result<Vec<StoreListing>, String> {
     fetch_listings(&ids).await
 }
 
-/// Parse the guide cards from a Steam Community guides page.
 pub fn parse_guides(body: &str) -> Vec<StoreGuide> {
     let mut guides: Vec<StoreGuide> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -320,7 +311,6 @@ pub fn parse_guides(body: &str) -> Vec<StoreGuide> {
     guides
 }
 
-/// Load the most popular Steam Community guides of a game.
 pub async fn fetch_guides(app_id: u32) -> Result<Vec<StoreGuide>, String> {
     let body = get_text(
         &format!("https://steamcommunity.com/app/{app_id}/guides/"),
@@ -335,8 +325,6 @@ pub async fn fetch_guides(app_id: u32) -> Result<Vec<StoreGuide>, String> {
     .await?;
     Ok(parse_guides(&body))
 }
-
-// -- featured categories --------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct RawFeatured {
@@ -421,13 +409,10 @@ pub fn parse_featured(body: &str) -> Result<StoreFeatured, String> {
     })
 }
 
-/// Load the featured Store categories (specials, top sellers, new releases, coming soon).
 pub async fn fetch_featured() -> Result<StoreFeatured, String> {
-    let body = get_text(&format!("{STORE}/api/featuredcategories/"), &[("cc", "BE"), ("l", "english")]).await?;
+    let body = get_text(&format!("{STORE}/api/featuredcategories/"), &[("cc", country()), ("l", "english")]).await?;
     parse_featured(&body)
 }
-
-// -- app details ----------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct RawDetailsEnvelope {
@@ -563,8 +548,6 @@ fn requirement(value: &Option<Value>, key: &str) -> String {
     strip_requirement_heading(&text, key)
 }
 
-/// The game page shows its own "Minimum" and "Recommended" headings, so drop
-/// the same heading when Steam's HTML starts with it.
 fn strip_requirement_heading(text: &str, key: &str) -> String {
     let heading = match key {
         "minimum" => "minimum",
@@ -584,8 +567,7 @@ fn strip_requirement_heading(text: &str, key: &str) -> String {
 }
 
 fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
-    // The wide background image gives a sharp game page header. The small
-    // header image (460 x 215) is only the fallback.
+
     let hero_image = if !raw.background_raw.trim().is_empty() {
         raw.background_raw.clone()
     } else if !raw.background.trim().is_empty() {
@@ -599,7 +581,7 @@ fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
         raw.about_the_game
     };
     let price = raw.price_overview.map(|price| {
-        // Use our own money format ("€ 9,69") for a consistent look in the app.
+
         price_from_parts(&price.currency, price.initial, price.final_price, price.discount_percent)
     });
     let release_date = raw.release_date.unwrap_or_default();
@@ -612,9 +594,7 @@ fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
             full: shot.path_full,
         })
         .collect();
-    // Trailers come first in the media bar. Steam no longer sends mp4/webm
-    // for every trailer; when there is no playable file, the app opens the
-    // Store page in the browser instead.
+
     let movies = raw
         .movies
         .into_iter()
@@ -667,64 +647,63 @@ fn details_from_raw(app_id: u32, raw: RawDetails) -> StoreGameDetails {
     }
 }
 
-/// Parse an `appdetails` answer for one app.
+const NO_STORE_PAGE: &str = "Steam has no Store page for this app.";
+
 pub fn parse_details(app_id: u32, body: &str) -> Result<StoreGameDetails, String> {
     let mut map: HashMap<String, RawDetailsEnvelope> =
         serde_json::from_str(body).map_err(|_| "Steam sent an unexpected game page answer.".to_string())?;
     let envelope = map
         .remove(&app_id.to_string())
-        .ok_or_else(|| "Steam has no Store page for this app.".to_string())?;
+        .ok_or_else(|| NO_STORE_PAGE.to_string())?;
     if !envelope.success {
-        return Err("Steam has no Store page for this app.".to_string());
+        return Err(NO_STORE_PAGE.to_string());
     }
-    let raw = envelope.data.ok_or_else(|| "Steam has no Store page for this app.".to_string())?;
+    let raw = envelope.data.ok_or_else(|| NO_STORE_PAGE.to_string())?;
     if raw.name.trim().is_empty() {
-        return Err("Steam has no Store page for this app.".to_string());
+        return Err(NO_STORE_PAGE.to_string());
     }
     Ok(details_from_raw(app_id, raw))
 }
 
-/// Load the detailed native Store page of one app (English, Belgium region).
 pub async fn fetch_details(app_id: u32) -> Result<StoreGameDetails, String> {
     let body = get_text(
         &format!("{STORE}/api/appdetails"),
-        &[("appids", &app_id.to_string()), ("cc", "BE"), ("l", "english")],
+        &[("appids", &app_id.to_string()), ("cc", country()), ("l", "english")],
     )
     .await?;
     parse_details(app_id, &body)
 }
 
-/// Load the basic Store page of one app (name, header image, price) for a
-/// wishlist card. `Ok(None)` means Steam has no Store page for this app.
+pub fn parse_listing(app_id: u32, body: &str) -> Result<Option<StoreListing>, String> {
+    match parse_details(app_id, body) {
+        Ok(details) => Ok(Some(details.listing())),
+        Err(error) if error == NO_STORE_PAGE => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn fetch_listing(app_id: u32) -> Result<Option<StoreListing>, String> {
     let body = get_text(
         &format!("{STORE}/api/appdetails"),
         &[
             ("appids", &app_id.to_string()),
             ("filters", "basic,price_overview"),
-            ("cc", "BE"),
+            ("cc", country()),
             ("l", "english"),
         ],
     )
     .await?;
-    Ok(parse_details(app_id, &body).ok().map(|details| details.listing()))
+    parse_listing(app_id, &body)
 }
 
-/// How many app requests run at the same time for wishlist cards.
 const LISTING_CONCURRENCY: usize = 6;
 
-/// Load cards (name, image, price) for a list of apps, in the order given.
-///
-/// Steam answers an `appdetails` request with more than one app id with
-/// HTTP 400, so every app gets its own request. A few requests run at the
-/// same time. An app without a Store page is skipped; the other cards stay.
 pub async fn fetch_listings(app_ids: &[u32]) -> Result<Vec<StoreListing>, String> {
     if app_ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut slots: Vec<Option<StoreListing>> = vec![None; app_ids.len()];
     let mut first_error: Option<String> = None;
-    let mut answered = false;
     for (chunk_index, chunk) in app_ids.chunks(LISTING_CONCURRENCY).enumerate() {
         let mut set = tokio::task::JoinSet::new();
         for (offset, &app_id) in chunk.iter().enumerate() {
@@ -736,10 +715,7 @@ pub async fn fetch_listings(app_ids: &[u32]) -> Result<Vec<StoreListing>, String
             };
             let index = chunk_index * LISTING_CONCURRENCY + offset;
             match result {
-                Ok(listing) => {
-                    answered = true;
-                    slots[index] = listing;
-                }
+                Ok(listing) => slots[index] = listing,
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -748,13 +724,11 @@ pub async fn fetch_listings(app_ids: &[u32]) -> Result<Vec<StoreListing>, String
             }
         }
     }
-    if !answered {
-        return Err(first_error.unwrap_or_else(|| "Steam did not send the wishlist games.".to_string()));
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(slots.into_iter().flatten().collect())
 }
-
-// -- news -----------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct RawNewsEnvelope {
@@ -800,18 +774,12 @@ pub fn parse_news(body: &str) -> Result<Vec<StoreNewsItem>, String> {
         .collect())
 }
 
-/// Load the latest 5 news and patch-notes posts of a game.
 pub async fn fetch_news(app_id: u32) -> Result<Vec<StoreNewsItem>, String> {
     let appid = app_id.to_string();
     let body = get_text(NEWS, &[("appid", appid.as_str()), ("count", "5")]).await?;
     parse_news(&body)
 }
 
-// -- reviews --------------------------------------------------------------
-
-/// The current Steam Web API method for user reviews. The old
-/// `store.steampowered.com/appreviews/<appid>?json=1` route now redirects
-/// to the store home page, so it only returns HTML.
 const REVIEWS: &str = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/";
 
 #[derive(Debug, Deserialize)]
@@ -895,11 +863,8 @@ pub fn parse_reviews(body: &str) -> Result<StoreReviews, String> {
     Ok(StoreReviews { summary, reviews })
 }
 
-/// Load the review score and the top 10 reviews of a game.
 pub async fn fetch_reviews(app_id: u32) -> Result<StoreReviews, String> {
-    // All filters go in one JSON object in `input_json`. The values are
-    // enums now: filter 0 = helpful, review_type 0 = all, purchase_type
-    // 1 = all purchases. `cursor = "*"` asks for the first page.
+
     let input = serde_json::json!({
         "appid": app_id,
         "filter": 0,
@@ -935,6 +900,23 @@ mod tests {
         assert_eq!(price.initial_formatted, "9,69€");
         assert_eq!(price.final_formatted, "1,93€");
         assert!(page.items[1].is_free());
+    }
+
+    #[test]
+    fn money_is_formatted_for_each_currency() {
+        assert_eq!(format_money("EUR", 193), "€ 1,93");
+        assert_eq!(format_money("USD", 193), "$1.93");
+        assert_eq!(format_money("GBP", 193), "£1.93");
+        assert_eq!(format_money("KRW", 193), "KRW 193");
+        assert_eq!(format_money("JPY", 1980), "JPY 1980");
+        assert_eq!(format_money("PLN", 193), "PLN 1.93");
+    }
+
+    #[test]
+    fn browse_params_carry_the_chosen_region() {
+        let params = browse_params_for(&StoreBrowseBy::genre("Strategy"), 0, 50, "US");
+        assert!(params.contains(&("cc", "US".to_string())));
+        assert!(params.contains(&("l", "english".to_string())));
     }
 
     #[test]
@@ -1017,8 +999,18 @@ mod tests {
         assert_eq!(details.movies[1].video_url, "");
         assert_eq!(details.dlc, vec![323180]);
         assert!(details.platforms.linux);
-        // The game page adds its own "Minimum" heading.
+
         assert_eq!(details.requirements_minimum, "• OS: Windows 7\n• Memory: 2 GB");
+    }
+
+    #[test]
+    fn parse_listing_separates_missing_pages_from_bad_answers() {
+        let body = r#"{"620":{"success":true,"data":{"name":"Portal 2","steam_appid":620,"header_image":"https://cdn.example/h.jpg"}}}"#;
+        let card = parse_listing(620, body).unwrap().unwrap();
+        assert_eq!(card.name, "Portal 2");
+        assert!(parse_listing(620, r#"{"620":{"success":false}}"#).unwrap().is_none());
+        assert!(parse_listing(620, r#"{"999":{"success":true,"data":{"name":"Other"}}}"#).unwrap().is_none());
+        assert!(parse_listing(620, "<html>error</html>").is_err());
     }
 
     #[test]
@@ -1036,8 +1028,7 @@ mod tests {
 
     #[test]
     fn parses_reviews() {
-        // Shape of IUserReviewsService/GetAppReviews: the answer is wrapped
-        // in `response` and playtime is inside `author` now.
+
         let body = r#"{"response":{"query_summary":{"num_reviews":10,"review_score":9,"review_score_desc":"Overwhelmingly Positive",
             "total_positive":900,"total_negative":100,"total_reviews":1000},
             "reviews":[{"voted_up":true,"review":"[b]Great[/b] game","timestamp_created":1700000000,
@@ -1058,7 +1049,7 @@ mod tests {
     fn reviews_without_summary_or_reviews_are_empty() {
         let body = r#"{"response":{"cursor":"abc","total_matching":0}}"#;
         assert_eq!(parse_reviews(body).unwrap_err(), "This game has no reviews yet.");
-        // The old store page HTML is not a valid answer.
+
         assert_eq!(parse_reviews("<html></html>").unwrap_err(), "Steam sent unexpected reviews.");
     }
 }

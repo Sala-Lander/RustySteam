@@ -1,10 +1,5 @@
-//! Where the backend keeps things on disk: the default game folder and the
-//! folder for downloaded cover art.
-
 use std::path::PathBuf;
 
-/// Default install folder: the user's Downloads folder, or C:\Games when no
-/// home folder can be found.
 pub fn default_install_dir() -> String {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let profile = profile.trim().trim_end_matches(['\\', '/']);
@@ -21,8 +16,6 @@ pub fn default_install_dir() -> String {
     "C:\\Games".to_string()
 }
 
-/// Folder with the app's own files (settings, cache):
-/// `%LOCALAPPDATA%\RustySteam` on Windows, `~/.cache/RustySteam` elsewhere.
 pub fn config_dir() -> PathBuf {
     art_cache_dir()
         .parent()
@@ -30,8 +23,6 @@ pub fn config_dir() -> PathBuf {
         .unwrap_or_else(|| art_cache_dir().join(".."))
 }
 
-/// Cache folder for cover and hero images: `%LOCALAPPDATA%\RustySteam\art`
-/// on Windows, `~/.cache/RustySteam/art` elsewhere.
 pub fn art_cache_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .ok()
@@ -47,7 +38,6 @@ pub fn art_cache_dir() -> PathBuf {
     base.join("RustySteam").join("art")
 }
 
-/// Cache folder for store details (developer, genre, description).
 pub fn details_cache_dir() -> PathBuf {
     art_cache_dir()
         .parent()
@@ -55,9 +45,6 @@ pub fn details_cache_dir() -> PathBuf {
         .unwrap_or_else(|| art_cache_dir().join("details"))
 }
 
-/// Cache folder for achievement icons:
-/// `%LOCALAPPDATA%\RustySteam\achievements` on Windows,
-/// `~/.cache/RustySteam/achievements` elsewhere.
 pub fn achievement_icon_dir() -> PathBuf {
     art_cache_dir()
         .parent()
@@ -65,8 +52,10 @@ pub fn achievement_icon_dir() -> PathBuf {
         .unwrap_or_else(|| art_cache_dir().join("achievements"))
 }
 
-/// Folder with the cloud-save sync state (last synced file hashes), one
-/// JSON file per account and game: `%LOCALAPPDATA%\RustySteam\cloud`.
+pub fn downloads_state_path() -> PathBuf {
+    config_dir().join("downloads.json")
+}
+
 pub fn cloud_state_dir() -> PathBuf {
     art_cache_dir()
         .parent()

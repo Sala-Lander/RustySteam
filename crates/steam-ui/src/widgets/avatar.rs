@@ -1,9 +1,7 @@
-//! A circular initial-letter avatar with a small presence dot in its
-//! bottom-right corner - used by the nav rail's user chip, profile menu,
-//! settings account card and the login "welcome back" card.
+use std::path::Path;
 
-use iced::widget::{container, stack, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::widget::{container, image, stack, text};
+use iced::{Alignment, Color, ContentFit, Element, Length};
 
 use crate::theme::{self, Tokens};
 
@@ -14,12 +12,10 @@ pub enum Presence {
     DoNotDisturb,
     Invisible,
     Offline,
-    /// No dot at all (the login card's avatar).
     None,
 }
 
 impl Presence {
-    /// The statuses offered in the profile menu.
     pub const SELECTABLE: [Presence; 4] = [
         Presence::Online,
         Presence::Away,
@@ -49,26 +45,57 @@ impl Presence {
 }
 
 pub fn avatar<'a, M: 'a>(initial: &str, size: f32, presence: Presence, tokens: Tokens) -> Element<'a, M> {
-    let circle = container(
-        text(initial.to_string())
-            .size(size * 0.42)
-            .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
-            .style(move |_t: &iced::Theme| iced::widget::text::Style {
-                color: Some(tokens.on_primary_container()),
-            }),
-    )
-    .width(Length::Fixed(size))
-    .height(Length::Fixed(size))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(move |_t: &iced::Theme| iced::widget::container::Style {
-        background: Some(iced::Background::Color(tokens.primary_container())),
-        border: iced::Border { radius: (size / 2.0).into(), ..iced::Border::default() },
-        ..iced::widget::container::Style::default()
-    });
+    avatar_photo(initial, size, presence, tokens, None)
+}
+
+pub fn avatar_photo<'a, M: 'a>(
+    initial: &str,
+    size: f32,
+    presence: Presence,
+    tokens: Tokens,
+    photo: Option<&Path>,
+) -> Element<'a, M> {
+    let circle: Element<'a, M> = match photo {
+        Some(path) => container(
+            image(image::Handle::from_path(path))
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(ContentFit::Cover)
+                .border_radius(size / 2.0),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_t: &iced::Theme| container::Style {
+            border: iced::Border {
+                color: theme::OUTLINE_VARIANT,
+                width: 1.0,
+                radius: (size / 2.0).into(),
+            },
+            ..container::Style::default()
+        })
+        .into(),
+        None => container(
+            text(initial.to_string())
+                .size(size * 0.42)
+                .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT })
+                .style(move |_t: &iced::Theme| iced::widget::text::Style {
+                    color: Some(tokens.on_primary_container()),
+                }),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_t: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(tokens.primary_container())),
+            border: iced::Border { radius: (size / 2.0).into(), ..iced::Border::default() },
+            ..container::Style::default()
+        })
+        .into(),
+    };
 
     if presence == Presence::None {
-        return circle.into();
+        return circle;
     }
 
     let dot_size = (size * 0.32).max(10.0);
@@ -77,10 +104,10 @@ pub fn avatar<'a, M: 'a>(initial: &str, size: f32, presence: Presence, tokens: T
     let dot = container(theme::space(Length::Shrink, Length::Shrink))
         .width(Length::Fixed(dot_size))
         .height(Length::Fixed(dot_size))
-        .style(move |_t: &iced::Theme| iced::widget::container::Style {
+        .style(move |_t: &iced::Theme| container::Style {
             background: Some(iced::Background::Color(dot_color)),
             border: iced::Border { color: theme::SURFACE_CONTAINER, width: ring, radius: (dot_size / 2.0 + ring).into() },
-            ..iced::widget::container::Style::default()
+            ..container::Style::default()
         });
 
     stack![

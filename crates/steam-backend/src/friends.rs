@@ -1,16 +1,4 @@
-//! Friends list, presence and friend chat: the social subprotocol on the CM
-//! connection.
-//!
-//! Steam pushes the friends list (`CMsgClientFriendsList`), persona state
-//! (`CMsgClientPersonaState`) and incoming chat messages
-//! (`CMsgClientFriendMsgIncoming`, and the newer
-//! `FriendMessagesClient.IncomingMessage` service notification) on its own.
-//! They arrive while other requests wait for their reply; `steam-session`
-//! keeps those pushes in `take_unsolicited()`, and [`SocialState::apply`]
-//! turns them into the data the UI shows. Sending a message and loading chat
-//! history use the real `FriendMessages` service methods.
-
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use prost::Message;
 use steam_cm::emsg::{
@@ -32,21 +20,17 @@ use crate::model::{
     FriendsSnapshot, GroupChat, GroupChatMessage,
 };
 
-/// `EChatEntryType::k_EChatEntryTypeChatMsg` - a normal text message.
 const CHAT_ENTRY_TEXT: i32 = 1;
-/// `EChatEntryType::k_EChatEntryTypeTyping` - the friend is typing.
+
 const CHAT_ENTRY_TYPING: i32 = 2;
-/// How long a typing indicator stays visible without a new signal.
+
 const TYPING_SECS: u32 = 6;
 
-/// `EFriendRelationship::k_EFriendRelationshipFriend`.
 const RELATIONSHIP_FRIEND: u32 = 3;
-/// `EFriendRelationship` values for an ignored (blocked) friend.
+
 const RELATIONSHIP_IGNORED: u32 = 5;
 const RELATIONSHIP_IGNORED_FRIEND: u32 = 6;
 
-/// One active message session as `FriendMessages.GetActiveMessageSessions`
-/// reports it (used to show unread counts for conversations not opened yet).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSession {
     pub friend_id: u64,
@@ -54,13 +38,12 @@ pub struct ActiveSession {
     pub unread: u32,
 }
 
-/// The social state of the signed-in account: friends, presence and chat.
 #[derive(Debug, Default)]
 pub struct SocialState {
     friends: BTreeMap<u64, Friend>,
-    /// Friends the account blocked (Steam relationship ignored).
+
     blocked: BTreeMap<u64, BlockedFriend>,
-    /// Group chats: members, messages and unread counts.
+
     groups: BTreeMap<u64, GroupChat>,
     open_group: u64,
     threads: HashMap<u64, ChatThread>,
@@ -68,17 +51,18 @@ pub struct SocialState {
     my_steam_id: u64,
     my_account_id: u32,
     my_name: String,
-    /// Steam sent the friends list at least once this session.
+    my_avatar_url: String,
+
+    avatars_tried: HashSet<u64>,
+
     loaded: bool,
-    /// Ask Steam for the persona data of all friends on the next poll.
+
     pub want_persona: bool,
-    /// Tell Steam our own online status on the next poll.
+
     pub want_status: bool,
-    /// Unread counts from the last `GetActiveMessageSessions` answer, for
-    /// conversations that were never opened.
+
     active_unread: HashMap<u64, u32>,
-    /// Friends who are typing right now, with the Unix time the indicator
-    /// goes away.
+
     typing: HashMap<u64, u32>,
 }
 
@@ -87,7 +71,6 @@ impl SocialState {
         Self::default()
     }
 
-    /// Start a fresh session for this account (after sign-in).
     pub fn reset(&mut self, my_steam_id: u64, my_name: &str) {
         *self = Self::default();
         self.my_steam_id = my_steam_id;
@@ -101,12 +84,10 @@ impl SocialState {
         *self = Self::default();
     }
 
-    /// Friend steam ids of the current list, for `RequestFriendData`.
     pub fn friend_ids(&self) -> Vec<u64> {
         self.friends.keys().copied().collect()
     }
 
-    /// Read one unsolicited push. Returns true when the visible state changed.
     pub fn apply(&mut self, message: &RawMessage) -> bool {
         match message.emsg {
             K_EMSG_CLIENT_FRIENDS_LIST => self.apply_friends_list(&message.body),
@@ -138,7 +119,7 @@ impl SocialState {
         };
         let mut changed = false;
         let incremental = list.bincremental.unwrap_or(false);
-        // A full list replaces the friend and blocked lists.
+
         let old_blocked = if incremental {
             BTreeMap::new()
         } else {
@@ -171,6 +152,7 @@ impl SocialState {
                         last_seen_unix: 0,
                         rich_presence: Vec::new(),
                         server: String::new(),
+                        avatar_url: String::new(),
                     });
                     changed = true;
                 }
@@ -207,12 +189,28 @@ impl SocialState {
             let Some(id) = entry.friendid else {
                 continue;
             };
-            if id == self.my_steam_id || id == 0 {
+            if id == 0 {
+                continue;
+            }
+            let avatar_url = entry
+                .avatar_hash
+                .as_deref()
+                .map(crate::profile::avatar_from_hash)
+                .unwrap_or_default();
+            if id == self.my_steam_id {
+                if !avatar_url.is_empty() && self.my_avatar_url != avatar_url {
+                    self.my_avatar_url = avatar_url;
+                    changed = true;
+                }
                 continue;
             }
             let Some(friend) = self.friends.get_mut(&id) else {
                 continue;
             };
+            if !avatar_url.is_empty() && friend.avatar_url != avatar_url {
+                friend.avatar_url = avatar_url;
+                changed = true;
+            }
             if let Some(name) = entry.player_name.as_ref().filter(|name| !name.trim().is_empty()) {
                 if friend.name != *name {
                     friend.name = name.clone();
@@ -286,7 +284,6 @@ impl SocialState {
         changed
     }
 
-    /// Remember that `friend_id` is typing for a few seconds.
     fn mark_typing(&mut self, friend_id: u64) -> bool {
         if friend_id == 0 || friend_id == self.my_steam_id {
             return false;
@@ -369,13 +366,11 @@ impl SocialState {
         )
     }
 
-    /// Add a message to the conversation with `friend_id`. Returns true when
-    /// it was new. Blocked friends are ignored.
     fn add_message(&mut self, friend_id: u64, message: ChatMessage) -> bool {
         if friend_id == 0 || self.blocked.contains_key(&friend_id) {
             return false;
         }
-        // A real message means the friend stopped typing.
+
         self.typing.remove(&friend_id);
         let open = self.open_friend == friend_id;
         let thread = self.threads.entry(friend_id).or_insert_with(|| ChatThread {
@@ -396,7 +391,6 @@ impl SocialState {
         true
     }
 
-    /// Mark a conversation as open (clears its unread count).
     pub fn open(&mut self, friend_id: u64) -> bool {
         let mut changed = self.open_friend != friend_id || self.open_group != 0;
         self.open_friend = friend_id;
@@ -411,7 +405,6 @@ impl SocialState {
         changed
     }
 
-    /// Replace the loaded history of a conversation with `messages`.
     pub fn set_history(&mut self, friend_id: u64, messages: Vec<ChatMessage>) {
         let thread = self.threads.entry(friend_id).or_insert_with(|| ChatThread {
             friend_id,
@@ -430,8 +423,6 @@ impl SocialState {
         let _ = self.add_message(friend_id, message);
     }
 
-    /// Apply the unread counts of `GetActiveMessageSessions` for threads
-    /// that were never opened.
     pub fn apply_active_sessions(&mut self, sessions: &[ActiveSession]) -> bool {
         let mut changed = false;
         for session in sessions {
@@ -450,10 +441,6 @@ impl SocialState {
         changed
     }
 
-    // -- blocked friends --------------------------------------------------
-
-    /// Remember that a friend is blocked (or no longer blocked) after Steam
-    /// accepted the ignore/unignore request.
     pub fn mark_blocked(&mut self, friend_id: u64, blocked: bool, name: Option<String>) -> bool {
         if friend_id == 0 {
             return false;
@@ -485,18 +472,15 @@ impl SocialState {
                     last_seen_unix: 0,
                     rich_presence: Vec::new(),
                     server: String::new(),
+                    avatar_url: String::new(),
                 });
+                self.avatars_tried.remove(&friend_id);
                 self.want_persona = true;
             }
             true
         }
     }
 
-    // -- group chat -------------------------------------------------------
-
-    /// Replace the group list with a fresh `GetMyChatRoomGroups` answer,
-    /// keeping the loaded messages, members and unread counts of groups
-    /// that are still there.
     pub fn set_groups(&mut self, fresh: Vec<GroupChat>) -> bool {
         let mut next: BTreeMap<u64, GroupChat> = BTreeMap::new();
         for group in fresh {
@@ -516,7 +500,7 @@ impl SocialState {
             };
             next.insert(merged.id, merged);
         }
-        // Keep the open group when the list arrived without it.
+
         if self.open_group != 0 && !next.contains_key(&self.open_group) {
             if let Some(open) = self.groups.remove(&self.open_group) {
                 next.insert(open.id, open);
@@ -527,7 +511,6 @@ impl SocialState {
         changed
     }
 
-    /// Merge the details of one group (name, channel, members, messages).
     pub fn apply_group(&mut self, group: GroupChat) -> bool {
         if group.id == 0 {
             return false;
@@ -559,12 +542,10 @@ impl SocialState {
         changed
     }
 
-    /// The text channel of a group chat (0 when the group is unknown).
     pub fn group_chat_id(&self, group_id: u64) -> u64 {
         self.groups.get(&group_id).map(|group| group.chat_id).unwrap_or(0)
     }
 
-    /// Open a group chat (clears its unread count and closes a friend chat).
     pub fn open_group(&mut self, group_id: u64) -> bool {
         let mut changed = self.open_group != group_id || self.open_friend != 0;
         self.open_group = group_id;
@@ -586,7 +567,6 @@ impl SocialState {
         removed
     }
 
-    /// Add a message to a group chat. Returns true when it was new.
     pub fn add_group_message(&mut self, group_id: u64, message: GroupChatMessage) -> bool {
         if group_id == 0 {
             return false;
@@ -692,7 +672,6 @@ impl SocialState {
         true
     }
 
-    /// Name, presence and game of a SteamID for the group snapshot.
     fn display_of(&self, steam_id: u64) -> (String, FriendPresence, String) {
         if steam_id == self.my_steam_id && steam_id != 0 {
             return (self.my_name.clone(), FriendPresence::Online, String::new());
@@ -710,6 +689,50 @@ impl SocialState {
         )
     }
 
+    pub fn missing_avatar_ids(&mut self, my_steam_id: u64, limit: usize) -> Vec<u64> {
+        let mut ids = Vec::new();
+        if my_steam_id != 0 && self.my_avatar_url.is_empty() && !self.avatars_tried.contains(&my_steam_id) {
+            ids.push(my_steam_id);
+        }
+        for friend in self.friends.values() {
+            if ids.len() >= limit {
+                break;
+            }
+            if friend.avatar_url.is_empty()
+                && friend.steam_id != 0
+                && friend.steam_id != my_steam_id
+                && !self.avatars_tried.contains(&friend.steam_id)
+            {
+                ids.push(friend.steam_id);
+            }
+        }
+        for id in &ids {
+            self.avatars_tried.insert(*id);
+        }
+        ids
+    }
+
+    pub fn apply_avatars(&mut self, avatars: &HashMap<u64, String>) -> bool {
+        let mut changed = false;
+        for (steam_id, url) in avatars {
+            if url.is_empty() {
+                continue;
+            }
+            if *steam_id == self.my_steam_id && self.my_steam_id != 0 {
+                if self.my_avatar_url != *url {
+                    self.my_avatar_url = url.clone();
+                    changed = true;
+                }
+            } else if let Some(friend) = self.friends.get_mut(steam_id) {
+                if friend.avatar_url != *url {
+                    friend.avatar_url = url.clone();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn snapshot(&self) -> FriendsSnapshot {
         let mut friends: Vec<Friend> = self.friends.values().cloned().collect();
         friends.sort_by(|a, b| {
@@ -719,8 +742,7 @@ impl SocialState {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then(a.steam_id.cmp(&b.steam_id))
         });
-        // Threads are included for every conversation that has messages or
-        // was loaded, plus the open one.
+
         let mut threads: Vec<ChatThread> = self
             .threads
             .values()
@@ -784,6 +806,7 @@ impl SocialState {
             .collect();
         FriendsSnapshot {
             friends,
+            my_avatar_url: self.my_avatar_url.clone(),
             typing,
             threads,
             open_friend: self.open_friend,
@@ -796,8 +819,6 @@ impl SocialState {
     }
 }
 
-/// Add a group message to a sorted list unless the same message is already
-/// there.
 fn push_unique_group(list: &mut Vec<GroupChatMessage>, message: GroupChatMessage) -> bool {
     let duplicate = list.iter().any(|existing| {
         existing.timestamp == message.timestamp
@@ -812,7 +833,6 @@ fn push_unique_group(list: &mut Vec<GroupChatMessage>, message: GroupChatMessage
     true
 }
 
-/// Add a message to a sorted list unless the same message is already there.
 fn push_unique(list: &mut Vec<ChatMessage>, message: ChatMessage) -> bool {
     let duplicate = list.iter().any(|existing| {
         existing.timestamp == message.timestamp
@@ -828,8 +848,6 @@ fn push_unique(list: &mut Vec<ChatMessage>, message: ChatMessage) -> bool {
     true
 }
 
-/// Ask Steam for the persona data (name, presence, game) of these friends.
-/// The answer arrives later as a `CMsgClientPersonaState` push.
 pub async fn request_friend_data(session: &mut LoggedOnSession, friends: &[u64]) -> Result<(), SessionError> {
     if friends.is_empty() {
         return Ok(());
@@ -841,10 +859,9 @@ pub async fn request_friend_data(session: &mut LoggedOnSession, friends: &[u64])
     session.send_message(K_EMSG_CLIENT_REQUEST_FRIEND_DATA, &request).await
 }
 
-/// Tell Steam we are online (persona state 1) with this player name.
-pub async fn set_online(session: &mut LoggedOnSession, name: &str) -> Result<(), SessionError> {
+pub async fn set_status(session: &mut LoggedOnSession, name: &str, persona_state: u32) -> Result<(), SessionError> {
     let request = CMsgClientChangeStatus {
-        persona_state: Some(1),
+        persona_state: Some(persona_state),
         player_name: Some(name.to_string()),
         persona_set_by_user: Some(true),
         persona_state_flags: Some(0),
@@ -854,7 +871,6 @@ pub async fn set_online(session: &mut LoggedOnSession, name: &str) -> Result<(),
     session.send_message(K_EMSG_CLIENT_CHANGE_STATUS, &request).await
 }
 
-/// Fetch the active message sessions (unread counts and last message time).
 pub async fn fetch_active_sessions(session: &mut LoggedOnSession) -> Result<Vec<ActiveSession>, SessionError> {
     let request = CFriendsMessagesGetActiveMessageSessionsRequest {
         lastmessage_since: Some(0),
@@ -880,7 +896,6 @@ pub async fn fetch_active_sessions(session: &mut LoggedOnSession) -> Result<Vec<
         .collect())
 }
 
-/// Load the recent chat history between the signed-in account and a friend.
 pub async fn load_recent_messages(
     session: &mut LoggedOnSession,
     my_steam_id: u64,
@@ -916,8 +931,6 @@ pub async fn load_recent_messages(
         .collect())
 }
 
-/// Block (`unignore = false`) or unblock (`unignore = true`) a friend through
-/// `Player.IgnoreFriend`. Steam keeps the block on the account.
 pub async fn ignore_friend(session: &mut LoggedOnSession, friend_id: u64, unignore: bool) -> Result<(), SessionError> {
     let request = CPlayerIgnoreFriendRequest {
         steamid: Some(friend_id),
@@ -929,9 +942,6 @@ pub async fn ignore_friend(session: &mut LoggedOnSession, friend_id: u64, unigno
     Ok(())
 }
 
-/// Send a chat message to a friend through `FriendMessages.SendMessage`.
-/// Returns the message as the server stored it (with its server time and
-/// ordinal), ready to append to the conversation.
 pub async fn send_message(session: &mut LoggedOnSession, friend_id: u64, text: &str) -> Result<ChatMessage, SessionError> {
     let now = crate::library::unix_now();
     let request = CFriendMessagesSendMessageRequest {

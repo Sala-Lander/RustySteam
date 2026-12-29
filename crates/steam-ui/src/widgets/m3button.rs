@@ -1,19 +1,3 @@
-//! An animated Material 3 button.
-//!
-//! It behaves like iced's own `button` (layout, press/release, cursor), but
-//! adds the motion from the design reference:
-//!
-//! * the hover/pressed state layer fades in and out with the fast effects
-//!   spring (150 ms), instead of snapping;
-//! * a press throws a soft ripple that expands with the expressive fast
-//!   spatial spring (350 ms) and fades out;
-//! * a filled button's hover elevation shadow fades in;
-//! * optionally the whole button scales slightly on hover (accent swatches).
-//!
-//! Animation clocks live in the widget's `Tree` state and read `Instant::now()`
-//! while drawing. The button requests a redraw itself while one of its
-//! animations is still running, so an idle window does not redraw at all.
-
 use std::time::Instant;
 
 use iced::advanced::widget::tree::{self, Tree};
@@ -53,7 +37,6 @@ impl State {
     }
 }
 
-/// Button style callback: gets the theme and the button state.
 type StyleFn<'a> = dyn Fn(&Theme, button::Status) -> button::Style + 'a;
 
 pub struct AnimatedButton<'a, M> {
@@ -100,21 +83,16 @@ impl<'a, M: 'a> AnimatedButton<'a, M> {
         self
     }
 
-    /// Corner radius used to clip the ripple/state layer (not the paint
-    /// style itself – that comes from the style closure's border).
     pub fn clip_radius(mut self, radius: impl Into<iced::border::Radius>) -> Self {
         self.clip_radius = radius.into();
         self
     }
 
-    /// Extra hover scale for the whole button (1.0 = none).
     pub fn hover_scale(mut self, scale: f32) -> Self {
         self.hover_scale = scale;
         self
     }
 
-    /// Blends the whole button surface to `fill` and the label to `text`
-    /// while hovered (the red close button of the title bar).
     pub fn hover_fill(mut self, fill: Color, text: Color) -> Self {
         self.hover_fill = Some((fill, text));
         self
@@ -258,9 +236,6 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
             _ => {}
         }
 
-        // Keep frames coming while a hover/press/ripple animation runs; a
-        // redraw request from an event starts the loop, the RedrawRequested
-        // event itself keeps it alive until the animation settles.
         if state.is_animating(now) {
             shell.request_redraw();
         }
@@ -329,10 +304,6 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                 }
             }
 
-            // iced does not intersect a nested layer's bounds with its parent
-            // layer, so clip the content layer to the visible viewport too.
-            // Without this the content escapes an outer `Clip` / clipped
-            // container (for example a partly scrolled library row).
             let layer_bounds = bounds
                 .intersection(viewport)
                 .unwrap_or(Rectangle::new(Point::new(0.0, 0.0), Size::ZERO));
@@ -348,7 +319,7 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                 );
 
                 if !disabled {
-                    // M3 state layer: 8% hover, 12% pressed, in the label colour.
+
                     let layer_alpha = 0.08 * hover + 0.12 * press;
                     if layer_alpha > 0.002 && self.hover_fill.is_none() {
                         renderer.fill_quad(
@@ -361,11 +332,6 @@ impl<'a, M: 'a + Clone> Widget<M, Theme, Renderer> for AnimatedButton<'a, M> {
                         );
                     }
 
-                    // Press ripple with the expressive fast spatial spring.
-                    // The ripple grows as a rounded rectangle that uses the
-                    // button's own corner radii and expands from an origin
-                    // clamped inside the shape, so it fills the button without
-                    // ever leaking square corners past a rounded outline.
                     if let Some((start, origin)) = state.ripple {
                         let t = motion::progress(start, RIPPLE, now);
                         if t < 1.0 {

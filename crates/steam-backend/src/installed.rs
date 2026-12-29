@@ -1,22 +1,16 @@
-//! What is installed on disk: the `appmanifest_*.acf` files this client
-//! writes next to each game folder, and the games the official Steam client
-//! installed in its library folders (`steamapps/appmanifest_*.acf`).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use steam_vdf::Vdf;
 
-/// One installed game found on disk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstalledOnDisk {
     pub install_dir: PathBuf,
     pub size_bytes: u64,
-    /// Game name from the manifest, when it has one.
+
     pub name: String,
 }
 
-/// Where the manifest of an app lives: next to its game folder.
 pub fn acf_path(base_dir: &Path, app_id: u32) -> PathBuf {
     base_dir.join(format!("appmanifest_{app_id}.acf"))
 }
@@ -28,8 +22,6 @@ fn parse_size(vdf: &Vdf) -> u64 {
         .unwrap_or(0)
 }
 
-/// Read the game folder for one app from its manifest (this client's own
-/// layout: the game folder sits directly inside `base_dir`).
 pub fn read_installed(base_dir: &Path, app_id: u32) -> Option<InstalledOnDisk> {
     let text = std::fs::read_to_string(acf_path(base_dir, app_id)).ok()?;
     let (_, vdf) = steam_vdf::parse(&text).ok()?;
@@ -46,19 +38,14 @@ pub fn read_installed(base_dir: &Path, app_id: u32) -> Option<InstalledOnDisk> {
     })
 }
 
-/// The build and depot records in an `appmanifest_<appid>.acf` file of
-/// this client's own library (the manifests that sit next to the game
-/// folders in the install folder).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AcfDetails {
-    /// Branch build id (`buildid`), 0 when the manifest has none.
+
     pub build_id: u64,
-    /// `(depot id, manifest id)` pairs from `InstalledDepots`.
+
     pub depots: Vec<(u32, u64)>,
 }
 
-/// Read the build id and installed depot manifests of one app from this
-/// client's own manifest folder. `None` when there is no readable manifest.
 pub fn read_acf_details(base_dir: &Path, app_id: u32) -> Option<AcfDetails> {
     let text = std::fs::read_to_string(acf_path(base_dir, app_id)).ok()?;
     let (_, vdf) = steam_vdf::parse(&text).ok()?;
@@ -86,8 +73,6 @@ pub fn read_acf_details(base_dir: &Path, app_id: u32) -> Option<AcfDetails> {
     Some(AcfDetails { build_id, depots })
 }
 
-/// Scan `base_dir` for installed games. The manifests are the truth: a
-/// manifest whose game folder is gone does not count.
 pub fn scan(base_dir: &Path) -> HashMap<u32, InstalledOnDisk> {
     let mut found = HashMap::new();
     let Ok(entries) = std::fs::read_dir(base_dir) else {
@@ -114,8 +99,6 @@ pub fn scan(base_dir: &Path) -> HashMap<u32, InstalledOnDisk> {
     found
 }
 
-/// The Steam root folders on this machine: the registry / default path on
-/// Windows, the usual home folders elsewhere.
 pub(crate) fn steam_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -153,7 +136,6 @@ pub(crate) fn steam_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Read Steam's own install folder from the registry on Windows.
 #[cfg(windows)]
 fn windows_steam_path() -> Option<PathBuf> {
     #[link(name = "advapi32")]
@@ -175,8 +157,7 @@ fn windows_steam_path() -> Option<PathBuf> {
     let subkey: Vec<u16> = "Software\\Valve\\Steam".encode_utf16().chain(std::iter::once(0)).collect();
     let value_name: Vec<u16> = "SteamPath".encode_utf16().chain(std::iter::once(0)).collect();
     let mut key: isize = 0;
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that live for
-    // the calls; the out-pointers point to valid locals.
+
     unsafe {
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
             return None;
@@ -214,8 +195,6 @@ fn windows_steam_path() -> Option<PathBuf> {
     }
 }
 
-/// All `steamapps` folders of the official Steam client: the main folder and
-/// every extra library listed in `libraryfolders.vdf`.
 fn steam_library_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -252,8 +231,6 @@ fn steam_library_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Read one official Steam manifest. Only fully installed apps count
-/// (`StateFlags` bit 4); the game folder must sit in `steamapps/common`.
 fn read_steam_installed(steamapps: &Path, app_id: u32) -> Option<InstalledOnDisk> {
     let text = std::fs::read_to_string(acf_path(steamapps, app_id)).ok()?;
     let (_, vdf) = steam_vdf::parse(&text).ok()?;
@@ -278,8 +255,6 @@ fn read_steam_installed(steamapps: &Path, app_id: u32) -> Option<InstalledOnDisk
     })
 }
 
-/// Scan the library folders of the official Steam client for installed
-/// games, so games installed there show up as installed in this app too.
 pub fn scan_steam_client() -> HashMap<u32, InstalledOnDisk> {
     let mut found = HashMap::new();
     for steamapps in steam_library_dirs() {
@@ -308,8 +283,6 @@ pub fn scan_steam_client() -> HashMap<u32, InstalledOnDisk> {
     found
 }
 
-/// Both this client's install folder and the official Steam client
-/// libraries. Our own manifests win when an app is in both.
 pub fn scan_all(base_dir: &Path) -> HashMap<u32, InstalledOnDisk> {
     let mut found = scan(base_dir);
     for (app_id, on_disk) in scan_steam_client() {
@@ -318,12 +291,6 @@ pub fn scan_all(base_dir: &Path) -> HashMap<u32, InstalledOnDisk> {
     found
 }
 
-/// True when the game folder ships the Steam client library
-/// (`steam_api64.dll` or `steam_api.dll`). Such a game asks the official
-/// Steam client on this PC for online play, invites, overlay and anti-cheat.
-/// Looks a few folders deep (many games keep it under `Binaries/Win64` or
-/// `Engine/Binaries/ThirdParty/Steamworks/...`) and stops after a bounded
-/// number of entries so a huge install cannot stall the UI.
 pub fn uses_steam_api(install_dir: &Path) -> bool {
     fn is_steam_api(name: &str) -> bool {
         name.eq_ignore_ascii_case("steam_api64.dll") || name.eq_ignore_ascii_case("steam_api.dll")
@@ -352,7 +319,7 @@ pub fn uses_steam_api(install_dir: &Path) -> bool {
                 return true;
             }
             if kind.is_dir() && depth < MAX_DEPTH {
-                // Redistributable folders hold installers, never the library.
+
                 let lower = name.to_ascii_lowercase();
                 if matches!(lower.as_str(), "_commonredist" | "redist" | "directx" | "dotnet") {
                     continue;
@@ -364,8 +331,6 @@ pub fn uses_steam_api(install_dir: &Path) -> bool {
     false
 }
 
-/// The install folder of a game in the official Steam client's own
-/// libraries, when Steam has it fully installed.
 pub fn steam_installed_in_client(app_id: u32) -> Option<PathBuf> {
     for steamapps in steam_library_dirs() {
         if let Some(on_disk) = read_steam_installed(&steamapps, app_id) {
@@ -375,9 +340,6 @@ pub fn steam_installed_in_client(app_id: u32) -> Option<PathBuf> {
     None
 }
 
-/// True when `install_dir` is the copy of the game in the official Steam
-/// client's own library. Those files belong to Steam: RustySteam must not
-/// remove or change them, because Steam keeps its own records of them.
 pub fn is_steam_client_install(app_id: u32, install_dir: &Path) -> bool {
     let Some(steam_dir) = steam_installed_in_client(app_id) else {
         return false;
@@ -391,7 +353,6 @@ pub fn is_steam_client_install(app_id: u32, install_dir: &Path) -> bool {
     }
 }
 
-/// The official Steam client's executable on this PC, when it is installed.
 fn steam_client_exe() -> Option<PathBuf> {
     for root in steam_roots() {
         for name in ["steam.exe", "steam"] {
@@ -404,9 +365,6 @@ fn steam_client_exe() -> Option<PathBuf> {
     None
 }
 
-/// Ask the official Steam client on this PC to start a game. Steam only
-/// starts games it has installed itself, so that is checked first; the
-/// reason comes back as a text ready for the user.
 pub fn launch_via_steam(app_id: u32) -> Result<(), String> {
     let Some(exe) = steam_client_exe() else {
         return Err("The official Steam client is not installed on this PC.".to_string());
@@ -430,7 +388,6 @@ pub fn launch_via_steam(app_id: u32) -> Result<(), String> {
         .map_err(|error| format!("Could not start the Steam client: {error}"))
 }
 
-/// Remove a game folder and its manifest. Missing files are fine.
 pub fn remove_install(base_dir: &Path, app_id: u32, install_dir: Option<&Path>) -> Result<(), String> {
     if let Some(dir) = install_dir {
         match std::fs::remove_dir_all(dir) {
@@ -449,7 +406,43 @@ pub fn remove_install(base_dir: &Path, app_id: u32, install_dir: Option<&Path>) 
     Ok(())
 }
 
-/// Turn a game name into a folder name that is safe on Windows.
+fn folder_belongs_to(dir: &Path, base_dir: &Path, app_id: u32) -> bool {
+    let state = std::fs::read_to_string(dir.join(".rustysteam-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    if let Some(state) = state {
+        if let Some(depots) = state.get("depots").and_then(|value| value.as_object()) {
+            if depots
+                .values()
+                .any(|depot| depot.get("app_id").and_then(|id| id.as_u64()) == Some(app_id as u64))
+            {
+                return true;
+            }
+        }
+    }
+    let Some(dir_name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    std::fs::read_to_string(acf_path(base_dir, app_id))
+        .ok()
+        .and_then(|text| steam_vdf::parse(&text).ok())
+        .map(|(_, vdf)| {
+            vdf.get("installdir")
+                .and_then(Vdf::as_str)
+                .is_some_and(|installed| installed.eq_ignore_ascii_case(dir_name))
+        })
+        .unwrap_or(false)
+}
+
+pub fn unique_game_dir_name(base_dir: &Path, name: &str, app_id: u32) -> String {
+    let plain = game_dir_name(name, app_id);
+    let dir = base_dir.join(&plain);
+    if !dir.exists() || folder_belongs_to(&dir, base_dir, app_id) {
+        return plain;
+    }
+    format!("{plain} ({app_id})")
+}
+
 pub fn game_dir_name(name: &str, app_id: u32) -> String {
     let cleaned: String = name
         .chars()
@@ -478,6 +471,23 @@ mod tests {
         assert_eq!(game_dir_name("Half-Life 2", 220), "Half-Life 2");
         assert_eq!(game_dir_name("A/B:C*?", 10), "A_B_C__");
         assert_eq!(game_dir_name("   ", 10), "App 10");
+    }
+
+    #[test]
+    fn same_game_name_gets_a_separate_folder_for_another_app() {
+        let dir = std::env::temp_dir().join(format!("rustysteam-test-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Duplicate")).unwrap();
+        std::fs::write(
+            dir.join("Duplicate").join(".rustysteam-state.json"),
+            r#"{"depots":{"10":{"app_id":1,"manifest_id":5,"install_dir":"/tmp/x"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(unique_game_dir_name(&dir, "Duplicate", 1), "Duplicate");
+        assert_eq!(unique_game_dir_name(&dir, "Duplicate", 2), "Duplicate (2)");
+        assert_eq!(unique_game_dir_name(&dir, "Fresh", 3), "Fresh");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -552,7 +562,7 @@ mod tests {
             "\"AppState\"\n{\n\t\"appid\"\t\t\"1289310\"\n\t\"name\"\t\t\"Helltaker\"\n\t\"installdir\"\t\t\"Helltaker\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"SizeOnDisk\"\t\t\"123456\"\n}\n",
         )
         .unwrap();
-        // A manifest that is still updating (StateFlags has no installed bit).
+
         std::fs::create_dir_all(steamapps.join("common").join("Half-Life")).unwrap();
         std::fs::write(
             acf_path(&steamapps, 70),

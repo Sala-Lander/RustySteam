@@ -1,16 +1,3 @@
-//! Login flow with M3 motion:
-//!
-//! * **Credentials** – account name + password with inline field errors.
-//! * **Steam Guard** – 5-character code.
-//! * **Connecting** – big arc spinner, an indeterminate wavy progress bar
-//!   and a checklist whose items move from pending → spinner → pop-in
-//!   check. The backend (`steam-backend`) sends the steps, the Steam Guard
-//!   prompt and the final account; this screen only shows them.
-//!
-//! Every stage slides/scales in gently, the background is a collage of game
-//! covers in slanted parallelograms (no technical session details in the
-//! copy - just clear, friendly English).
-
 use std::time::Instant;
 
 use iced::widget::{column, container, image, row, stack, text, text_input};
@@ -42,15 +29,12 @@ enum Field {
     Code,
 }
 
-/// Short, non-technical step labels shown while connecting.
 pub const LOGIN_STEPS: [&str; 3] = ["Checking account", "Checking Steam Guard", "Loading library"];
 
-/// Width of the QR panel beside the password form.
 const QR_PANEL_WIDTH: f32 = 232.0;
-/// Gap between the password form and the QR panel.
+
 const QR_GAP: f32 = 48.0;
 
-/// The connecting checklist; every item before `active` is done.
 struct ConnectState {
     steps: Vec<&'static str>,
     active: usize,
@@ -63,17 +47,16 @@ pub enum Message {
     RememberToggled(bool),
     GuardCodeChanged(String),
     Submit,
-    /// Ask the backend for a new QR code (the old one expired).
+
     QrRefresh,
     SubmitGuard,
     GuardBack,
 }
 
-/// What the login screen asks the app to do after a message or an event.
 #[derive(Debug, Clone)]
 pub enum Outcome {
     None,
-    /// Send this command over the backend bridge.
+
     Command(Command),
     LoggedIn,
 }
@@ -88,9 +71,9 @@ pub struct State {
     error: Option<String>,
     error_field: Option<Field>,
     connect: Option<ConnectState>,
-    /// The `s.team` link to draw as a QR code, once the backend sent it.
+
     qr_url: Option<String>,
-    /// Why the QR code is gone (expired, or Steam did not answer).
+
     qr_failed: Option<String>,
 }
 
@@ -111,8 +94,6 @@ impl State {
         }
     }
 
-    /// State after signing out: straight to the credentials form, with the
-    /// previous account name filled in.
     pub fn for_sign_out(persona: String) -> Self {
         Self {
             stage: Stage::Creds,
@@ -190,12 +171,10 @@ impl State {
                     self.error_field = Some(Field::Pass);
                 } else {
                     self.user = user;
-                    // A password sign-in replaces the QR sign-in.
+
                     self.qr_url = None;
                     self.qr_failed = None;
-                    // Show the connecting checklist while the backend checks
-                    // the account with Steam; the backend answers with the
-                    // Steam Guard prompt, a failure or the signed-in account.
+
                     self.begin_connect(0);
                     return Outcome::Command(Command::Login {
                         account: self.user.clone(),
@@ -213,8 +192,7 @@ impl State {
                     self.error_field = Some(Field::Code);
                 } else {
                     self.code = code;
-                    // "Account controleren" is already done; the code is
-                    // being checked next. The backend confirms with events.
+
                     self.begin_connect(1);
                     return Outcome::Command(Command::SubmitGuard { code: self.code.clone() });
                 }
@@ -228,22 +206,16 @@ impl State {
                 self.qr_url = None;
                 self.qr_failed = None;
                 self.set_stage(Stage::Creds);
-                // Show a fresh QR code beside the form again.
+
                 return Outcome::Command(Command::LoginQr { remember: self.remember });
             }
         }
         Outcome::None
     }
 
-    // -- backend events ---------------------------------------------------
-
-    /// A sign-in step from the backend. Only the connecting checklist is
-    /// driven by it; steps that arrive while the form is still visible are
-    /// the real work happening before the next prompt.
     pub fn on_step(&mut self, step: LoginStep) {
         if self.stage == Stage::Creds && self.qr_url.is_some() && step == LoginStep::LoadingLibrary {
-            // The phone approved the sign-in: swap the form and the QR code
-            // for the same connecting checklist that the password flow ends on.
+
             self.qr_url = None;
             self.qr_failed = None;
             self.begin_connect(2);
@@ -265,20 +237,16 @@ impl State {
         }
     }
 
-    /// The backend found a saved session and signs in with its token:
-    /// show the connecting checklist straight away.
     pub fn on_resuming(&mut self) {
         self.remember = true;
         self.begin_connect(0);
     }
 
-    /// Steam wants a Steam Guard code: show the code form.
     pub fn on_guard(&mut self, _prompt: GuardPrompt) {
         self.connect = None;
         self.set_stage(Stage::Guard);
     }
 
-    /// The backend started a QR sign-in and sent the link for the code.
     pub fn on_qr(&mut self, url: String) {
         if self.stage == Stage::Creds {
             self.qr_url = Some(url);
@@ -286,8 +254,6 @@ impl State {
         }
     }
 
-    /// The QR sign-in stopped: the code expired or Steam did not answer.
-    /// The form stays usable; the QR panel shows the message and a refresh.
     pub fn on_qr_failed(&mut self, message: String) {
         if self.stage == Stage::Creds {
             self.qr_url = None;
@@ -295,8 +261,6 @@ impl State {
         }
     }
 
-    /// Signing in finished. Clears the secrets and leaves the checklist on
-    /// "all done", so it stays visible while the screen fades out.
     pub fn on_logged_in(&mut self) -> Outcome {
         self.password.clear();
         self.code.clear();
@@ -308,10 +272,6 @@ impl State {
         Outcome::LoggedIn
     }
 
-    /// Signing in failed; `message` is already a friendly text from the
-    /// backend. Wrong credentials go back to the form, a wrong Guard code
-    /// back to the code form; other kinds leave the form visible too. When
-    /// the form comes back, the QR code beside it is made again.
     pub fn on_failed(&mut self, kind: LoginErrorKind, message: String) -> Outcome {
         self.connect = None;
         self.qr_url = None;
@@ -345,7 +305,31 @@ impl State {
         }
     }
 
-    /// True while the connecting flow runs or a stage is still sliding in.
+    pub fn on_connection_error(&mut self, message: String) {
+
+        const QR_NO_CONNECTION: &str = "No connection to Steam. Press Refresh to try again.";
+        match self.stage {
+            Stage::Connecting => {
+                self.connect = None;
+                self.stage = Stage::Creds;
+                self.stage_started = Instant::now();
+                self.qr_url = None;
+                self.qr_failed = Some(QR_NO_CONNECTION.to_string());
+                self.error = Some(message);
+                self.error_field = None;
+            }
+            Stage::Creds => {
+                self.qr_url = None;
+                if self.qr_failed.is_none() {
+                    self.qr_failed = Some(QR_NO_CONNECTION.to_string());
+                }
+                self.error = Some(message);
+                self.error_field = None;
+            }
+            Stage::Guard => {}
+        }
+    }
+
     pub fn is_animating(&self, now: Instant) -> bool {
         self.stage == Stage::Connecting
             || (self.stage == Stage::Creds && self.qr_url.is_none() && self.qr_failed.is_none())
@@ -373,8 +357,6 @@ impl State {
             Stage::Connecting => self.connecting_view(tokens),
         };
 
-        // Gentle enter motion for each stage: small rise + scale with the
-        // emphasized decelerate curve (no bounce on text-heavy content).
         let t = motion::eased(self.stage_started, STAGE, Curve::EmphDecel, Instant::now());
         let body = Zoom::new(body)
             .scale(0.975 + 0.025 * t)
@@ -418,8 +400,6 @@ impl State {
 
         stack![backdrop, shade, centered].width(Length::Fill).height(Length::Fill).into()
     }
-
-    // -- stages ----------------------------------------------------------
 
     fn creds_view(&self, tokens: Tokens) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
@@ -496,10 +476,6 @@ impl State {
             .spacing(QR_GAP)
             .width(Length::Fill);
 
-        // Thin rule between the form and the QR code, like the real Steam
-        // sign-in window: one screen, both ways to sign in. It sits on top of
-        // the row in a stack, so it takes the height of the row content and
-        // does not stretch the card to the full window height.
         let divider = container(
             container(theme::space(Length::Fixed(1.0), Length::Fill))
                 .height(Length::Fill)
@@ -516,9 +492,6 @@ impl State {
         stack![body_row, divider].width(Length::Fill).into()
     }
 
-    /// The QR sign-in beside the password form, like the real Steam app:
-    /// scan the code with the phone, or type the account name and password.
-    /// When the code expires the panel shows a small Refresh button.
     fn qr_panel(&self, tokens: Tokens) -> Element<'_, Message> {
         let heading = container(
             row![
@@ -604,8 +577,7 @@ impl State {
                 .align_x(Alignment::Center)
                 .into(),
             );
-            // Small Refresh button under the code, so a new code can be asked
-            // at any time, not only after the code expired.
+
             items.push(
                 container(Self::qr_refresh_button(tokens))
                     .width(Length::Fill)
@@ -619,8 +591,6 @@ impl State {
             .into()
     }
 
-    /// The QR panel box shown when there is no code to scan: the message and
-    /// a small Refresh button that asks the backend for a new code.
     fn qr_retry_box<'a>(message: &str, tokens: Tokens) -> Element<'a, Message> {
         let refresh = Self::qr_refresh_button(tokens);
 
@@ -646,7 +616,6 @@ impl State {
         .into()
     }
 
-    /// Small Refresh button for the QR panel: asks the backend for a new code.
     fn qr_refresh_button<'a>(tokens: Tokens) -> Element<'a, Message> {
     AnimatedButton::new(
         row![
@@ -810,7 +779,6 @@ fn guard_view(&self, tokens: Tokens) -> Element<'_, Message> {
     }
 }
 
-/// Soft background of the QR panel box (loading and expired states).
 fn qr_box_style(_t: &Theme) -> container::Style {
     container::Style {
         background: Some(iced::Background::Color(theme::SURFACE_LOW)),
@@ -827,9 +795,7 @@ enum StepStatus {
 }
 
 fn step_row<'a>(label: &'static str, status: StepStatus, tokens: Tokens) -> Element<'a, Message> {
-    // The check stays in the tree for every state, so `Pop` really springs
-    // it in when the step finishes; while the step is pending or busy the
-    // ring/spinner sits on top of it in the same 22 x 22 slot.
+
     let done = status == StepStatus::Done;
     let check: Element<'a, Message> = Pop::new(icon(icons::CHECK, 17.0, move |_t| tokens.primary()), done).into();
     let indicator: Element<'a, Message> = match status {
@@ -947,5 +913,34 @@ fn field_input_style(tokens: Tokens, error: bool) -> impl Fn(&Theme, text_input:
         } else {
             theme::input_style::normal(tokens)(theme, status)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_connection_error_offers_a_qr_refresh_instead_of_an_endless_spinner() {
+        let mut state = State::new();
+        state.on_connection_error("No connection to Steam.".to_string());
+        assert_eq!(state.stage, Stage::Creds);
+        assert!(state.qr_url.is_none());
+        assert!(state.qr_failed.is_some());
+
+        assert!(!state.is_animating(Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_connection_error_while_connecting_also_stops_the_qr_wait() {
+        let mut state = State::new();
+        state.on_qr("https://s.team/q/1".to_string());
+        state.on_failed(LoginErrorKind::Network, "offline".to_string());
+
+        state.on_connection_error("No connection to Steam.".to_string());
+        assert!(state.qr_url.is_none());
+        assert!(state.qr_failed.is_some());
+        assert!(!state.is_animating(Instant::now() + Duration::from_secs(1)));
     }
 }

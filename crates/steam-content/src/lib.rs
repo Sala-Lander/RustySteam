@@ -1,24 +1,3 @@
-//! The content system: the pipeline that turns a logged-on CM session
-//! (`steam-session`) into actual downloaded, verified depot files.
-//!
-//! Roughly the order a real download goes in:
-//! 1. [`pics`] - fetch an app's PICS product info, find a depot's manifest
-//!    gid for a branch.
-//! 2. [`depot_key`] - fetch that depot's AES decryption key.
-//! 3. [`cdn_directory`] - find CDN servers, a manifest request code, and
-//!    (if needed) a CDN auth token.
-//! 4. [`manifest`] - download and parse the manifest (file list + chunk
-//!    hashes), decrypting filenames if required.
-//! 5. [`chunk`] - download, decrypt, decompress, and verify each chunk a
-//!    file is made of.
-//!
-//! [`pics::get_app_info`] now also drains multi-response PICS jobs
-//! correctly and supports the metadata-only HTTP fallback (see the `pics`
-//! module docs for what that does and doesn't cover). Writing the
-//! resulting bytes out to actual files on disk lives in the separate
-//! `steam-install` crate. Full binary `package_info` parsing remains out
-//! of scope.
-
 pub mod adler32;
 pub mod cdn_directory;
 pub mod chunk;
@@ -31,14 +10,30 @@ pub use depot_key::{get_depot_decryption_key, DepotKeyError};
 pub use manifest::{download_manifest, DepotManifest, ManifestError};
 pub use pics::{get_app_info, public_manifest_gid, AppInfo, PicsError};
 
-/// A thin, reusable HTTP client for the CDN-facing half of this crate
-/// (manifest and chunk downloads). CM-facing calls (PICS, depot keys, CDN
-/// directory/service-method calls) go straight through the caller's
-/// `steam_session::LoggedOnSession` instead, since that's where the
-/// authenticated connection already lives.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ContentClient {
     http: reqwest::Client,
+    config: steam_cm::network::NetworkConfig,
+}
+
+fn build_content_client() -> (reqwest::Client, steam_cm::network::NetworkConfig) {
+    let config = steam_cm::network::active_config();
+    let builder = steam_cm::network::http_client_builder(&config)
+        .unwrap_or_else(|_| reqwest::Client::builder());
+    let http = builder
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    (http, config)
+}
+
+impl Default for ContentClient {
+    fn default() -> Self {
+
+        let (http, config) = build_content_client();
+        Self { http, config }
+    }
 }
 
 impl ContentClient {
@@ -46,8 +41,14 @@ impl ContentClient {
         Self::default()
     }
 
-    /// Access the underlying [`reqwest::Client`] directly, e.g. to share it
-    /// with other HTTP calls elsewhere in the client.
+    fn current_http(&self) -> reqwest::Client {
+        if self.config == steam_cm::network::active_config() {
+            self.http.clone()
+        } else {
+            build_content_client().0
+        }
+    }
+
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
@@ -60,8 +61,9 @@ impl ContentClient {
         manifest_request_code: Option<u64>,
         depot_key: Option<&[u8; steam_crypto::symmetric::KEY_LEN]>,
     ) -> Result<DepotManifest, ManifestError> {
+        let http = self.current_http();
         manifest::download_manifest(
-            &self.http,
+            &http,
             server,
             depot_id,
             manifest_id,
@@ -81,8 +83,9 @@ impl ContentClient {
         expected_adler32: u32,
         cdn_auth_token: Option<&str>,
     ) -> Result<Vec<u8>, ChunkError> {
+        let http = self.current_http();
         chunk::download_chunk(
-            &self.http,
+            &http,
             server,
             depot_id,
             chunk_sha,

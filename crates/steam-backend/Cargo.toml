@@ -28,9 +28,8 @@ sha1 = "0.10"
 hex = { workspace = true }
 thiserror = { workspace = true }
 shlex = { workspace = true }
+tracing = { workspace = true }
 
-# Windows-only: DPAPI encryption for the saved login (see session_store.rs).
-# Kept as a target-specific dependency so it is absent on other targets.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_SystemInformation"] }
 

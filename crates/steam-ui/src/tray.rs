@@ -1,13 +1,3 @@
-//! System tray icon for Windows: the icon sits in the notification area
-//! with a small menu ("Open RustySteam", "Quit RustySteam"). A click on the
-//! icon opens the window.
-//!
-//! On other systems the tray is not available and every function here is a
-//! safe no-op. The icon lives in a thread-local on the thread that runs the
-//! window event loop, because tray-icon requires the Win32 message loop on
-//! that same thread.
-
-/// What the user picked in the tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayAction {
@@ -31,8 +21,6 @@ mod imp {
         static ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
     }
 
-    /// Create the tray icon. Must be called on the thread that runs the
-    /// window event loop.
     pub fn install() -> bool {
         let already = ICON.with(|slot| slot.borrow().is_some());
         if already {
@@ -69,7 +57,6 @@ mod imp {
         ICON.with(|slot| slot.borrow().is_some())
     }
 
-    /// Check for clicks and menu picks since the last call.
     pub fn poll() -> Option<TrayAction> {
         if !is_installed() {
             return None;

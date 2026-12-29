@@ -1,5 +1,3 @@
-//! Errors of the Workshop crate, with text ready for the user.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -27,8 +25,7 @@ pub enum WorkshopError {
 }
 
 impl WorkshopError {
-    /// Text ready for the user. Connection errors get the same wording as
-    /// the rest of the app.
+
     pub fn user_message(&self) -> String {
         match self {
             WorkshopError::Session(error) => session_message(error),
@@ -37,7 +34,6 @@ impl WorkshopError {
     }
 }
 
-/// Friendly text for one session error.
 pub fn session_message(error: &steam_session::SessionError) -> String {
     match error {
         steam_session::SessionError::ServiceMethodFailed { eresult, .. } => format!(

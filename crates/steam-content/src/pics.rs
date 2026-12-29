@@ -1,41 +1,3 @@
-//! PICS app info: `CMsgClientPICSProductInfoRequest`/`Response`
-//! (EMsg 8903/8904, over `LoggedOnSession::call_message_multi`).
-//!
-//! `app_info.buffer` is **text VDF** (classic quoted-string KeyValues),
-//! *not* binary - confirmed by reading SteamKit2's `SteamApps/Callbacks.cs`
-//! (`TryReadTextBuffer` calls `KeyValue.ReadAsText`). `package_info.buffer`
-//! *is* a binary-prefixed KeyValue format, but packages aren't needed for
-//! the core download pipeline and aren't handled here.
-//!
-//! Two things that earlier research got wrong/incomplete, corrected here
-//! after reading SteamKit2's `SteamApps.cs`/`Callbacks.cs` and
-//! DepotDownloader's `Steam3Session.cs` directly:
-//!
-//! 1. `response_pending` is **not** "this app's data is on HTTP instead" -
-//!    it means "there is at least one more `CMsgClientPICSProductInfoResponse`
-//!    coming for this same job id". SteamKit's `PICSGetProductInfo` wraps
-//!    the call in an `AsyncJobMultiple` that keeps receiving responses for
-//!    the job until one arrives with `response_pending == false`, merging
-//!    `apps`/`unknown_appids` across all of them (even DepotDownloader,
-//!    which only ever requests a single app at a time, goes through this
-//!    same multi-response collection - see `Steam3Session.RequestAppInfo`).
-//!    A request for one app can still legitimately span more than one
-//!    response. [`get_app_info`] now drains the job the same way via
-//!    [`steam_session::LoggedOnSession::call_message_multi`].
-//! 2. The *actual* HTTP fallback (`http_host`/`http_min_size`, this
-//!    module's [`PicsError::ResponsePending`] previously bailed on it) only
-//!    ever applies to a **metadata-only** request (`meta_data_only = true`
-//!    on the request): in that mode the server may omit `buffer` for large
-//!    apps and expect the client to separately `GET
-//!    http://{http_host}/appinfo/{appid}/sha/{sha_hex}.txt.gz` and gunzip
-//!    it - confirmed in `Callbacks.cs`'s `PICSProductInfo` constructor
-//!    (`UseHttp`/`HttpUri`). DepotDownloader itself never uses
-//!    `meta_data_only` at all (it always wants the full buffer inline), so
-//!    this path has no reference client to cross-check against beyond that
-//!    constructor - it's implemented here as an optional mode
-//!    ([`get_app_info`]'s `meta_data_only` parameter) for completeness,
-//!    not because the core download pipeline needs it.
-
 use steam_cm::emsg::{
     K_EMSG_CLIENT_PICS_PRODUCT_INFO_REQUEST, K_EMSG_CLIENT_PICS_PRODUCT_INFO_RESPONSE,
 };
@@ -86,29 +48,13 @@ pub enum PicsError {
     },
 }
 
-/// One app's parsed PICS info.
 pub struct AppInfo {
     pub app_id: u32,
     pub change_number: u32,
-    /// The parsed `app_info.buffer`. The root key is conventionally the
-    /// app id as a string, or `"appinfo"`, depending on which Steam
-    /// component last wrote it - callers should navigate from this value
-    /// directly (e.g. via [`Vdf::path`]) rather than assuming the root key.
+
     pub vdf: Vdf,
 }
 
-/// Fetch and parse one app's PICS product info.
-///
-/// `access_token` is the app-specific PICS access token, when the app
-/// requires one (obtained elsewhere, e.g. from a licenses/package info
-/// flow not yet implemented) - pass `None` for apps that don't need one.
-///
-/// `meta_data_only` requests Steam's lighter-weight metadata-only mode; for
-/// apps whose info is large, this can come back with the buffer omitted
-/// and must instead be fetched over plain HTTP (handled transparently
-/// here) - see the module docs. Passing `false` matches this function's
-/// previous behavior (always get the full buffer inline over CM) and is
-/// the right choice unless you specifically want the HTTP-offload path.
 pub async fn get_app_info(
     http: &reqwest::Client,
     session: &mut LoggedOnSession,
@@ -134,9 +80,6 @@ pub async fn get_app_info(
         )
         .await?;
 
-    // Merge across every response in the job (see module docs): later
-    // responses win if an appid were ever repeated, and any response
-    // marking it unknown is authoritative.
     let mut found = None;
     let mut unknown = false;
     let mut http_host = None;
@@ -168,10 +111,7 @@ pub async fn get_app_info(
     let text_bytes: Vec<u8> = if let Some(buffer) = app.buffer.filter(|b| !b.is_empty()) {
         buffer.to_vec()
     } else {
-        // No inline buffer - per Callbacks.cs's PICSProductInfo.UseHttp,
-        // that's only expected (and only recoverable) in metadata-only mode,
-        // with a nonzero http_min_size, a real sha, and the app's own
-        // reported size meeting that threshold.
+
         let sha = app.sha.filter(|s| !s.is_empty());
         let use_http = meta_data_only
             && http_min_size.is_some_and(|min| min > 0)
@@ -206,8 +146,6 @@ pub async fn get_app_info(
         out
     };
 
-    // app-info buffers are occasionally NUL-terminated; trim that before
-    // treating it as text.
     let trimmed = match text_bytes.last() {
         Some(0) => &text_bytes[..text_bytes.len() - 1],
         _ => &text_bytes[..],
@@ -224,14 +162,6 @@ pub async fn get_app_info(
     })
 }
 
-/// Convenience lookup: the `public`-branch manifest gid for one depot, from
-/// an already-fetched [`AppInfo`] - i.e.
-/// `depots.<depot_id>.manifests.public.gid`.
-///
-/// Returns `None` if the app has no such depot, or the depot has no public
-/// manifest (common for depots that are Windows/Mac/Linux-exclusive and
-/// gated behind a `[$OS]` conditional on a different key, or DLC-only
-/// depots with no manifests at all).
 pub fn public_manifest_gid(app_info: &AppInfo, depot_id: u32) -> Option<u64> {
     app_info
         .vdf

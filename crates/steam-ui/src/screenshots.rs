@@ -1,11 +1,3 @@
-//! F12 screenshot capture of the screen while a game runs. Windows only.
-//!
-//! On other systems [`maybe_capture`] does nothing, so the app compiles and
-//! runs everywhere; the capture itself uses the Win32 GDI calls.
-
-/// Check the F12 key and, when it was just pressed during a running game,
-/// save a PNG of the screen in `Pictures\RustySteam\<app id>`. Returns the
-/// app id and the path of the new file.
 #[cfg(windows)]
 pub fn maybe_capture(app_id: Option<u32>) -> Option<(u32, String)> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,11 +30,6 @@ fn capture_screen(app_id: u32) -> Option<String> {
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
-    // The virtual screen covers every monitor, not just the primary one
-    // (SM_CXSCREEN/SM_CYSCREEN), so a fullscreen game on a secondary
-    // monitor is captured instead of silently grabbing the wrong screen.
-    // Its origin can be negative when a monitor sits left of or above the
-    // primary one, so that origin is the BitBlt source point below, not (0, 0).
     let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
@@ -67,15 +54,14 @@ fn capture_screen(app_id: u32) -> Option<String> {
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
         }
-        // A failed SelectObject returns NULL; only bit-blit when it worked.
+
         let old = SelectObject(mem_dc, bitmap);
         let copied = if old.is_null() {
             0
         } else {
             BitBlt(mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY | CAPTUREBLT)
         };
-        // GetDIBits must not see the bitmap selected into a device context,
-        // so put the old bitmap back first.
+
         if !old.is_null() {
             SelectObject(mem_dc, old);
         }
@@ -106,7 +92,7 @@ fn capture_screen(app_id: u32) -> Option<String> {
             return None;
         }
     }
-    // GDI hands out BGRA; PNG wants RGBA.
+
     for chunk in pixels.chunks_exact_mut(4) {
         chunk.swap(0, 2);
         chunk[3] = 255;
@@ -116,7 +102,7 @@ fn capture_screen(app_id: u32) -> Option<String> {
     let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    // Milliseconds keep two captures in the same second apart.
+
     let path = dir.join(format!("screenshot_{}.png", since_epoch.as_millis()));
     let picture = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
     picture.save_with_format(&path, image::ImageFormat::Png).ok()?;

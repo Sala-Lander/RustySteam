@@ -1,16 +1,3 @@
-//! Small motion building blocks used across the UI:
-//!
-//! * [`Zoom`] – draws its content scaled/translated/faded (used for M3
-//!   fade-through transitions and subtle enter motion).
-//! * [`Reveal`] – expands/collapses along y *and* changes its layout height,
-//!   so a rounded card around it grows/shrinks with corners and shadow
-//!   intact (dialog enter/exit).
-//! * [`Morph`] – morphs the height between two bodies while fading the old
-//!   body out and then the new one in (dialog changes kind, e.g.
-//!   properties → uninstall).
-//! * [`Pop`] – scales a child from 0 → 1 with the expressive fast spatial
-//!   spring whenever `active` turns true (chip checks, status dots, ...).
-
 use std::time::Instant;
 
 use iced::advanced::widget::tree::{self, Tree};
@@ -19,10 +6,6 @@ use iced::advanced::Renderer as _;
 use iced::{Background, Border, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Transformation, Vector};
 
 use crate::motion::{self, Curve, POP};
-
-// ---------------------------------------------------------------------------
-// Zoom: scale + translate + fade-to-background
-// ---------------------------------------------------------------------------
 
 pub struct Zoom<'a, M> {
     content: Element<'a, M>,
@@ -47,15 +30,11 @@ impl<'a, M: 'a> Zoom<'a, M> {
         }
     }
 
-    /// Extra space around the content bounds kept inside the animation
-    /// layer (so shadows and small slides are never cut off by a hard clip).
     pub fn clip_pad(mut self, pad: f32) -> Self {
         self.clip_pad = pad.max(0.0);
         self
     }
 
-    /// Corner radius of the fade-to-background overlay, so the overlay
-    /// matches a rounded surface instead of showing a square box.
     pub fn overlay_radius(mut self, radius: impl Into<iced::border::Radius>) -> Self {
         self.overlay_radius = radius.into();
         self
@@ -66,8 +45,6 @@ impl<'a, M: 'a> Zoom<'a, M> {
         self
     }
 
-    /// Fades by painting the background colour over the content: at
-    /// `opacity == 0` the content is indistinguishable from `bg`.
     pub fn fade(mut self, opacity: f32, bg: Color) -> Self {
         self.opacity = opacity;
         self.bg = bg;
@@ -165,8 +142,6 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Zoom<'a, M> {
             renderer.with_transformation(transformation, |renderer| {
                 self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
 
-                // The fade layer lives inside the same transformation so it
-                // always covers exactly the transformed content bounds.
                 if self.opacity < 0.999 {
                     renderer.fill_quad(
                         renderer::Quad {
@@ -204,14 +179,6 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Zoom<'a, M> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reveal: expand / collapse along y while the parent keeps rounded corners
-// ---------------------------------------------------------------------------
-
-/// Clips its content to a centred horizontal band and shrinks/grows the
-/// layout height by the same amount. A rounded card wrapped around this
-/// widget (dialog surface, shadow) therefore grows and shrinks as a whole
-/// instead of showing a hard rectangular clip slice.
 pub struct Reveal<'a, M> {
     content: Element<'a, M>,
     inset: f32,
@@ -222,8 +189,6 @@ impl<'a, M: 'a> Reveal<'a, M> {
         Self { content: content.into(), inset: 0.0 }
     }
 
-    /// Hidden fraction at the top and bottom of the content (0 = fully
-    /// visible, 0.5 = collapsed to nothing).
     pub fn inset(mut self, inset: f32) -> Self {
         self.inset = inset.clamp(0.0, 0.5);
         self
@@ -359,14 +324,6 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Reveal<'a, M> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Morph: height morph + cross-fade between two bodies (dialog changes kind)
-// ---------------------------------------------------------------------------
-
-/// Lays out both `from` (index 0) and `to` (index 1) at their natural size,
-/// animates the widget height between them, fades `from` out over `bg` (the
-/// card surface colour) and then fades `to` in. The two bodies are never
-/// visible at the same time.
 pub struct Morph<'a, M> {
     children: Vec<Element<'a, M>>,
     progress: f32,
@@ -480,8 +437,7 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Morph<'a, M> {
         let (Some(from_layout), Some(to_layout)) = (layouts.next(), layouts.next()) else {
             return;
         };
-        // Old body fades out first, then the new body fades in. They are
-        // never drawn together, so the old text cannot show through the new.
+
         let out = motion::smoothstep(0.0, 0.4, self.progress);
         let inn = motion::smoothstep(0.4, 0.9, self.progress);
         renderer.with_layer(bounds, |renderer| {
@@ -538,10 +494,6 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Morph<'a, M> {
         None
     }
 }
-
-// ---------------------------------------------------------------------------
-// Pop: spring scale-in when `active` becomes true
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 struct PopState {

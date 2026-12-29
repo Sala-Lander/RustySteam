@@ -1,6 +1,3 @@
-//! Background jobs for the native Store: public HTTP calls and CM calls
-//! (wishlist, free licences, product keys) using `steam-store`.
-
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -11,31 +8,25 @@ use tokio::sync::mpsc;
 
 use crate::library;
 
-/// One Store HTTP job. These do not need the Steam session.
 pub enum StoreHttpJob {
     Featured,
-    /// One page of a Store search, starting at `start`.
+
     Search { query: String, start: usize },
-    /// One page of a browse list (genre, tag or category).
+
     Browse { filter: StoreBrowseBy, start: usize },
     Details(u32),
     News(u32),
     Reviews(u32),
     MoreLike(u32),
     Guides(u32),
-    /// Store cards for a set of apps (a wishlist page or a new wishlist game).
+
     Listings(Vec<u32>),
 }
 
 pub type StoreFuture = Pin<Box<dyn Future<Output = StoreEvent> + Send>>;
 
-/// How many Store / Workshop preview images download at the same time.
 const IMAGE_WORKERS: usize = 6;
 
-/// Download preview images for the Store and Workshop screens with a small
-/// worker pool, so a grid of previews fills in a few seconds instead of one
-/// image at a time. Results go to `done` as `(url, result)`. Runs until the
-/// URL channel is closed.
 pub async fn image_worker(
     mut urls: mpsc::UnboundedReceiver<String>,
     done: mpsc::UnboundedSender<(String, Result<PathBuf, String>)>,
@@ -84,7 +75,7 @@ pub async fn image_worker(
             }
         }
     }
-    // Let the images that are already downloading finish.
+
     while let Some(joined) = jobs.join_next().await {
         if let Ok((url, result)) = joined {
             let _ = done.send((url, result));
@@ -92,7 +83,6 @@ pub async fn image_worker(
     }
 }
 
-/// Run one HTTP job and turn its result into a [`StoreEvent`].
 pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
     match job {
         StoreHttpJob::Featured => StoreEvent::Featured(steam_store::fetch_featured().await),
@@ -131,7 +121,6 @@ pub async fn run_http(job: StoreHttpJob) -> StoreEvent {
     }
 }
 
-/// One Store job that uses the CM session.
 #[derive(Debug, Clone)]
 pub enum StoreCmJob {
     WishlistLoad,
@@ -141,19 +130,16 @@ pub enum StoreCmJob {
     RegisterKey(String),
 }
 
-/// What a CM Store job produced.
 pub enum StoreCmOutcome {
     Wishlist(StoreWishlist),
     WishlistAdded { app_id: u32 },
     WishlistRemoved { app_id: u32 },
-    /// A wishlist action failed. `app_id` is `None` for a full wishlist load.
+
     Failed { app_id: Option<u32>, message: String },
     FreeLicense { app_id: u32, granted: bool, failed: Option<String> },
     RegisterKey { success: bool, message: String },
 }
 
-/// The end of one CM Store job: the session goes back to the actor, with
-/// any unsolicited pushes that arrived in the meantime.
 pub struct StoreCmEnd {
     pub session: Option<LoggedOnSession>,
     pub outcome: StoreCmOutcome,
@@ -161,7 +147,6 @@ pub struct StoreCmEnd {
     pub dead: bool,
 }
 
-/// How many wishlist cards the backend asks for with the first page.
 pub const WISHLIST_CARD_LIMIT: usize = 24;
 
 pub async fn run_cm(
@@ -264,5 +249,175 @@ fn session_message(error: &SessionError) -> String {
         SessionError::Timeout => "Steam did not answer in time. Try again.".to_string(),
         SessionError::UnexpectedReply { .. } => "Steam sent an unexpected answer. Try again.".to_string(),
         _ => "Connection to Steam was lost. Try again.".to_string(),
+    }
+}
+
+use super::*;
+
+impl Actor {
+
+    pub(crate) fn queue_store_http(&mut self, job: store::StoreHttpJob) {
+        if self.pending_store_http.len() >= 512 {
+            return;
+        }
+        self.pending_store_http.push_back(job);
+        self.start_store_http();
+    }
+
+    pub(crate) fn queue_store_image(&mut self, url: String) {
+        if url.trim().is_empty() || self.store_images_requested.contains(&url) {
+            return;
+        }
+
+        self.store_images_requested.insert(url.clone());
+        let _ = self.store_image_tx.send(url);
+    }
+
+    pub(crate) fn start_store_http(&mut self) {
+        if self.store_http_task.is_some() {
+            return;
+        }
+        let Some(job) = self.pending_store_http.pop_front() else {
+            return;
+        };
+        self.store_http_task = Some(Box::pin(store::run_http(job)));
+    }
+
+    pub(crate) async fn on_store_image(&mut self, url: String, result: Result<PathBuf, String>) {
+        self.store_images_requested.remove(&url);
+        let path = match result {
+            Ok(path) => path.to_str().map(|text| text.to_string()),
+            Err(_) => None,
+        };
+        self.emit(Event::Store(StoreEvent::Image { url, path })).await;
+    }
+
+    pub(crate) async fn on_store_http_end(&mut self, event: StoreEvent) {
+        self.store_http_task = None;
+        if let StoreEvent::Listings { result: Ok(cards) } = &event {
+
+            for card in cards {
+                if self.store_wishlist.app_ids.contains(&card.app_id)
+                    && !self.store_wishlist.cards.iter().any(|existing| existing.app_id == card.app_id)
+                {
+                    self.store_wishlist.cards.push(card.clone());
+                }
+            }
+        }
+
+        let dlc_ids: Vec<u32> = match &event {
+            StoreEvent::Details { result, .. } => match result.as_ref() {
+                Ok(details) if !details.dlc.is_empty() => details.dlc.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        self.emit(Event::Store(event)).await;
+        if !dlc_ids.is_empty() {
+            self.queue_store_http(store::StoreHttpJob::Listings(dlc_ids));
+        }
+        self.start_store_http();
+    }
+
+    pub(crate) fn queue_store_cm(&mut self, job: store::StoreCmJob) {
+        if matches!(job, store::StoreCmJob::WishlistLoad) {
+            let already = matches!(self.store_cm_running, Some(store::StoreCmJob::WishlistLoad))
+                || self
+                    .pending_store_cm
+                    .iter()
+                    .any(|queued| matches!(queued, store::StoreCmJob::WishlistLoad));
+            if already {
+                return;
+            }
+        }
+        if self.pending_store_cm.len() >= 32 {
+            return;
+        }
+        self.pending_store_cm.push_back(job);
+        self.start_store_cm_job();
+    }
+
+    pub(crate) fn start_store_cm_job(&mut self) {
+        if self.store_cm_task.is_some() || self.session_held() {
+            return;
+        }
+        let Some(job) = self.pending_store_cm.pop_front() else {
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            self.pending_store_cm.push_front(job);
+            return;
+        };
+        let steam_id = self.account.as_ref().map(|account| account.steam_id).unwrap_or(0);
+        let refresh_token = self.relogin.as_ref().map(|relogin| relogin.refresh_token.clone());
+        self.store_cm_running = Some(job.clone());
+        self.store_cm_task = Some(Box::pin(store::run_cm(session, steam_id, refresh_token, job)));
+    }
+
+    pub(crate) async fn on_store_cm_end(&mut self, end: store::StoreCmEnd) {
+        self.store_cm_task = None;
+        self.store_cm_running = None;
+        let friends_changed = self.apply_pushes(end.pushes);
+        if end.dead || end.session.is_none() {
+            self.session = None;
+            self.on_dead_connection();
+        } else if let Some(session) = end.session {
+            self.session = Some(session);
+        }
+        if friends_changed {
+            self.emit_friends().await;
+        }
+        match end.outcome {
+            store::StoreCmOutcome::Wishlist(snapshot) => {
+
+                let first_page: Vec<u32> = snapshot
+                    .app_ids
+                    .iter()
+                    .copied()
+                    .take(store::WISHLIST_CARD_LIMIT)
+                    .collect();
+                self.store_wishlist = snapshot.clone();
+                self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+                if !first_page.is_empty() {
+                    self.queue_store_http(store::StoreHttpJob::Listings(first_page));
+                }
+            }
+            store::StoreCmOutcome::WishlistAdded { app_id } => {
+                if !self.store_wishlist.app_ids.contains(&app_id) {
+                    self.store_wishlist.app_ids.push(app_id);
+                }
+                self.store_wishlist.error = None;
+                let snapshot = self.store_wishlist.clone();
+                self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+
+                self.queue_store_http(store::StoreHttpJob::Listings(vec![app_id]));
+            }
+            store::StoreCmOutcome::WishlistRemoved { app_id } => {
+                self.store_wishlist.app_ids.retain(|id| *id != app_id);
+                self.store_wishlist.cards.retain(|card| card.app_id != app_id);
+                self.store_wishlist.error = None;
+                let snapshot = self.store_wishlist.clone();
+                self.emit(Event::Store(StoreEvent::Wishlist(snapshot))).await;
+            }
+            store::StoreCmOutcome::Failed { app_id, message } => {
+                if app_id.is_none() {
+                    self.store_wishlist.error = Some(message.clone());
+                }
+                self.emit(Event::Store(StoreEvent::WishlistFailed { app_id, message })).await;
+            }
+            store::StoreCmOutcome::FreeLicense { app_id, granted, failed } => {
+                if granted {
+                    self.request_library_rebuild();
+                }
+                self.emit(Event::Store(StoreEvent::FreeLicense { app_id, granted, failed })).await;
+            }
+            store::StoreCmOutcome::RegisterKey { success, message } => {
+                if success {
+                    self.request_library_rebuild();
+                }
+                self.emit(Event::Store(StoreEvent::RegisterKey { success, message })).await;
+            }
+        }
+        self.resume_pending().await;
     }
 }

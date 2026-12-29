@@ -1,7 +1,3 @@
-//! Steam Cloud section of the per-game settings: see what Steam Cloud holds
-//! for one game, sync single files or everything, resolve conflicts and open
-//! the local save folder.
-
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
@@ -16,19 +12,18 @@ use crate::widgets::m3button::AnimatedButton;
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Look again at the selected game (refresh).
+
     Refresh,
-    /// Sync the selected game with the chosen conflict rule.
+
     SyncNow,
-    /// Pick which copy wins when a file changed on both sides.
+
     ChoiceChanged(ConflictChoice),
-    /// Sync one save file: upload it, download it, or delete the cloud copy.
+
     FileAction { raw_name: String, action: CloudFileAction },
-    /// Open a save folder in the file manager.
+
     OpenFolder(String),
 }
 
-/// State of the Cloud saves section while the app runs.
 pub struct State {
     pub selected: Option<AppId>,
     pub snapshot: Option<CloudSnapshot>,
@@ -48,7 +43,6 @@ impl State {
         *self = Self::new();
     }
 
-    /// Pick a game: forgets the snapshot of the previous game.
     pub fn select_game(&mut self, app_id: AppId) {
         if self.selected != Some(app_id) {
             self.selected = Some(app_id);
@@ -57,8 +51,6 @@ impl State {
         }
     }
 
-    /// Apply a cloud snapshot from the backend. Snapshots for another game
-    /// than the selected one are ignored.
     pub fn apply(&mut self, snapshot: CloudSnapshot) {
         if self.selected.is_none() {
             self.selected = Some(snapshot.app_id);
@@ -68,7 +60,6 @@ impl State {
         }
     }
 
-    /// The snapshot of the selected game, when it has arrived.
     pub fn current(&self) -> Option<&CloudSnapshot> {
         let selected = self.selected?;
         self.snapshot.as_ref().filter(|snapshot| snapshot.app_id == selected)
@@ -80,7 +71,7 @@ fn fmt_unix_utc(ts: u64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (hour, minute) = (rem / 3600, (rem % 3600) / 60);
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -102,7 +93,6 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-/// The Cloud saves section inside the per-game settings.
 pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Message> {
     let Some(snapshot) = state.snapshot.as_ref().filter(|snapshot| snapshot.app_id == game.app_id) else {
         return column![
@@ -117,13 +107,12 @@ pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Messa
     let busy = snapshot.phase.is_busy();
     let can_sync = snapshot.enabled && !busy && snapshot.pending() > 0;
     let folder = snapshot.folders.first().cloned();
-    // Only offer "Open folder" when the folder is really on this PC.
+
     let open_folder = folder
         .as_ref()
         .filter(|path| std::path::Path::new(path.as_str()).is_dir())
         .cloned();
 
-    // -- top row: title and buttons ------------------------------------------
     let mut buttons: Vec<Element<'a, Message>> = Vec::new();
     if let Some(path) = &open_folder {
         let fg = tokens.on_secondary_container();
@@ -165,7 +154,6 @@ pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Messa
         );
     }
 
-    // -- phase banner ---------------------------------------------------------
     let phase_banner: Element<'a, Message> = match &snapshot.phase {
         CloudPhase::Loading => muted_banner("Looking at Steam Cloud…"),
         CloudPhase::Syncing => muted_banner("Syncing with Steam Cloud…"),
@@ -195,7 +183,6 @@ pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Messa
         CloudPhase::Failed(message) => error_banner(message),
     };
 
-    // -- conflicts ------------------------------------------------------------
     let conflicts: Option<Element<'a, Message>> = if snapshot.conflicts() > 0 {
         let chips: Vec<Element<'a, Message>> = [ConflictChoice::KeepNewest, ConflictChoice::KeepLocal, ConflictChoice::KeepRemote]
             .iter()
@@ -231,7 +218,6 @@ pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Messa
         None
     };
 
-    // -- files ----------------------------------------------------------------
     let can_act = snapshot.enabled && !snapshot.folders.is_empty();
     let file_rows: Vec<Element<'a, Message>> = snapshot
         .files
@@ -272,6 +258,9 @@ pub fn view<'a>(state: &State, game: &Game, tokens: Tokens) -> Element<'a, Messa
         content.push(conflicts);
     }
     content.push(files_card);
+    content.push(muted_banner(
+        "Cloud saves encrypted by the official Steam client cannot be read or written. RustySteam does not upload to an encrypted cloud file. Turn off Steam Cloud encryption for this game in the official Steam client.",
+    ));
     if snapshot.last_sync_unix > 0 {
         content.push(
             text(format!("Last sync: {}", fmt_unix_utc(snapshot.last_sync_unix)))
@@ -315,7 +304,6 @@ fn sync_button<'a>(enabled: bool, tokens: Tokens) -> Element<'a, Message> {
     .into()
 }
 
-/// Small text button in a file tile ("Upload", "Delete cloud", ...).
 fn file_action_button<'a>(label: &'static str, danger: bool, message: Message, tokens: Tokens) -> Element<'a, Message> {
     AnimatedButton::new(text(label).size(11).font(iced::Font {
         weight: iced::font::Weight::Medium,
@@ -378,7 +366,6 @@ fn file_row<'a>(file: &CloudFile, busy: bool, tokens: Tokens) -> Element<'a, Mes
     .align_y(Alignment::Center)
     .style(move |t: &Theme| chip_style(t));
 
-    // Per-file actions: sync one file on its own, or delete the cloud copy.
     let mut actions: Vec<Element<'a, Message>> = Vec::new();
     if !busy {
         let raw = file.raw_name.clone();

@@ -1,6 +1,3 @@
-//! Top-level orchestration: parse -> select -> build, in one call, plus
-//! the [`LaunchError`] that ties together what each stage can fail with.
-
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -23,11 +20,6 @@ pub enum LaunchError {
     Command(#[from] CommandError),
 }
 
-/// The outcome of [`plan_launch`]: the entry that was picked, the
-/// ready-to-spawn command built from it, and any non-fatal warnings along
-/// the way (currently just a failed best-effort `steam_appid.txt` write -
-/// see `command` module docs on why that file is only ever a convenience,
-/// never a requirement).
 #[derive(Debug)]
 pub struct LaunchPlan {
     pub entry: LaunchEntry,
@@ -35,22 +27,6 @@ pub struct LaunchPlan {
     pub warnings: Vec<String>,
 }
 
-/// Parse `app_info`'s launch entries, pick the one to run for `target`,
-/// and build its command - all three steps in one call, since that's
-/// virtually always what a caller wants (see `options`/`select`/`command`
-/// modules individually if finer control is needed, e.g. a UI that wants
-/// to list every entry and let the user pick an alternate one instead of
-/// always auto-selecting the default).
-///
-/// `install_dir` must be the directory the app's primary depot was
-/// installed to (i.e. what the caller passed as `install_dir` to
-/// `steam_install::install_depot`, or `InstallState::installed_manifest`'s
-/// matching `InstalledDepot::install_dir` - see steam-install's `state`
-/// module). `create_steam_appid_file` controls whether a best-effort
-/// `steam_appid.txt` convenience file is written into the chosen working
-/// directory (see `command` module docs for exactly what that does and
-/// doesn't help with) - a failure to write it is recorded as a warning,
-/// not an error, since it never blocks the actual launch.
 pub fn plan_launch(
     app_info: &steam_content::AppInfo,
     install_dir: &Path,
@@ -78,7 +54,7 @@ pub fn plan_launch(
     if create_steam_appid_file {
         if let Err(e) = command::ensure_steam_appid_file(&built.working_dir, app_id) {
             warnings.push(format!(
-                "kon steam_appid.txt niet schrijven in {}: {e}",
+                "could not write steam_appid.txt in {}: {e}",
                 built.working_dir.display()
             ));
         }
@@ -91,9 +67,6 @@ pub fn plan_launch(
     })
 }
 
-/// Convenience accessor: where `plan_launch` would actually run the
-/// chosen executable from, without building the full command (e.g. for a
-/// UI that wants to show "will launch: <path>" before the user confirms).
 pub fn executable_path(install_dir: &Path, entry: &LaunchEntry) -> Option<PathBuf> {
     steam_install::sanitize_relative_path(&entry.executable)
         .ok()

@@ -1,15 +1,3 @@
-//! The PublishedFile service over the CM connection.
-//!
-//! * `QueryFiles`: browse the Workshop of one app, or search it.
-//! * `GetUserFiles` with type `mysubscriptions`: the account's subscribed
-//!   items for one app.
-//! * `GetDetails`: details of known item ids.
-//! * `Subscribe` / `Unsubscribe` on the subscription list (`list_type` 1).
-//! * `Vote`, `GetUserVoteSummary` and `SetSubscriptionListFromCollection`
-//!   for votes and collections.
-//! * `Community.GetCommentThread` / `PostCommentToThread` for the comments
-//!   on a Workshop item.
-
 use std::time::Duration;
 
 use prost::Message;
@@ -29,14 +17,12 @@ use steam_store::clean_text;
 use crate::error::WorkshopError;
 use crate::model::{WorkshopComment, WorkshopComments, WorkshopItem, WorkshopPage, WorkshopSort};
 
-/// Items per browse page.
 pub const PAGE_SIZE: u32 = 30;
-/// Items per subscribed page. 50 is small enough that Steam never clamps it,
-/// so the page offset stays correct.
+
 pub const SUBSCRIBED_PAGE_SIZE: u32 = 50;
-/// Steam's subscription list (`EUCMListType` subscribed).
+
 const SUBSCRIBED_LIST: u32 = 1;
-/// How many subscribed pages are read at most (1000 items).
+
 const MAX_SUBSCRIBED_PAGES: u32 = 20;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -50,9 +36,9 @@ const METHOD_USER_VOTES: &str = "PublishedFile.GetUserVoteSummary#1";
 const METHOD_COLLECTION: &str = "PublishedFile.SetSubscriptionListFromCollection#1";
 const METHOD_COMMENTS: &str = "Community.GetCommentThread#1";
 const METHOD_POST_COMMENT: &str = "Community.PostCommentToThread#1";
-/// `ECommentThreadType::k_ECommentThreadTypePublishedFile_Public`.
+
 const COMMENT_THREAD_PUBLISHED_FILE: i32 = 5;
-/// How many comments one request asks for.
+
 const COMMENT_PAGE: i32 = 50;
 
 async fn call<Req, Resp>(session: &mut LoggedOnSession, method: &str, request: &Req) -> Result<Resp, WorkshopError>
@@ -67,7 +53,6 @@ where
     }
 }
 
-/// Browse (or search) the Workshop of `app_id`. `page` starts at 1.
 pub async fn query_files(
     session: &mut LoggedOnSession,
     app_id: u32,
@@ -111,7 +96,6 @@ pub async fn query_files(
     })
 }
 
-/// The items the account `steam_id` is subscribed to for `app_id`.
 pub async fn fetch_subscribed(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -151,7 +135,7 @@ pub async fn fetch_subscribed(
                 added += 1;
             }
         }
-        // Stop at the end: no reply, nothing new, or all items seen.
+
         if received == 0 || added == 0 || items.len() as u32 >= total {
             break;
         }
@@ -185,8 +169,6 @@ async fn fetch_details_raw(
     Ok(response.publishedfiledetails)
 }
 
-/// Details of the given item ids, in the order Steam sends them. A
-/// collection also brings the details of its items (up to 50).
 pub async fn get_details(session: &mut LoggedOnSession, ids: &[u64]) -> Result<Vec<WorkshopItem>, WorkshopError> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -203,10 +185,9 @@ pub async fn get_details(session: &mut LoggedOnSession, ids: &[u64]) -> Result<V
             }
         }
     }
-    child_ids.truncate(50);
     let mut items = items_from_proto(&details);
-    if !child_ids.is_empty() {
-        if let Ok(extra) = fetch_details_raw(session, &child_ids, false).await {
+    for batch in child_ids.chunks(100) {
+        if let Ok(extra) = fetch_details_raw(session, batch, false).await {
             for item in items_from_proto(&extra) {
                 if !items.iter().any(|existing| existing.id == item.id) {
                     items.push(item);
@@ -217,7 +198,6 @@ pub async fn get_details(session: &mut LoggedOnSession, ids: &[u64]) -> Result<V
     Ok(items)
 }
 
-/// Vote up (or take the vote back) on one Workshop item.
 pub async fn vote(session: &mut LoggedOnSession, item_id: u64, vote_up: bool) -> Result<(), WorkshopError> {
     let request = CPublishedFileVoteRequest {
         publishedfileid: Some(item_id),
@@ -227,7 +207,6 @@ pub async fn vote(session: &mut LoggedOnSession, item_id: u64, vote_up: bool) ->
     Ok(())
 }
 
-/// The account's votes for these items as `(item id, voted up)`.
 pub async fn get_user_votes(session: &mut LoggedOnSession, ids: &[u64]) -> Result<Vec<(u64, bool)>, WorkshopError> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -249,8 +228,6 @@ pub async fn get_user_votes(session: &mut LoggedOnSession, ids: &[u64]) -> Resul
         .collect())
 }
 
-/// Subscribe the account to every item of a collection (`add_only` keeps the
-/// items that are already in the subscription list).
 pub async fn subscribe_collection(
     session: &mut LoggedOnSession,
     app_id: u32,
@@ -267,7 +244,6 @@ pub async fn subscribe_collection(
     Ok(())
 }
 
-/// Subscribe the account to one Workshop item.
 pub async fn subscribe(session: &mut LoggedOnSession, app_id: u32, item_id: u64) -> Result<(), WorkshopError> {
     let request = CPublishedFileSubscribeRequest {
         publishedfileid: Some(item_id),
@@ -280,7 +256,6 @@ pub async fn subscribe(session: &mut LoggedOnSession, app_id: u32, item_id: u64)
     Ok(())
 }
 
-/// Remove one Workshop item from the account's subscriptions.
 pub async fn unsubscribe(session: &mut LoggedOnSession, app_id: u32, item_id: u64) -> Result<(), WorkshopError> {
     let request = CPublishedFileUnsubscribeRequest {
         publishedfileid: Some(item_id),
@@ -318,7 +293,6 @@ fn comments_from_proto(response: &CCommunityGetCommentThreadResponse) -> Worksho
     }
 }
 
-/// Load the comment thread of one Workshop item.
 pub async fn fetch_comments(session: &mut LoggedOnSession, item: &WorkshopItem) -> Result<WorkshopComments, WorkshopError> {
     let request = CCommunityGetCommentThreadRequest {
         steamid: Some(item.creator),
@@ -334,7 +308,6 @@ pub async fn fetch_comments(session: &mut LoggedOnSession, item: &WorkshopItem) 
     Ok(comments_from_proto(&response))
 }
 
-/// Post a comment on one Workshop item.
 pub async fn post_comment(session: &mut LoggedOnSession, item: &WorkshopItem, text: &str) -> Result<(), WorkshopError> {
     let request = CCommunityPostCommentToThreadRequest {
         steamid: Some(item.creator),
@@ -348,8 +321,6 @@ pub async fn post_comment(session: &mut LoggedOnSession, item: &WorkshopItem, te
     Ok(())
 }
 
-/// Turn Steam's file list into items, skipping entries that failed or that
-/// Steam hides (banned, incompatible or not a Workshop item).
 fn items_from_proto(details: &[PublishedFileDetails]) -> Vec<WorkshopItem> {
     details.iter().filter_map(item_from_proto).collect()
 }
@@ -359,7 +330,7 @@ fn item_from_proto(details: &PublishedFileDetails) -> Option<WorkshopItem> {
     if id == 0 {
         return None;
     }
-    // EResult 1 = OK; entries without a result code are kept.
+
     if let Some(result) = details.result {
         if result != 1 {
             return None;
@@ -437,8 +408,6 @@ fn item_from_proto(details: &PublishedFileDetails) -> Option<WorkshopItem> {
         time_created: details.time_created.unwrap_or(0),
         time_updated: details.time_updated.unwrap_or(0),
         legacy_url: details.file_url.clone().unwrap_or_default(),
-        banned: false,
-        incompatible: false,
     })
 }
 

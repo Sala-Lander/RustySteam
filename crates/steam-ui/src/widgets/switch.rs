@@ -1,11 +1,3 @@
-//! The animated Material 3 switch.
-//!
-//! * the knob position/size moves with the expressive fast spatial spring
-//!   (350 ms, a slight overshoot when turning on);
-//! * the track and knob colours cross-fade with the fast effects spring
-//!   (150 ms, no overshoot);
-//! * pressing stretches the knob like the M3 spec (16 → 28 dp wide).
-
 use std::time::Instant;
 
 use iced::advanced::widget::tree::{self, Tree};
@@ -25,11 +17,11 @@ const KNOB_ON: f32 = 24.0;
 struct State {
     value: bool,
     pressed: bool,
-    /// 0 = off, 1 = on; animated with the spatial spring.
+
     toggle: Anim,
-    /// 0 = off colour, 1 = on colour; animated with the effects spring.
+
     color: Anim,
-    /// 0..1 while the pointer is held down.
+
     hold: Anim,
     hovered: bool,
     hover: Anim,
@@ -181,7 +173,6 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<M> {
         let hover = state.hover.at(now).clamp(0.0, 1.0);
         let tokens = self.tokens;
 
-        // Track (52 × 32 pill, 2 px border as in the mock-up).
         let track_bg = motion::lerp_color(theme::SURFACE_HIGHEST, tokens.primary(), color_t);
         let track_border = motion::lerp_color(theme::OUTLINE, tokens.primary(), color_t);
         renderer.fill_quad(
@@ -193,7 +184,6 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<M> {
             track_bg,
         );
 
-        // Hover/held state layer over the track.
         let layer = 0.07 * hover + 0.08 * hold;
         if layer > 0.002 {
             renderer.fill_quad(
@@ -206,13 +196,11 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<M> {
             );
         }
 
-        // Knob: centre travels 14 → 34 (px) with the spring; the spring's
-        // overshoot lets it bounce a little past both ends.
         let centre_from = 13.5;
         let centre_to = 33.5;
         let mut centre = motion::lerp(centre_from, centre_to, spring);
         let mut knob = motion::lerp(KNOB_OFF, KNOB_ON, spring.clamp(0.0, 1.2));
-        // Pressed: stretch to 28 wide, growing toward the centre of the track.
+
         if hold > 0.001 {
             let grown = motion::lerp(knob, 28.0, hold.min(1.0));
             let target_centre = motion::lerp(18.0, 30.0, spring.clamp(0.0, 1.0));

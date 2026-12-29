@@ -1,7 +1,3 @@
-//! Downloads screen: the active download card with its live wavy progress
-//! bar, the queue list (removable without a dialog), the "Voltooid" list of
-//! this session, and the plain disk-space meter.
-
 use iced::widget::{column, container, progress_bar, row, scrollable, text};
 use iced::{Alignment, Element, Length, Theme};
 
@@ -26,15 +22,17 @@ pub enum Message {
 pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
     let active = state.active_download();
     let paused = active.map(|g| matches!(g.status, InstallStatus::Paused { .. })).unwrap_or(false);
-    let updating = active.map(|g| matches!(g.status, InstallStatus::Updating { .. })).unwrap_or(false);
+    let updating = active
+        .map(|g| matches!(g.status, InstallStatus::Updating { .. }) || (paused && state.has_update(g.app_id)))
+        .unwrap_or(false);
     let queued = state.queued();
     let completed = state.completed();
 
     let sub = if active.is_some() {
-        if updating {
-            "Updating"
-        } else if paused {
+        if paused {
             "Paused"
+        } else if updating {
+            "Updating"
         } else {
             "Downloading"
         }
@@ -54,7 +52,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         .spacing(3)
         .into(),
     ];
-    if active.is_some() && !updating {
+    if active.is_some() {
         let (label, icon_bytes, fg) = if paused {
             ("Resume all", icons::PLAY, tokens.on_secondary_container())
         } else {
@@ -73,12 +71,11 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
 
     let mut body: Vec<Element<'_, Message>> = Vec::new();
 
-    // -- active download card -------------------------------------------
     if let Some(game) = active {
-        let (progress, paused, updating) = match &game.status {
-            InstallStatus::Installing { progress } => (progress, false, false),
-            InstallStatus::Paused { progress } => (progress, true, false),
-            InstallStatus::Updating { progress } => (progress, false, true),
+        let (progress, paused) = match &game.status {
+            InstallStatus::Installing { progress } => (progress, false),
+            InstallStatus::Paused { progress } => (progress, true),
+            InstallStatus::Updating { progress } => (progress, false),
             _ => unreachable!(),
         };
         let pct_color = if paused { theme::WARNING } else { tokens.primary() };
@@ -114,12 +111,8 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         .style(theme::button_style::outlined_danger);
 
         let wave_time = if paused { state.frozen_time() } else { theme::now_secs() };
-        // An update cannot be paused: it only gets a button to stop it.
-        let buttons: Element<'_, Message> = if updating {
-            row![cancel_btn].spacing(8).into()
-        } else {
-            row![pause_btn, cancel_btn].spacing(8).into()
-        };
+
+        let buttons: Element<'_, Message> = row![pause_btn, cancel_btn].spacing(8).into();
         let info = column![
             top,
             text(game.name.clone())
@@ -140,7 +133,7 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
                 .into(),
         );
     } else if queued.is_empty() && completed.is_empty() {
-        // -- empty state --------------------------------------------------
+
         let icon_circle = container(icon(icons::DOWNLOADS, 28.0, move |_t| tokens.on_secondary_container()))
             .width(Length::Fixed(64.0))
             .height(Length::Fixed(64.0))
@@ -180,7 +173,6 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         body.push(empty.into());
     }
 
-    // -- queue -------------------------------------------------------------
     if !queued.is_empty() {
         body.push(section_title(format!("In the queue ({})", queued.len())));
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
@@ -224,7 +216,6 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         );
     }
 
-    // -- completed -----------------------------------------------------------
     if !completed.is_empty() {
         body.push(section_title("Completed".to_string()));
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
@@ -268,7 +259,6 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         );
     }
 
-    // -- disk-space meter (plain bar, no wave) -----------------------------
     let total = state.disk_total_bytes();
     let used = if total > 0 {
         (state.disk_used_bytes() as f32 / total as f32).clamp(0.0, 1.0)
@@ -341,7 +331,6 @@ pub fn view(state: &library::State, tokens: Tokens) -> Element<'_, Message> {
         .into()
 }
 
-/// Small arrow button to move a queued game up or down in the queue.
 fn queue_move_button<'a>(icon_bytes: &'static [u8], enabled: bool, message: Message) -> Element<'a, Message> {
     let ink = if enabled { theme::ON_SURFACE_VARIANT } else { theme::OUTLINE };
     AnimatedButton::new(icon(icon_bytes, 18.0, move |_| ink))

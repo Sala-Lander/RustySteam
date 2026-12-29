@@ -1,10 +1,5 @@
-//! A small indeterminate arc spinner (rotating, with round caps).
-//!
-//! Used on buttons while launching/starting, in the connecting step list and
-//! on "Connecting to Steam…". Rotation is driven by `time` in seconds, so it
-//! freezes automatically when the UI is not redrawing.
-
 use std::f32::consts::TAU;
+use std::time::Instant;
 
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{mouse, Color, Element, Length, Point, Rectangle, Renderer, Theme};
@@ -16,8 +11,14 @@ pub struct Spinner {
     color: Color,
     track: Color,
     time: f32,
+    animated: bool,
     thickness: f32,
     sweep: f32,
+}
+
+#[derive(Default)]
+pub struct SpinnerState {
+    start: Option<Instant>,
 }
 
 impl Spinner {
@@ -27,14 +28,15 @@ impl Spinner {
             color,
             track: theme::OUTLINE_VARIANT,
             time: theme::elapsed().as_secs_f32(),
+            animated: true,
             thickness: (size * 0.11).clamp(1.8, 3.4),
             sweep: 0.72,
         }
     }
 
-    /// Explicit clock in seconds (defaults to the shared app clock).
     pub fn at(mut self, seconds: f32) -> Self {
         self.time = seconds;
+        self.animated = false;
         self
     }
 
@@ -57,17 +59,37 @@ impl Spinner {
 }
 
 impl<Message> canvas::Program<Message> for Spinner {
-    type State = ();
+    type State = SpinnerState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        _event: &canvas::Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if !self.animated {
+            return None;
+        }
+
+        state.start.get_or_insert_with(Instant::now);
+        Some(canvas::Action::request_redraw())
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        let time = if self.animated {
+            self.time + state.start.map(|start| start.elapsed().as_secs_f32()).unwrap_or(0.0)
+        } else {
+            self.time
+        };
         let radius = (bounds.width.min(bounds.height) - self.thickness) / 2.0;
         let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
 
@@ -79,8 +101,7 @@ impl<Message> canvas::Program<Message> for Spinner {
             );
         }
 
-        // Head rotates a little slower than one turn per second (M3-ish).
-        let start = self.time * TAU * 0.85;
+        let start = time * TAU * 0.85;
         let span = self.sweep * TAU;
         let steps = 44;
         let arc = Path::new(|builder| {

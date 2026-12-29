@@ -1,11 +1,3 @@
-//! A tiny wrapping row layout (`flex-wrap: wrap` with a gap).
-//!
-//! iced 0.14 has no flow/wrap widget; the library filter chips, the detail
-//! info cells and the accent swatches need one so nothing gets clipped when
-//! the window is narrow. Children are laid out left-to-right at their
-//! natural size and wrap to a new line when they would cross the available
-//! width.
-
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{layout, mouse, renderer, widget, Clipboard, Layout, Shell, Widget};
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};

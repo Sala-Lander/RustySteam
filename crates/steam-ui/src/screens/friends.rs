@@ -1,8 +1,5 @@
-//! Friends & chat screen: the friend list on the left (avatar with a
-//! presence dot, name, what they are doing, unread badge) and the open
-//! conversation on the right with speech bubbles and a message box.
-
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use iced::widget::{column, container, image, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, ContentFit, Element, Length, Theme};
@@ -14,7 +11,6 @@ use crate::widgets::avatar::{self, Presence};
 use crate::widgets::flow::FlowRow;
 use crate::widgets::m3button::AnimatedButton;
 
-/// How the friend list is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FriendSort {
     Status,
@@ -34,7 +30,6 @@ impl FriendSort {
     }
 }
 
-/// Which list is shown on the left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FriendsTab {
     Friends,
@@ -43,68 +38,67 @@ pub enum FriendsTab {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// A friend was clicked in the list.
+
     FriendSelected(u64),
-    /// The text in the message box changed.
+
     DraftChanged(String),
-    /// The message box was submitted (Enter or the send button).
+
     Send,
-    /// The sort order of the friend list changed.
+
     SortChanged(FriendSort),
-    /// The sort menu button was clicked.
+
     ToggleSortMenu,
-    /// Switch between the friend list and the group chats.
+
     TabSelected(FriendsTab),
-    /// Load the Steam profile of a friend.
+
     LoadProfile(u64),
-    /// Close the profile panel.
+
     CloseProfile,
-    /// Block or unblock a friend on Steam.
+
     Block(u64, bool),
-    /// A group chat was clicked in the list.
+
     GroupSelected(u64),
-    /// Text in the group chat message box changed.
+
     GroupDraftChanged(String),
-    /// Send the group chat message.
+
     GroupSend,
-    /// Open or close the form that makes a new group chat.
+
     GroupCreateToggle,
     GroupCreateName(String),
     GroupCreateFriend(u64),
     GroupCreateSubmit,
-    /// Leave a group chat.
+
     GroupLeave(u64),
-    /// Open the friend picker to invite someone into the open group.
+
     GroupInviteToggle,
-    /// Invite this friend into the open group.
+
     GroupInvite(u64),
-    /// Refresh the group chat list.
+
     GroupReload,
 }
 
-/// State of the Friends screen while the app runs.
 pub struct State {
     pub snapshot: FriendsSnapshot,
-    /// SteamID64 of the friend whose conversation is shown.
+
     pub selected: Option<u64>,
-    /// Text in the message box.
+
     pub draft: String,
     sort: FriendSort,
     sort_open: bool,
     pub tab: FriendsTab,
-    /// The profile loaded for a friend.
+
     pub profile: Option<FriendProfile>,
     pub profile_for: Option<u64>,
     pub profile_loading: bool,
-    /// Loaded avatar image of the profile: path on disk.
+
     pub avatar_path: Option<(String, String)>,
-    /// Text in the group chat message box.
+
     pub group_draft: String,
-    /// New group chat form.
+
     pub group_create_open: bool,
     pub group_create_name: String,
     pub group_create_friends: Vec<u64>,
-    /// Friend picker of the open group.
+
     pub group_invite_open: bool,
 }
 
@@ -129,7 +123,6 @@ impl State {
         }
     }
 
-    /// A profile arrived from the backend.
     pub fn apply_profile(&mut self, profile: FriendProfile) {
         self.profile_for = Some(profile.friend_id);
         self.profile_loading = false;
@@ -137,7 +130,6 @@ impl State {
         self.profile = Some(profile);
     }
 
-    /// A downloaded image arrived; keep it when it is the profile avatar.
     pub fn on_image(&mut self, url: &str, path: Option<&str>) {
         if let (Some(profile), Some(path)) = (&self.profile, path) {
             if profile.avatar_url == url {
@@ -146,7 +138,6 @@ impl State {
         }
     }
 
-    /// The open group chat, when there is one.
     pub fn open_group(&self) -> Option<&GroupChat> {
         if self.snapshot.open_group == 0 {
             return None;
@@ -154,7 +145,6 @@ impl State {
         self.snapshot.groups.iter().find(|group| group.id == self.snapshot.open_group)
     }
 
-    /// Take the trimmed group draft, when it is not empty.
     pub fn take_group_draft(&mut self) -> Option<(u64, String)> {
         let group_id = self.snapshot.open_group;
         if group_id == 0 {
@@ -168,7 +158,6 @@ impl State {
         Some((group_id, text))
     }
 
-    /// True when this friend is blocked.
     pub fn is_blocked(&self, friend_id: u64) -> bool {
         self.snapshot.blocked.iter().any(|blocked| blocked.steam_id == friend_id)
     }
@@ -186,7 +175,6 @@ impl State {
         *self = Self::new();
     }
 
-    /// Switch between the friend list and the group chats.
     pub fn select_tab(&mut self, tab: FriendsTab) {
         self.tab = tab;
         self.profile = None;
@@ -194,7 +182,6 @@ impl State {
         self.profile_loading = false;
     }
 
-    /// Apply a fresh snapshot from the backend.
     pub fn apply(&mut self, snapshot: FriendsSnapshot) {
         if let Some(id) = self.selected {
             let still_there = snapshot.friends.iter().any(|friend| friend.steam_id == id)
@@ -211,7 +198,6 @@ impl State {
         self.snapshot = snapshot;
     }
 
-    /// Pick a friend: opens the conversation (the app sends `ChatOpen`).
     pub fn select(&mut self, friend_id: u64) {
         if self.selected != Some(friend_id) {
             self.draft.clear();
@@ -224,7 +210,6 @@ impl State {
             .and_then(|id| self.snapshot.friends.iter().find(|friend| friend.steam_id == id))
     }
 
-    /// The open conversation's messages, if any were loaded.
     pub fn messages(&self) -> &[ChatMessage] {
         let Some(id) = self.selected else {
             return &[];
@@ -237,7 +222,6 @@ impl State {
             .unwrap_or(&[])
     }
 
-    /// True while any friend is typing (keeps the typing text ticking).
     pub fn any_typing(&self) -> bool {
         let now = unix_now();
         self.snapshot.typing.iter().any(|entry| entry.until_unix > now)
@@ -255,7 +239,6 @@ impl State {
             .unwrap_or(false)
     }
 
-    /// Take the trimmed draft text for the selected friend, if it is not empty.
     pub fn take_draft(&mut self) -> Option<(u64, String)> {
         let id = self.selected?;
         let text = self.draft.trim().to_string();
@@ -266,8 +249,6 @@ impl State {
         Some((id, text))
     }
 
-    /// Unread count for each friend: loaded threads first, then the active
-    /// session counts for conversations that were never opened.
     fn unread_map(&self) -> HashMap<u64, u32> {
         let mut map = HashMap::new();
         for thread in &self.snapshot.threads {
@@ -288,7 +269,6 @@ fn presence_of(presence: FriendPresence) -> Presence {
     }
 }
 
-/// What a friend is doing now, and the color of that line.
 fn activity(friend: &Friend) -> (String, iced::Color) {
     if friend.presence.is_online() && !friend.game_name.is_empty() {
         (format!("In game: {}", friend.game_name), theme::SUCCESS)
@@ -299,7 +279,6 @@ fn activity(friend: &Friend) -> (String, iced::Color) {
     }
 }
 
-/// Current Unix time in seconds.
 fn unix_now() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -307,7 +286,6 @@ fn unix_now() -> u32 {
         .unwrap_or(0)
 }
 
-/// True when this friend is typing right now.
 fn typing_active(state: &State, friend_id: u64, now: u32) -> bool {
     state
         .snapshot
@@ -316,8 +294,6 @@ fn typing_active(state: &State, friend_id: u64, now: u32) -> bool {
         .any(|entry| entry.friend_id == friend_id && entry.until_unix > now)
 }
 
-/// Time of a message: "14:32" for today, "2026-12-22 14:32" for older
-/// messages. Times are UTC, the same clock Steam sends.
 fn fmt_clock(timestamp: u32, now: u32) -> String {
     if timestamp == 0 {
         return String::new();
@@ -327,7 +303,7 @@ fn fmt_clock(timestamp: u32, now: u32) -> String {
     if timestamp / 86_400 == now / 86_400 {
         return clock;
     }
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+
     let z = (timestamp / 86_400) as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -341,11 +317,11 @@ fn fmt_clock(timestamp: u32, now: u32) -> String {
     format!("{year:04}-{month:02}-{day:02} {clock}")
 }
 
-pub fn view<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
+pub fn view<'a>(state: &'a State, avatars: &'a HashMap<String, PathBuf>, tokens: Tokens) -> Element<'a, Message> {
     match state.tab {
         FriendsTab::Friends => {
-            let list = friend_list(state, tokens);
-            let chat = chat_pane(state, tokens);
+            let list = friend_list(state, avatars, tokens);
+            let chat = chat_pane(state, avatars, tokens);
             row![list, chat].width(Length::Fill).height(Length::Fill).into()
         }
         FriendsTab::Groups => {
@@ -356,7 +332,6 @@ pub fn view<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
     }
 }
 
-/// The two tabs of the left column: friends and group chats.
 fn tab_bar<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     let mut chips: Vec<Element<'a, Message>> = Vec::new();
     for (tab, label) in [
@@ -383,29 +358,24 @@ fn tab_bar<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .into()
 }
 
-/// The friend list in the chosen order.
 fn ordered_friends(state: &State) -> Vec<&Friend> {
     let mut friends: Vec<&Friend> = state.snapshot.friends.iter().collect();
-    let by_name = |a: &&Friend, b: &&Friend| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then(a.steam_id.cmp(&b.steam_id))
-    };
     match state.sort {
-        // The backend already sends online friends first, then by name.
+
         FriendSort::Status => {}
-        FriendSort::Name => friends.sort_by(by_name),
-        FriendSort::LastSeen => friends.sort_by(|a, b| {
-            b.last_seen_unix
-                .cmp(&a.last_seen_unix)
-                .then_with(|| by_name(a, b))
+        FriendSort::Name => friends.sort_by_cached_key(|friend| (friend.name.to_lowercase(), friend.steam_id)),
+        FriendSort::LastSeen => friends.sort_by_cached_key(|friend| {
+            (
+                std::cmp::Reverse(friend.last_seen_unix),
+                friend.name.to_lowercase(),
+                friend.steam_id,
+            )
         }),
     }
     friends
 }
 
-fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
+fn friend_list<'a>(state: &'a State, avatars: &'a HashMap<String, PathBuf>, tokens: Tokens) -> Element<'a, Message> {
     let online = state.snapshot.friends.iter().filter(|friend| friend.presence.is_online()).count();
     let total = state.snapshot.friends.len();
     let subtitle = if state.snapshot.loaded {
@@ -431,7 +401,6 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(theme::surface::divider);
 
-    // The sort options sit in a menu under a compact "Sort" button.
     let sort_chips: Vec<Element<'a, Message>> = FriendSort::ALL
         .iter()
         .map(|sort| {
@@ -484,8 +453,9 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
                     activity(friend)
                 };
                 let count = if picked { 0 } else { unread.get(&friend.steam_id).copied().unwrap_or(0) };
+                let photo = avatars.get(&friend.avatar_url).map(PathBuf::as_path);
                 let mut line: Vec<Element<'a, Message>> = vec![
-                    avatar::avatar::<Message>(&friend.initial(), 36.0, presence_of(friend.presence), tokens),
+                    avatar::avatar_photo::<Message>(&friend.initial(), 36.0, presence_of(friend.presence), tokens, photo),
                     column![
                         text(friend.name.clone())
                             .size(13)
@@ -557,8 +527,7 @@ fn friend_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::scrollable_style);
-        // Keep the chat readable on a maximized window: the messages and the
-        // composer sit in a centered column instead of running edge to edge.
+
         container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -615,7 +584,7 @@ fn empty_note<'a>(title: impl ToString, sub: impl ToString) -> Element<'a, Messa
     .into()
 }
 
-fn chat_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
+fn chat_pane<'a>(state: &'a State, avatars: &'a HashMap<String, PathBuf>, tokens: Tokens) -> Element<'a, Message> {
     let Some(friend) = state.selected_friend() else {
         return container(
             column![
@@ -688,9 +657,10 @@ fn chat_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
         .clip_radius(theme::PILL)
         .on_press(Message::Block(friend.steam_id, !blocked))
         .style(theme::button_style::tonal(tokens));
+    let header_photo = avatars.get(&friend.avatar_url).map(PathBuf::as_path);
     let header = container(
         row![
-            avatar::avatar::<Message>(&friend.initial(), 40.0, presence_of(friend.presence), tokens),
+            avatar::avatar_photo::<Message>(&friend.initial(), 40.0, presence_of(friend.presence), tokens, header_photo),
             column(name_col).spacing(1).width(Length::Fill),
             row![profile_btn, block_btn].spacing(6).align_y(Alignment::Center),
         ]
@@ -740,8 +710,7 @@ fn chat_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
             .height(Length::Fill)
             .anchor_bottom()
             .style(theme::scrollable_style);
-        // Keep the chat readable on a maximized window: the messages and the
-        // composer sit in a centered column instead of running edge to edge.
+
         container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -782,7 +751,6 @@ fn chat_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
     column(pane).width(Length::Fill).height(Length::Fill).into()
 }
 
-/// The Steam profile card of a friend: avatar, status and top games.
 fn profile_panel<'a>(
     profile: &'a FriendProfile,
     avatar_path: Option<&(String, String)>,
@@ -965,7 +933,6 @@ fn small_button<'a>(label: &str, message: Message, tokens: Tokens) -> Element<'a
         .into()
 }
 
-/// The left column of the group chat tab.
 fn group_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
     let unread_groups = state
         .snapshot
@@ -1043,8 +1010,7 @@ fn group_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::scrollable_style);
-        // Keep the chat readable on a maximized window: the messages and the
-        // composer sit in a centered column instead of running edge to edge.
+
         container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1066,7 +1032,6 @@ fn group_list<'a>(state: &State, tokens: Tokens) -> Element<'a, Message> {
         .into()
 }
 
-/// The right pane of the group chat tab.
 fn group_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
     if state.group_create_open {
         return group_create_form(state, tokens);
@@ -1140,13 +1105,24 @@ fn group_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
                     .into()
             })
             .collect();
-        let picker: Element<'a, Message> = if candidates.is_empty() {
+        let candidate_count = candidates.len();
+        let picker: Element<'a, Message> = if candidate_count == 0 {
             text("All your friends are already in this group chat.")
                 .size(12)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .into()
         } else {
-            FlowRow::new(candidates, 6.0).line_spacing(6.0).width(Length::Fill).into()
+            let chips: Element<'a, Message> = FlowRow::new(candidates, 6.0).line_spacing(6.0).width(Length::Fill).into();
+            if candidate_count > 6 {
+
+                scrollable(container(chips).width(Length::Fill))
+                    .height(Length::Fixed(160.0))
+                    .width(Length::Fill)
+                    .style(theme::scrollable_style)
+                    .into()
+            } else {
+                chips
+            }
         };
         pane.push(
             container(picker)
@@ -1178,8 +1154,7 @@ fn group_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
         .height(Length::Fill)
         .anchor_bottom()
         .style(theme::scrollable_style);
-        // Keep the chat readable on a maximized window: the messages and the
-        // composer sit in a centered column instead of running edge to edge.
+
         container(container(list).width(Length::Fill).max_width(1000.0).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1222,7 +1197,6 @@ fn group_pane<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
     column(pane).width(Length::Fill).height(Length::Fill).into()
 }
 
-/// Form to make a new group chat and pick the friends to invite.
 fn group_create_form<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
     let input = text_input("Group chat name…", &state.group_create_name)
         .on_input(Message::GroupCreateName)
@@ -1275,12 +1249,24 @@ fn group_create_form<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Messag
                 .into(),
         );
     } else {
+        let many_friends = friend_chips.len() > 12;
+        let chips: Element<'a, Message> = FlowRow::new(friend_chips, 6.0).line_spacing(6.0).width(Length::Fill).into();
+        let chips: Element<'a, Message> = if many_friends {
+
+            scrollable(container(chips).width(Length::Fill))
+                .height(Length::Fixed(220.0))
+                .width(Length::Fill)
+                .style(theme::scrollable_style)
+                .into()
+        } else {
+            chips
+        };
         body.push(
             column![
                 text(format!("Invite friends ({})", state.group_create_friends.len()))
                     .size(13)
                     .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                FlowRow::new(friend_chips, 6.0).line_spacing(6.0).width(Length::Fill),
+                chips,
             ]
             .spacing(8)
             .width(Length::Fill)

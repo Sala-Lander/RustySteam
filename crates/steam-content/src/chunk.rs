@@ -1,15 +1,6 @@
-//! Downloading, decrypting, decompressing, and verifying one depot chunk.
-//!
-//! Order confirmed against SteamKit2's `Steam/CDN/DepotChunk.cs`:
-//! 1. decrypt with the depot's AES key (same ECB-IV-prepend + CBC-PKCS7
-//!    scheme as everywhere else in this client - `steam_crypto::decrypt`);
-//! 2. decompress, based on the first bytes' magic;
-//! 3. verify against the manifest's chunk `crc` field - which, despite the
-//!    name, is actually this crate's [`crate::adler32`] (Valve's seed-0
-//!    variant), not a CRC32.
-
 use std::io::{Cursor, Read};
 
+use sha1::{Digest, Sha1};
 use thiserror::Error;
 
 use crate::adler32;
@@ -41,18 +32,28 @@ pub enum ChunkError {
     UnknownCompressionMagic,
     #[error("checksum mismatch after decompression: expected Adler-32 {expected:#010x}, got {actual:#010x}")]
     ChecksumMismatch { expected: u32, actual: u32 },
+    #[error("chunk manifest hash is {got} bytes, expected a 20-byte SHA-1")]
+    InvalidChunkHash { got: usize },
+    #[error("chunk SHA-1 mismatch after decompression: expected {expected}, got {actual}")]
+    Sha1Mismatch { expected: String, actual: String },
+
+    #[error("chunk expands past the size limit")]
+    TooLarge,
+
+    #[error("chunk response is larger than the size limit")]
+    ResponseTooLarge,
 }
 
-/// Lowercase-hex chunk id, as used in chunk download URLs - the manifest's
-/// `FileMapping.ChunkData.sha` field, formatted the way every CDN URL
-/// expects it.
+const MAX_DECOMPRESSED: usize = 512 * 1024 * 1024;
+
+const MAX_CHUNK_RESPONSE: u64 = MAX_DECOMPRESSED as u64 + 64 * 1024 * 1024;
+
+const PREALLOC_CAP: usize = 16 * 1024 * 1024;
+
 pub fn chunk_id_hex(chunk_sha: &[u8]) -> String {
     hex::encode(chunk_sha)
 }
 
-/// Download one chunk from `server`, decrypt it with `depot_key`,
-/// decompress it, and verify it against `expected_adler32` (the
-/// manifest's `ChunkData::crc` field for this chunk).
 pub async fn download_chunk(
     http: &reqwest::Client,
     server: &CContentServerDirectoryServerInfo,
@@ -62,28 +63,50 @@ pub async fn download_chunk(
     expected_adler32: u32,
     cdn_auth_token: Option<&str>,
 ) -> Result<Vec<u8>, ChunkError> {
+    if chunk_sha.len() != 20 {
+        return Err(ChunkError::InvalidChunkHash { got: chunk_sha.len() });
+    }
     let chunk_hex = chunk_id_hex(chunk_sha);
     let url = cdn_directory::chunk_url(server, depot_id, &chunk_hex, cdn_auth_token);
 
-    let encrypted = http
-        .get(&url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let response = http.get(&url).send().await?.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_CHUNK_RESPONSE)
+    {
+        return Err(ChunkError::ResponseTooLarge);
+    }
+    let encrypted = response.bytes().await?;
+    if encrypted.len() as u64 > MAX_CHUNK_RESPONSE {
+        return Err(ChunkError::ResponseTooLarge);
+    }
 
     let compressed = steam_crypto::decrypt(&encrypted, depot_key)?;
     let decompressed = decompress(&compressed)?;
+    verify_chunk_plaintext(&decompressed, chunk_sha, expected_adler32)?;
+    Ok(decompressed)
+}
 
-    let actual = adler32::adler32(&decompressed);
+fn verify_chunk_plaintext(
+    plaintext: &[u8],
+    chunk_sha: &[u8],
+    expected_adler32: u32,
+) -> Result<(), ChunkError> {
+    let actual_sha = Sha1::digest(plaintext);
+    if actual_sha.as_slice() != chunk_sha {
+        return Err(ChunkError::Sha1Mismatch {
+            expected: hex::encode(chunk_sha),
+            actual: hex::encode(actual_sha),
+        });
+    }
+    let actual = adler32::adler32(plaintext);
     if actual != expected_adler32 {
         return Err(ChunkError::ChecksumMismatch {
             expected: expected_adler32,
             actual,
         });
     }
-    Ok(decompressed)
+    Ok(())
 }
 
 fn decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
@@ -92,22 +115,19 @@ fn decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
     } else if data.starts_with(b"PK\x03\x04") {
         unzip_single_entry(data)
     } else if data.starts_with(b"VSZa") {
-        // Lower-confidence path: unlike VZip and the plain-zip case (both
-        // cross-verified against SteamKit2's DepotChunk.cs/ZipUtil.cs),
-        // this has not been thoroughly cross-checked - newer depots using
-        // zstd-compressed chunks are less common and this is a best effort
-        // based on the observed 4-byte "VSZa" prefix before a zstd frame.
-        zstd::stream::decode_all(&data[4..]).map_err(ChunkError::Zstd)
+
+        let mut out = Vec::new();
+        let decoder = zstd::stream::read::Decoder::new(&data[4..]).map_err(ChunkError::Zstd)?;
+        decoder.take(MAX_DECOMPRESSED as u64 + 1).read_to_end(&mut out).map_err(ChunkError::Zstd)?;
+        if out.len() > MAX_DECOMPRESSED {
+            return Err(ChunkError::TooLarge);
+        }
+        Ok(out)
     } else {
         Err(ChunkError::UnknownCompressionMagic)
     }
 }
 
-/// VZip: `"VZ"` + version byte + 4 unused bytes (7-byte header), then a
-/// standard 5-byte LZMA SDK properties header (1 props byte + 4-byte LE
-/// dictionary size), then the raw LZMA stream, then a 10-byte footer:
-/// CRC32 (4 bytes, ignored - we verify with the manifest's Adler-32
-/// instead), decompressed size (4 bytes LE), and the `"zv"` end magic.
 fn vzip_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
     const HEADER_LEN: usize = 7;
     const FOOTER_LEN: usize = 10;
@@ -122,9 +142,10 @@ fn vzip_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
         return Err(ChunkError::BadVzipFooterMagic);
     }
     let decompressed_size = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
+    if decompressed_size as usize > MAX_DECOMPRESSED {
+        return Err(ChunkError::TooLarge);
+    }
 
-    // The LZMA properties header (5 bytes) immediately follows the 7-byte
-    // VZip header; everything up to the footer is the raw LZMA stream.
     let mut lzma_stream = &data[HEADER_LEN..data.len() - FOOTER_LEN];
 
     let options = lzma_rs::decompress::Options {
@@ -133,22 +154,21 @@ fn vzip_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
         )),
         ..Default::default()
     };
-    let mut out = Vec::with_capacity(decompressed_size as usize);
+    let mut out = Vec::with_capacity((decompressed_size as usize).min(PREALLOC_CAP));
     lzma_rs::lzma_decompress_with_options(&mut lzma_stream, &mut out, &options)?;
     Ok(out)
 }
 
-/// A chunk whose plaintext turned out to be a zip file with a single
-/// entry (the `"PK\x03\x04"` case) - same shape as a downloaded manifest,
-/// see `manifest::unzip_single_entry`, duplicated here rather than shared
-/// because the two produce differently-typed errors.
 fn unzip_single_entry(zip_bytes: &[u8]) -> Result<Vec<u8>, ChunkError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))?;
     if archive.is_empty() {
         return Err(ChunkError::EmptyZip);
     }
     let mut entry = archive.by_index(0)?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
+    if entry.size() > MAX_DECOMPRESSED as u64 {
+        return Err(ChunkError::TooLarge);
+    }
+    let mut out = Vec::with_capacity((entry.size() as usize).min(PREALLOC_CAP));
     entry.read_to_end(&mut out).map_err(|_| ChunkError::Truncated {
         context: "the unzipped chunk entry",
     })?;
@@ -166,29 +186,23 @@ mod tests {
 
     #[test]
     fn vzip_roundtrip_against_hand_built_stream() {
-        // Build a VZip buffer the same way the real CDN would, using
-        // lzma-rs's own (raw, header-only) encoder so this test doesn't
-        // depend on an external `xz`/`7z` binary being installed, then
-        // confirm our decoder recovers the original bytes.
+
         let plaintext = b"the quick brown fox jumps over the lazy dog".to_vec();
 
         let mut compressed = Vec::new();
         lzma_rs::lzma_compress(&mut &plaintext[..], &mut compressed)
             .expect("lzma_compress should succeed");
-        // lzma_compress writes the standard 13-byte header (5-byte props +
-        // 8-byte size) followed by the stream; VZip only ever has the
-        // first 5 of those header bytes, so strip the 8-byte size field
-        // back out to build a realistic VZip body.
+
         let props_and_dict = &compressed[0..5];
         let lzma_payload = &compressed[13..];
 
         let mut vzip = Vec::new();
         vzip.extend_from_slice(b"VZ");
         vzip.push(b'a');
-        vzip.extend_from_slice(&[0u8; 4]); // unused
+        vzip.extend_from_slice(&[0u8; 4]);
         vzip.extend_from_slice(props_and_dict);
         vzip.extend_from_slice(lzma_payload);
-        vzip.extend_from_slice(&0u32.to_le_bytes()); // crc32, ignored
+        vzip.extend_from_slice(&0u32.to_le_bytes());
         vzip.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
         vzip.extend_from_slice(b"zv");
 
@@ -202,5 +216,59 @@ mod tests {
             decompress(b"????not a real magic"),
             Err(ChunkError::UnknownCompressionMagic)
         ));
+    }
+
+    #[test]
+    fn chunk_verification_checks_sha1_and_adler32() {
+        let plaintext = b"the quick brown fox";
+        let sha = Sha1::digest(plaintext);
+        let adler = adler32::adler32(plaintext);
+        assert!(verify_chunk_plaintext(plaintext, sha.as_slice(), adler).is_ok());
+
+        let wrong_sha = Sha1::digest(b"other content");
+        let err = verify_chunk_plaintext(plaintext, wrong_sha.as_slice(), adler).unwrap_err();
+        assert!(matches!(err, ChunkError::Sha1Mismatch { .. }), "{err}");
+
+        let err = verify_chunk_plaintext(plaintext, sha.as_slice(), adler ^ 1).unwrap_err();
+        assert!(matches!(err, ChunkError::ChecksumMismatch { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_chunk_rejects_a_hash_that_is_not_sha1_sized() {
+        let server = CContentServerDirectoryServerInfo::default();
+        let err = download_chunk(
+            &reqwest::Client::new(),
+            &server,
+            1,
+            &[1, 2, 3, 4],
+            &[0u8; steam_crypto::symmetric::KEY_LEN],
+            0,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ChunkError::InvalidChunkHash { got: 4 }), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn decompress_never_panics(data in prop::collection::vec(any::<u8>(), 0..256)) {
+            let _ = decompress(&data);
+        }
+
+        #[test]
+        fn decompress_with_vzip_magic_never_panics(
+            data in prop::collection::vec(any::<u8>(), 0..256)
+        ) {
+            let mut input = b"VZ".to_vec();
+            input.extend_from_slice(&data);
+            let _ = decompress(&input);
+        }
     }
 }

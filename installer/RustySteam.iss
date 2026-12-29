@@ -1,7 +1,5 @@
-; Inno Setup script for the RustySteam installer.
-; Build: ISCC.exe /DMyAppVersion=0.2.0 installer\RustySteam.iss
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppName "RustySteam"
 #define MyAppPublisher "RustySteam"
@@ -25,6 +23,7 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 OutputDir=..\dist
 OutputBaseFilename=RustySteam-Setup-{#MyAppVersion}
+SetupIconFile=RustySteam.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -48,12 +47,9 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
-
-; Settings, caches and games in other folders stay when RustySteam is removed,
-; so an update or a reinstall keeps the user's login, games and save files.

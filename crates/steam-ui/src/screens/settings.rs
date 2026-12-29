@@ -1,9 +1,4 @@
-//! Settings screen: account, appearance (accent color), downloads (install
-//! folder + speed limit) and an about card. The scrollable wraps the whole
-//! padded column, so the scrollbar sits at the right edge of the pane like
-//! in the reference instead of inside the padding.
-
-use iced::widget::{column, container, responsive, row, scrollable, text};
+use iced::widget::{column, container, responsive, row, scrollable, slider, text, text_input};
 use iced::{Alignment, Element, Length, Theme};
 
 pub use steam_backend::SpeedLimit;
@@ -24,51 +19,78 @@ pub enum Message {
     SignOutRequested,
     AccentChanged(Accent),
     SpeedLimitChanged(SpeedLimit),
-    /// The lower speed limit during a time window changed.
+
+    StoreCountryToggled,
+
+    StoreCountrySelected(String),
+
     SpeedScheduleChanged(SpeedSchedule),
+
+    CmProxyChanged(String),
+
+    CmDirectCidrsChanged(String),
+
+    CmNetworkSave,
     DirEditRequested,
     MinimizeToTrayToggled(bool),
     StartWithWindowsToggled(bool),
+
+    ReadOnlyToggled(bool),
+
     DeveloperModeToggled(bool),
     ClearCacheRequested,
-    /// Ask GitHub for the latest RustySteam release.
+
+    ExportDiagnosticsRequested,
+
     CheckUpdateRequested,
-    /// Open the download of the newer installer (or the release page).
+
     InstallUpdateRequested,
-    /// Open the GitHub releases page.
+
     OpenReleasesRequested,
-    /// Open a new GitHub issue with the version filled in.
+
     ReportBugRequested,
-    /// Open the folder with the log files.
+
     OpenLogsRequested,
 }
 
-#[allow(clippy::too_many_arguments)] // a view function takes every piece of screen state directly.
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     account: &'a Account,
+    avatar_path: Option<&'a std::path::Path>,
     remember: bool,
     accent: Accent,
+    store_country: &'a str,
+    store_country_open: bool,
     speed_limit: SpeedLimit,
     speed_schedule: SpeedSchedule,
+    cm_proxy: &'a str,
+    cm_direct_cidrs: &'a str,
+    cm_error: Option<&'a str>,
     install_dir: &'a str,
     minimize_to_tray: bool,
     start_with_windows: bool,
+    read_only: bool,
     developer_mode: bool,
     update: &'a update::State,
     tokens: Tokens,
 ) -> Element<'a, Message> {
-    // Rebuild with the real width: two columns once the window is wide
-    // enough, one column otherwise (same as the windowed layout).
     responsive(move |size| {
         page(
             account,
+            avatar_path,
             remember,
             accent,
+            store_country,
+            store_country_open,
             speed_limit,
             speed_schedule,
+            cm_proxy,
+            cm_direct_cidrs,
+            cm_error,
             install_dir,
             minimize_to_tray,
             start_with_windows,
+            read_only,
             developer_mode,
             update,
             tokens,
@@ -83,13 +105,20 @@ pub fn view<'a>(
 #[allow(clippy::too_many_arguments)]
 fn page<'a>(
     account: &'a Account,
+    avatar_path: Option<&'a std::path::Path>,
     remember: bool,
     accent: Accent,
+    store_country: &'a str,
+    store_country_open: bool,
     speed_limit: SpeedLimit,
     speed_schedule: SpeedSchedule,
+    cm_proxy: &'a str,
+    cm_direct_cidrs: &'a str,
+    cm_error: Option<&'a str>,
     install_dir: &'a str,
     minimize_to_tray: bool,
     start_with_windows: bool,
+    read_only: bool,
     developer_mode: bool,
     update: &'a update::State,
     tokens: Tokens,
@@ -109,14 +138,13 @@ fn page<'a>(
     .width(Length::Fill)
     .padding(theme::padding4(24.0, 28.0, 12.0, 28.0));
 
-    // -- Account -----------------------------------------------------------
     let sign_out = AnimatedButton::new(text("Sign out").size(14))
         .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
         .clip_radius(theme::PILL)
         .on_press(Message::SignOutRequested)
         .style(theme::button_style::tonal(tokens));
     let account_row: Element<'a, Message> = row![
-        avatar::avatar::<Message>(&account.initial(), 48.0, Presence::Online, tokens),
+        avatar::avatar_photo::<Message>(&account.initial(), 48.0, Presence::Online, tokens, avatar_path),
         column![
             text(account.persona_name.clone())
                 .size(15)
@@ -159,7 +187,6 @@ fn page<'a>(
         .spacing(0),
     );
 
-    // -- Appearance ----------------------------------------------------------
     let swatches: Vec<Element<'a, Message>> = Accent::ALL
         .iter()
         .map(|&option| {
@@ -167,7 +194,7 @@ fn page<'a>(
             let swatch_tokens = Tokens { accent: option };
             let dot_color = swatch_tokens.primary();
             let ink = swatch_tokens.on_primary();
-            // Always present so the check springs in when the swatch is picked.
+
             let check_icon: Element<'a, Message> = Pop::new(icon(icons::CHECK, 20.0, move |_t| ink), selected).into();
             let dot_inner = container(
                 container(check_icon)
@@ -216,7 +243,6 @@ fn page<'a>(
         .spacing(0),
     );
 
-    // -- Downloads -----------------------------------------------------------
     let dir_field = container(
         row![
             icon(icons::FOLDER, 18.0, theme::color::muted),
@@ -243,45 +269,43 @@ fn page<'a>(
         .style(theme::button_style::tonal(tokens));
     let dir_row = row![container(dir_field).width(Length::Fill), edit_dir].spacing(10).align_y(Alignment::Center);
 
-    let segments: Vec<Element<'a, Message>> = SpeedLimit::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, &limit)| {
-            let selected = limit == speed_limit;
-            let pos = match (i, SpeedLimit::ALL.len()) {
-                (_, 1) => theme::button_style::SegPos::Only,
-                (0, _) => theme::button_style::SegPos::First,
-                (n, total) if n + 1 == total => theme::button_style::SegPos::Last,
-                _ => theme::button_style::SegPos::Middle,
-            };
-            AnimatedButton::new(
-                text(limit.label())
-                    .size(13)
-                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            )
-            .padding(theme::padding4(10.0, 18.0, 10.0, 18.0))
-            .clip_radius(match pos {
-                theme::button_style::SegPos::First => iced::border::Radius { top_left: theme::PILL, bottom_left: theme::PILL, top_right: 0.0, bottom_right: 0.0 },
-                theme::button_style::SegPos::Last => iced::border::Radius { top_right: theme::PILL, bottom_right: theme::PILL, top_left: 0.0, bottom_left: 0.0 },
-                theme::button_style::SegPos::Only => theme::PILL.into(),
-                theme::button_style::SegPos::Middle => 0.0.into(),
-            })
-            .on_press(Message::SpeedLimitChanged(limit))
-            .style(theme::button_style::segmented(pos, selected, tokens))
-            .into()
-        })
-        .collect();
-    let segmented = container(
-        container(row(segments).spacing(0))
-            .clip(true)
-            .style(|_t: &Theme| container::Style {
-                border: iced::Border { color: theme::OUTLINE, width: 1.0, radius: theme::PILL.into() },
-                ..container::Style::default()
-            }),
-    )
-    .padding(theme::padding4(12.0, 0.0, 0.0, 0.0));
+    let max_mbps = SpeedLimit::MAX_MBPS;
+    let current_mbps = speed_limit.mbps();
+    let speed_readout = text(speed_limit.label())
+        .size(20)
+        .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+        .style(move |_t: &Theme| iced::widget::text::Style { color: Some(tokens.primary()) });
+    let speed_slider = slider(0.0..=max_mbps as f32, current_mbps as f32, move |value: f32| {
+        Message::SpeedLimitChanged(SpeedLimit::from_mbps(value.round() as u32))
+    })
+    .step(1.0_f32)
+    .style(theme::slider_style(tokens));
+    let speed_scale = row![
+        text("Unlimited")
+            .size(11)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        theme::space(Length::Fill, Length::Shrink),
+        text(format!("{max_mbps} MB/s"))
+            .size(11)
+            .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    let speed_control = column![
+        row![
+            row_title("Speed limit"),
+            theme::space(Length::Fill, Length::Shrink),
+            speed_readout,
+        ]
+        .align_y(Alignment::Center),
+        row_sub("Drag to set the highest download speed, from Unlimited to 100 MB/s. The choice applies at once."),
+        container(column![speed_slider, speed_scale].spacing(2).width(Length::Fill))
+            .padding(theme::padding4(10.0, 2.0, 2.0, 2.0))
+            .width(Length::Fill),
+    ]
+    .spacing(0)
+    .width(Length::Fill);
 
-    // Speed schedule: a lower limit during a chosen window of the day.
     let schedule = speed_schedule;
     let schedule_toggle: Element<'a, Message> = row![
         column![
@@ -371,7 +395,7 @@ fn page<'a>(
         .spacing(8)
         .align_y(Alignment::Center);
         let mut limit_chips: Vec<Element<'a, Message>> = Vec::new();
-        for limit in [SpeedLimit::Ten, SpeedLimit::Five] {
+        for limit in [SpeedLimit::from_mbps(10), SpeedLimit::from_mbps(5)] {
             let selected = schedule.limit == limit;
             limit_chips.push(
                 AnimatedButton::new(
@@ -435,18 +459,133 @@ fn page<'a>(
         row_title("Install folder"),
         container(dir_row).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)).into(),
         divider_padded(),
-        column![
-            row_title("Speed limit"),
-            row_sub("Limit the download speed. The choice applies at once."),
-        ]
-        .spacing(0)
-        .into(),
-        segmented.into(),
+        speed_control.into(),
         schedule_col.into(),
     ];
     let downloads_card = card(column(downloads_children).spacing(0));
 
-    // -- Window & startup -----------------------------------------------------
+    let proxy_input = text_input("http://127.0.0.1:8080 or socks5://127.0.0.1:1080", cm_proxy)
+        .on_input(Message::CmProxyChanged)
+        .on_submit(Message::CmNetworkSave)
+        .padding(theme::padding4(12.0, 14.0, 12.0, 14.0))
+        .size(13)
+        .width(Length::Fill)
+        .style(theme::input_style::normal(tokens));
+    let cidr_input = text_input("192.168.0.0/16, 10.0.0.0/8", cm_direct_cidrs)
+        .on_input(Message::CmDirectCidrsChanged)
+        .on_submit(Message::CmNetworkSave)
+        .padding(theme::padding4(12.0, 14.0, 12.0, 14.0))
+        .size(13)
+        .width(Length::Fill)
+        .style(theme::input_style::normal(tokens));
+    let save_connection = AnimatedButton::new(
+        text("Save and reconnect").size(13).font(iced::Font {
+            weight: iced::font::Weight::Medium,
+            ..iced::Font::DEFAULT
+        }),
+    )
+    .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+    .clip_radius(theme::PILL)
+    .on_press(Message::CmNetworkSave)
+    .style(theme::button_style::filled(tokens));
+    let mut connection_children: Vec<Element<'a, Message>> = vec![
+        card_title("Steam connection"),
+        row_title("Proxy"),
+        row_sub("Use this HTTP or SOCKS5 proxy for all Steam traffic: Steam connections, downloads, the Store, Workshop, Cloud saves, artwork and update checks. Leave empty to connect directly."),
+        container(proxy_input).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)).into(),
+        divider_padded(),
+        row_title("Direct IP ranges (CIDR)"),
+        row_sub("The Steam connection skips the proxy for these addresses. Downloads, the Store and other web traffic skip it only when they connect to a literal IP address in a range, not a host name. Separate the ranges with commas, for example 192.168.0.0/16."),
+        container(cidr_input).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)).into(),
+    ];
+    if let Some(message) = cm_error {
+        connection_children.push(
+            container(
+                text(message.to_string())
+                    .size(12)
+                    .width(Length::Fill)
+                    .style(|_t: &Theme| iced::widget::text::Style { color: Some(theme::ERROR) }),
+            )
+            .padding(theme::padding4(8.0, 0.0, 0.0, 0.0))
+            .into(),
+        );
+    }
+    connection_children.push(
+        container(
+            text("New settings reconnect to Steam when no download or game is running.")
+                .size(11)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+        )
+        .padding(theme::padding4(10.0, 0.0, 8.0, 0.0))
+        .into(),
+    );
+    connection_children.push(
+        container(row![theme::space(Length::Fill, Length::Shrink), save_connection])
+            .width(Length::Fill)
+            .into(),
+    );
+    let connection_card = card(column(connection_children).spacing(0));
+
+    let current_country = steam_backend::find_store_country(store_country)
+        .map(|country| format!("{} · {}", country.name, country.currency))
+        .unwrap_or_else(|| store_country.to_string());
+    let country_toggle = AnimatedButton::new(
+        row![
+            text(current_country).size(14).font(iced::Font {
+                weight: iced::font::Weight::Medium,
+                ..iced::Font::DEFAULT
+            }),
+            theme::space(Length::Fill, Length::Shrink),
+            icon(
+                if store_country_open { icons::ARROW_UP } else { icons::ARROW_DOWN },
+                18.0,
+                theme::color::muted,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(theme::padding4(10.0, 14.0, 10.0, 14.0))
+    .clip_radius(12.0)
+    .on_press(Message::StoreCountryToggled)
+    .style(theme::button_style::tonal(tokens));
+    let mut store_children: Vec<Element<'a, Message>> = vec![
+        card_title("Store"),
+        row_title("Region and currency"),
+        row_sub("Prices, discounts and availability come from the Steam Store of this region. The Store text stays in English."),
+        container(country_toggle)
+            .padding(theme::padding4(12.0, 0.0, 4.0, 0.0))
+            .into(),
+    ];
+    if store_country_open {
+        let chips: Vec<Element<'a, Message>> = steam_backend::store_countries()
+            .iter()
+            .map(|country| {
+                let selected = country.code == store_country;
+                let label = format!("{} · {}", country.name, country.currency);
+                let color = if selected { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
+                AnimatedButton::new(text(label).size(12).style(move |_t: &Theme| iced::widget::text::Style {
+                    color: Some(color),
+                }))
+                .padding(theme::padding4(6.0, 10.0, 6.0, 10.0))
+                .clip_radius(8.0)
+                .on_press(Message::StoreCountrySelected(country.code.to_string()))
+                .style(theme::button_style::filter_chip(selected, tokens))
+                .into()
+            })
+            .collect();
+        let list = scrollable(
+            container(FlowRow::new(chips, 6.0).line_spacing(6.0).width(Length::Fill))
+                .padding(theme::padding4(8.0, 0.0, 2.0, 0.0)),
+        )
+        .height(Length::Fixed(220.0))
+        .style(theme::scrollable_style);
+        store_children.push(list.into());
+    }
+    let store_card = card(column(store_children).spacing(0));
+
     let minimize_row: Element<'a, Message> = row![
         column![
             text("Minimize to tray")
@@ -491,7 +630,6 @@ fn page<'a>(
         .spacing(0),
     );
 
-    // -- Cache ---------------------------------------------------------------
     let clear_cache = AnimatedButton::new(text("Clear cache").size(14))
         .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
         .clip_radius(theme::PILL)
@@ -516,13 +654,31 @@ fn page<'a>(
     .into();
     let cache_card = card(column![card_title("Cache"), cache_row].spacing(0));
 
-    // -- Developer -----------------------------------------------------------
+    let read_only_row: Element<'a, Message> = row![
+        column![
+            text("Read-only mode")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("Blocks everything that changes your Steam account or sends data to other people: unlocking achievements, claiming free games, activating product keys, changing your wishlist, subscribing, voting or commenting in the Workshop, chat and group messages, group changes and blocking friends. Downloading, installing, playing, cloud saves and your Steam status keep working. Leave this on unless you mean to change your account.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(read_only, tokens).on_toggle(Message::ReadOnlyToggled(!read_only)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let read_only_card = card(column![card_title("Account changes"), read_only_row].spacing(0));
+
     let developer_row: Element<'a, Message> = row![
         column![
             text("Developer mode")
                 .size(14)
                 .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("Shows the Unlock and Lock buttons on achievements. A change is saved to your real Steam account at once and changes your progress. Keep this off for normal use.")
+            text("Shows the Unlock and Lock buttons on achievements. A change is saved to your real Steam account at once and changes your progress. Turning it on asks for confirmation first. This guards against mistakes: anyone who can use this signed-in app can turn it on. Read-only mode stays the separate guard for account changes.")
                 .size(12)
                 .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
                 .width(Length::Fill),
@@ -536,11 +692,10 @@ fn page<'a>(
     .into();
     let developer_card = card(column![card_title("Developer"), developer_row].spacing(0));
 
-    // -- About -------------------------------------------------------------
-    let (update_text, update_note) = match update {
-        update::State::Idle => ("Not checked yet".to_string(), None),
-        update::State::Checking => ("Checking for updates…".to_string(), None),
-        update::State::UpToDate => ("You have the newest version.".to_string(), None),
+    let (update_text, update_note, update_sha256): (String, Option<String>, Option<String>) = match update {
+        update::State::Idle => ("Not checked yet".to_string(), None, None),
+        update::State::Checking => ("Checking for updates…".to_string(), None, None),
+        update::State::UpToDate => ("You have the newest version.".to_string(), None, None),
         update::State::Available(info) => (
             format!("Version {} is available.", info.version),
             Some(if info.installer_url.is_some() {
@@ -548,11 +703,12 @@ fn page<'a>(
             } else {
                 "Open the release page to download it.".to_string()
             }),
+            info.sha256.clone(),
         ),
-        update::State::Failed(message) => (format!("Check failed: {message}"), None),
+        update::State::Failed(message) => (format!("Check failed: {message}"), None, None),
     };
     let about_rows: Vec<Element<'a, Message>> = vec![
-        over_row("Version", format!("{} · work in progress", update::CURRENT_VERSION)),
+        over_row("Version", update::CURRENT_VERSION.to_string()),
         over_row("Updates", update_text),
         over_row("UI toolkit", "iced 0.14 · Material 3 Dark"),
         over_row("Steam backend", "Real connection, sign-in, library, installs, cloud and achievements"),
@@ -597,6 +753,14 @@ fn page<'a>(
             .into(),
     );
     about_buttons.push(
+        AnimatedButton::new(text("Export diagnostics").size(14))
+            .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
+            .clip_radius(theme::PILL)
+            .on_press(Message::ExportDiagnosticsRequested)
+            .style(theme::button_style::tonal(tokens))
+            .into(),
+    );
+    about_buttons.push(
         AnimatedButton::new(text("Open logs folder").size(14))
             .padding(theme::padding4(10.0, 20.0, 10.0, 20.0))
             .clip_radius(theme::PILL)
@@ -616,6 +780,18 @@ fn page<'a>(
             .padding(theme::padding4(8.0, 0.0, 0.0, 0.0)),
         );
     }
+    if let Some(sha256) = update_sha256 {
+        about_column = about_column.push(
+            container(
+                text(format!("Installer SHA-256: {sha256}"))
+                    .size(11)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .width(Length::Fill),
+            )
+            .padding(theme::padding4(6.0, 0.0, 0.0, 0.0)),
+        );
+    }
     about_column = about_column.push(
         container(FlowRow::new(about_buttons, 8.0).line_spacing(8.0).width(Length::Fill))
             .padding(theme::padding4(12.0, 0.0, 0.0, 0.0)),
@@ -624,10 +800,10 @@ fn page<'a>(
 
     let cards: Element<'a, Message> = if wide {
         row![
-            column![account_card, appearance_card, downloads_card, about_card]
+            column![account_card, appearance_card, downloads_card, connection_card, about_card]
                 .spacing(14)
                 .width(Length::Fill),
-            column![system_card, cache_card, developer_card]
+            column![store_card, system_card, cache_card, read_only_card, developer_card]
                 .spacing(14)
                 .width(Length::Fill),
         ]
@@ -635,7 +811,18 @@ fn page<'a>(
         .width(Length::Fill)
         .into()
     } else {
-        column![account_card, appearance_card, downloads_card, system_card, cache_card, developer_card, about_card]
+        column![
+            account_card,
+            appearance_card,
+            downloads_card,
+            connection_card,
+            store_card,
+            system_card,
+            cache_card,
+            read_only_card,
+            developer_card,
+            about_card
+        ]
             .spacing(14)
             .width(Length::Fill)
             .into()

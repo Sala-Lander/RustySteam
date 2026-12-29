@@ -1,8 +1,3 @@
-//! The three channel-encryption messages. Unlike every other CM message,
-//! these are **not** protobuf - the channel isn't established yet, so the
-//! protocol falls back to plain, fixed-layout binary structs. All integers
-//! are little-endian.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -11,14 +6,11 @@ pub enum DecodeError {
     TooShort { got: usize, need: usize },
 }
 
-/// Sent by the server, unprompted, right after the TCP connection opens.
 #[derive(Debug, Clone)]
 pub struct ChannelEncryptRequest {
     pub protocol_version: u32,
     pub universe: u32,
-    /// Present on protocol_version >= 1 (every server in practice). Kept as
-    /// opaque bytes - the handshake doesn't need to interpret it, only the
-    /// server does.
+
     pub nonce: Vec<u8>,
 }
 
@@ -38,9 +30,6 @@ impl ChannelEncryptRequest {
     }
 }
 
-/// Sent by the client in reply: the AES session key, RSA-encrypted under the
-/// universe's public key, plus a CRC-32 of that ciphertext so the server can
-/// detect transport corruption before even trying to decrypt it.
 pub struct ChannelEncryptResponse<'a> {
     pub protocol_version: u32,
     pub encrypted_key: &'a [u8],
@@ -55,12 +44,11 @@ impl ChannelEncryptResponse<'_> {
         body.extend_from_slice(&(self.encrypted_key.len() as u32).to_le_bytes());
         body.extend_from_slice(self.encrypted_key);
         body.extend_from_slice(&key_crc.to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes()); // trailing reserved field, always zero
+        body.extend_from_slice(&0u32.to_le_bytes());
         body
     }
 }
 
-/// Sent by the server after it has verified and decrypted the session key.
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelEncryptResult {
     pub result: u32,
@@ -91,9 +79,9 @@ mod tests {
     #[test]
     fn request_decodes_protocol_universe_and_nonce() {
         let mut body = Vec::new();
-        body.extend_from_slice(&2u32.to_le_bytes()); // protocol_version
-        body.extend_from_slice(&1u32.to_le_bytes()); // universe (k_EUniversePublic)
-        body.extend_from_slice(&[0xAAu8; 16]); // nonce
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&[0xAAu8; 16]);
 
         let req = ChannelEncryptRequest::decode(&body).unwrap();
         assert_eq!(req.protocol_version, 2);
@@ -110,7 +98,6 @@ mod tests {
         };
         let body = response.encode();
 
-        // protocol_version(4) + key_len(4) + key(4) + crc(4) + zero(4) = 20
         assert_eq!(body.len(), 20);
         assert_eq!(&body[0..4], &2u32.to_le_bytes());
         assert_eq!(&body[4..8], &4u32.to_le_bytes());

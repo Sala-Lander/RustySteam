@@ -9,11 +9,10 @@ publish = false
 
 [dependencies]
 rsa = "0.9"
-sha1 = "0.10"
+sha1 = { version = "0.10", features = ["oid"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["std"] }
 ecb = { version = "0.1", features = ["std"] }
 cipher = "0.4"
 rand = "0.8"
-crc32fast = "1"
 thiserror = { workspace = true }

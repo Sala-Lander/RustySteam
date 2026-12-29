@@ -1,13 +1,3 @@
-//! Downloading the content of one Workshop item.
-//!
-//! A current item is one manifest (`hcontent_file`) of the game's Workshop
-//! depot: the same depot key, manifest request code, content servers and
-//! chunk pipeline that game installs use. An old item without a manifest is
-//! one file at a Steam URL (`file_url`).
-//!
-//! The download is built in a staging folder and moved over the item folder
-//! only when it is complete. A new version replaces the old folder.
-
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,7 +14,6 @@ use crate::error::WorkshopError;
 use crate::local;
 use crate::model::{InstalledWorkshopItem, WorkshopItem};
 
-/// How much of one item is downloaded right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadProgress {
     pub app_id: u32,
@@ -33,7 +22,6 @@ pub struct DownloadProgress {
     pub bytes_total: u64,
 }
 
-/// A finished download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Downloaded {
     pub app_id: u32,
@@ -42,9 +30,8 @@ pub struct Downloaded {
     pub manifest_id: u64,
 }
 
-/// Everything a Workshop download needs, collected with the Steam session.
 pub enum DownloadPlan {
-    // Boxed: a manifest plan is much larger than a legacy plan.
+
     Manifest(Box<ManifestPlan>),
     Legacy(LegacyPlan),
 }
@@ -101,8 +88,6 @@ impl DownloadPlan {
     }
 }
 
-/// Ask Steam for everything the download of `item` needs. Uses the session,
-/// which is free again when this returns. No files are written yet.
 pub async fn prepare(
     session: &mut LoggedOnSession,
     http: &reqwest::Client,
@@ -127,8 +112,7 @@ async fn prepare_manifest(
     let app_info = get_app_info(http, session, app_id, None, false)
         .await
         .map_err(|error| WorkshopError::AppInfo(error.to_string()))?;
-    // Steam lists the Workshop depot under `depots.workshopdepot`; a few
-    // games use their own app id as the depot.
+
     let depot_id = app_info
         .vdf
         .path("depots.workshopdepot")
@@ -205,13 +189,12 @@ fn prepare_legacy(app_id: u32, item: &WorkshopItem) -> Result<DownloadPlan, Work
     }))
 }
 
-/// Only Steam's own download hosts are used for old single-file items.
 fn is_steam_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // `user@host` would send the request to `host`, not to the text before `@`.
+
     if authority.contains('@') {
         return false;
     }
@@ -238,8 +221,6 @@ fn legacy_filename(raw: &str, item_id: u64) -> String {
     }
 }
 
-/// Download the item, put its files in place and record it in the Workshop
-/// record of the app. Needs no Steam connection. Returns the installed item.
 pub async fn run_download(
     plan: DownloadPlan,
     library_root: &Path,
@@ -250,6 +231,9 @@ pub async fn run_download(
     let item_id = plan.item_id();
     let final_dir = local::content_dir(library_root, app_id, item_id);
     let staging = local::staging_dir(library_root, app_id, item_id);
+
+    steam_install::atomic::recover_dir(&final_dir)
+        .map_err(|error| WorkshopError::Install(format!("checking the item folder: {error}")))?;
     std::fs::create_dir_all(&staging)
         .map_err(|error| WorkshopError::Install(format!("creating the download folder: {error}")))?;
 
@@ -290,7 +274,9 @@ pub async fn run_download(
             (plan.size_bytes, plan.manifest_id)
         }
         DownloadPlan::Legacy(plan) => {
-            let client = reqwest::Client::builder()
+            let client = steam_cm::network::shared_http_builder()
+                .unwrap_or_else(|_| reqwest::Client::builder())
+                .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(300))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
@@ -307,8 +293,7 @@ pub async fn run_download(
                 std::fs::create_dir_all(parent)
                     .map_err(|error| WorkshopError::Install(format!("creating a folder: {error}")))?;
             }
-            // Write the file in pieces, so a large item does not sit in memory
-            // and the progress bar moves while it downloads.
+
             let mut file = tokio::fs::File::create(&dest)
                 .await
                 .map_err(|error| WorkshopError::Install(format!("writing the item file: {error}")))?;
@@ -339,18 +324,9 @@ pub async fn run_download(
         }
     };
 
-    // Replace the old item folder with the finished download.
-    if final_dir.exists() {
-        std::fs::remove_dir_all(&final_dir)
-            .map_err(|error| WorkshopError::Install(format!("replacing the old item folder: {error}")))?;
-    }
-    if let Some(parent) = final_dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| WorkshopError::Install(format!("creating the item folder: {error}")))?;
-    }
-    std::fs::rename(&staging, &final_dir)
+    steam_install::atomic::replace_dir(&staging, &final_dir)
         .map_err(|error| WorkshopError::Install(format!("moving the download into place: {error}")))?;
-    // The installer's state file is ours, not part of the item.
+
     let _ = std::fs::remove_file(final_dir.join(".rustysteam-state.json"));
 
     let now = unix_now();
@@ -457,7 +433,7 @@ mod tests {
         assert!(!is_steam_url("http://files.steamcontent.com/file.bin"));
         assert!(!is_steam_url("https://example.com/file.bin"));
         assert!(!is_steam_url("https://steamcontent.com.evil.example/file.bin"));
-        // User info must not hide the real host after the `@`.
+
         assert!(!is_steam_url("https://steamcontent.com@evil.example/file.bin"));
         assert!(!is_steam_url("https://steamcontent.com:443@evil.example/file.bin"));
     }

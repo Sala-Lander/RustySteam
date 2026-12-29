@@ -1,14 +1,3 @@
-//! Turning a manifest `filename` (untrusted data from the network) into a
-//! safe path underneath an install directory.
-//!
-//! Neither SteamKit2 nor DepotDownloader bothers with this (DepotDownloader
-//! just does `Path.Combine(depot.InstallDir, file.FileName)` and relies on
-//! Valve never shipping a malicious manifest) - this is our own addition,
-//! not something cross-checked against a reference client, because we'd
-//! rather reject a `..`-laden or absolute-looking filename outright than
-//! trust every manifest Steam (or a compromised/spoofed CDN response) ever
-//! hands us.
-
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -23,12 +12,10 @@ pub enum PathError {
     Traversal(String),
     #[error("manifest filename contained a ':' (drive letter or alternate data stream): {0:?}")]
     Unsafe(String),
+    #[error("refusing to follow a symlink inside the install folder: {0}")]
+    SymlinkInPath(PathBuf),
 }
 
-/// Turn a manifest filename (which always uses `\` as its separator on a
-/// real Steam depot, but this tolerates `/` too) into a relative
-/// [`PathBuf`] safe to join onto an install directory: no `..` components,
-/// no leading separator, no `:` in any component.
 pub fn sanitize_relative_path(filename: &str) -> Result<PathBuf, PathError> {
     if filename.is_empty() {
         return Err(PathError::Empty);
@@ -40,7 +27,7 @@ pub fn sanitize_relative_path(filename: &str) -> Result<PathBuf, PathError> {
     let mut out = PathBuf::new();
     for part in filename.split(['/', '\\']) {
         match part {
-            "" | "." => continue, // tolerate a stray doubled separator or a no-op "."
+            "" | "." => continue,
             ".." => return Err(PathError::Traversal(filename.to_string())),
             _ if part.contains(':') => return Err(PathError::Unsafe(filename.to_string())),
             _ => out.push(part),
@@ -51,6 +38,47 @@ pub fn sanitize_relative_path(filename: &str) -> Result<PathBuf, PathError> {
         return Err(PathError::Empty);
     }
     Ok(out)
+}
+
+pub fn sanitize_link_target(target: &str) -> Result<PathBuf, PathError> {
+    sanitize_relative_path(target)
+}
+
+pub fn ensure_no_symlinks(
+    root: &std::path::Path,
+    relative: &std::path::Path,
+    include_final: bool,
+) -> Result<(), PathError> {
+    use std::path::Component;
+
+    let components: Vec<Component<'_>> = relative.components().collect();
+    let mut current = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(part) = component else {
+
+            return Err(PathError::SymlinkInPath(relative.to_path_buf()));
+        };
+        let is_final = index + 1 == components.len();
+        if is_final && !include_final {
+            break;
+        }
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(PathError::SymlinkInPath(current));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+
+                break;
+            }
+            Err(_) => {
+
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,5 +135,57 @@ mod tests {
     fn tolerates_doubled_separators() {
         let p = sanitize_relative_path("bin//game.exe").unwrap();
         assert_eq!(p, PathBuf::from("bin").join("game.exe"));
+    }
+
+    #[test]
+    fn link_target_must_stay_relative_and_inside_the_install_folder() {
+        assert_eq!(
+            sanitize_link_target("bin\\real.dll").unwrap(),
+            PathBuf::from("bin").join("real.dll")
+        );
+        assert!(matches!(
+            sanitize_link_target("../outside.txt").unwrap_err(),
+            PathError::Traversal(_)
+        ));
+        assert!(matches!(
+            sanitize_link_target("bin/../../outside.txt").unwrap_err(),
+            PathError::Traversal(_)
+        ));
+        assert!(matches!(
+            sanitize_link_target("/etc/passwd").unwrap_err(),
+            PathError::Absolute(_)
+        ));
+        assert!(matches!(
+            sanitize_link_target("\\\\server\\share\\file").unwrap_err(),
+            PathError::Absolute(_)
+        ));
+        assert!(matches!(
+            sanitize_link_target("C:\\Windows\\win.ini").unwrap_err(),
+            PathError::Unsafe(_)
+        ));
+        assert!(matches!(
+            sanitize_link_target("").unwrap_err(),
+            PathError::Empty
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_check_rejects_parent_and_final_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("x"), dir.path().join("file")).unwrap();
+
+        assert!(matches!(
+            ensure_no_symlinks(dir.path(), &PathBuf::from("sub").join("file"), false),
+            Err(PathError::SymlinkInPath(_))
+        ));
+        assert!(matches!(
+            ensure_no_symlinks(dir.path(), &PathBuf::from("file"), true),
+            Err(PathError::SymlinkInPath(_))
+        ));
+        assert!(ensure_no_symlinks(dir.path(), &PathBuf::from("file"), false).is_ok());
+        assert!(ensure_no_symlinks(dir.path(), &PathBuf::from("new").join("dir"), true).is_ok());
     }
 }

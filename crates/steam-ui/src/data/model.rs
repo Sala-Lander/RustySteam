@@ -1,26 +1,20 @@
-//! The UI's view of the shared data model: the types the backend bridge
-//! speaks in (re-exported so the screens keep importing everything from
-//! `crate::data::model`) plus the number/byte formatting helpers.
-
 pub use steam_backend::{
     Account, Achievement, AchievementsSnapshot, AppId, ChatMessage, CloudFile, CloudFileAction, CloudFileState, CloudPhase,
     CloudSnapshot, CompletedItem, ConflictChoice, Friend, FriendPresence, FriendProfile, FriendsSnapshot, Game, GroupChat,
-    GroupChatMessage, InstallStatus, LibrarySnapshot, Notification, NotificationKind, Progress, Screenshot, SpeedSchedule,
+    GroupChatMessage, InstallStatus, LibrarySnapshot, Notification, NotificationKind, PlayerPresence, Progress, Screenshot,
+    SpeedSchedule,
     StoreBrowseBy, StoreEvent, StoreFeatured, StoreGameDetails, StoreGuide, StoreListing, StoreMovie, StoreNewsItem,
     StorePrice, StoreReview, StoreReviewSummary, StoreReviews, StoreScreenshot, StoreSearch, InstalledWorkshopItem,
-    WorkshopComments, WorkshopEvent, WorkshopItem, WorkshopSort, STORE_CATEGORIES, STORE_GENRES, STORE_TAGS,
+    WorkshopComment, WorkshopComments, WorkshopEvent, WorkshopItem, WorkshopSort, STORE_CATEGORIES, STORE_GENRES,
+    STORE_TAGS,
 };
 
 use steam_backend::bytes_as_mb;
 
-// -- formatting helpers -------------------------------------------------------
-
-/// Formats a number with `digits` decimals.
 pub fn fmt_num(value: f32, digits: usize) -> String {
     format!("{:.*}", digits, value)
 }
 
-/// "9420 MB" -> "9.2 GB"; smaller sizes stay in MB.
 pub fn fmt_mb(mb: f32) -> String {
     if mb >= 1024.0 {
         format!("{} GB", fmt_num(mb / 1024.0, 1))
@@ -29,12 +23,10 @@ pub fn fmt_mb(mb: f32) -> String {
     }
 }
 
-/// Server/app version of [`fmt_mb`] for byte counts.
 pub fn fmt_bytes_mb(bytes: u64) -> String {
     fmt_mb(bytes_as_mb(bytes))
 }
 
-/// Human disk size: "512 MB", "214 GB", "1.0 TB".
 pub fn fmt_disk_bytes(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 1024.0 * 1024.0 {
@@ -44,15 +36,13 @@ pub fn fmt_disk_bytes(bytes: u64) -> String {
     } else if mb >= 1.0 {
         format!("{:.0} MB", mb)
     } else if bytes > 0 {
-        // Small files (for example a Workshop item of 300 KB) must not show "0 MB".
+
         format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
     } else {
         "0 MB".to_string()
     }
 }
 
-/// The metrics line under a download bar, e.g.
-/// "8.4 GB of 9.2 GB · 126.7 MB/s · 6 s left".
 pub fn metrics_text(progress: &Progress, size_label: &str, paused: bool) -> String {
     if progress.bytes_total == 0 {
         if paused {

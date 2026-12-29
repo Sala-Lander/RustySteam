@@ -1,13 +1,3 @@
-//! Encrypting the password for `BeginAuthSessionViaCredentials`.
-//!
-//! This uses a *different* RSA key than the CM channel handshake: a
-//! short-lived, account-specific key fetched fresh for every login attempt
-//! via the `GetPasswordRSAPublicKey` service method, and - unlike the
-//! channel handshake's OAEP - PKCS#1 v1.5 padding (confirmed against the
-//! ValvePython/steam reference implementation's `pkcs1v15_encrypt`, which is
-//! exactly what the login path uses, as opposed to `generate_session_key`'s
-//! OAEP for the channel key).
-
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
@@ -29,18 +19,13 @@ pub enum PasswordEncryptError {
     Key(#[from] rsa::Error),
 }
 
-/// The password, encrypted and ready to drop straight into
-/// `CAuthenticationBeginAuthSessionViaCredentialsRequest`.
 pub struct EncryptedPassword {
-    /// Base64-encoded RSA(PKCS#1 v1.5) ciphertext - goes in `encrypted_password`.
+
     pub encrypted_password_b64: String,
-    /// Echoed back as `encryption_timestamp` so the server can match it to
-    /// the key it handed out.
+
     pub timestamp: u64,
 }
 
-/// Fetch a fresh per-login RSA key for `account_name` and encrypt `password`
-/// with it.
 pub async fn encrypt_password(
     connection: &mut CmConnection,
     account_name: &str,
@@ -65,10 +50,6 @@ pub async fn encrypt_password(
     })
 }
 
-/// The actual crypto step, split out from `encrypt_password` so it can be
-/// unit-tested without a live CM connection: build an RSA public key from
-/// the hex-encoded modulus/exponent Steam hands back, then PKCS#1 v1.5
-/// encrypt `password` with it and base64-encode the result.
 fn encrypt_with_hex_key(
     modulus_hex: &str,
     exponent_hex: &str,
@@ -78,8 +59,6 @@ fn encrypt_with_hex_key(
     let e = BigUint::from_bytes_be(&hex::decode(exponent_hex)?);
     let key = RsaPublicKey::new(n, e)?;
 
-    // No RNG seam needed from callers for this - PKCS#1 v1.5 encryption just
-    // needs *a* secure RNG, same as everywhere else in this codebase.
     let mut rng = rand::rngs::OsRng;
     let ciphertext = key.encrypt(&mut rng, Pkcs1v15Encrypt, password.as_bytes())?;
 
@@ -92,12 +71,6 @@ mod tests {
     use rsa::traits::PublicKeyParts;
     use rsa::{Pkcs1v15Encrypt as Pkcs1v15Decrypt, RsaPrivateKey};
 
-    /// Encrypting with the hex-encoded modulus/exponent (the format Steam
-    /// actually sends) produces a ciphertext that the matching private key
-    /// can decrypt back to the original password - this is the one thing
-    /// we *can* verify locally without a real Steam account, since
-    /// `GetPasswordRSAPublicKey`'s private half obviously never leaves
-    /// Valve's servers.
     #[test]
     fn encrypts_with_hex_encoded_key_and_round_trips() {
         let mut rng = rand::rngs::OsRng;

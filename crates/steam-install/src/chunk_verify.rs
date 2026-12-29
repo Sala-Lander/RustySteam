@@ -1,25 +1,7 @@
-//! Verifying that the bytes already on disk at a chunk's offset still
-//! match the manifest's checksum for it, so a resumed or updated install
-//! can skip re-downloading chunks that are already correct.
-//!
-//! Ported from DepotDownloader's `Util.ValidateSteam3FileChecksums` /
-//! the inline `AdlerHash` check in `ContentDownloader.DownloadSteam3AsyncDepotFile`:
-//! seek to the chunk's offset, read exactly `cb_original` bytes, and
-//! compare their Adler-32 (Valve's seed-0 variant, same as
-//! `steam_content::adler32`) against the chunk's `crc` field.
-
 use std::io::{self, Read, Seek, SeekFrom};
 
 use steam_protos::content_manifest_payload::file_mapping::ChunkData;
 
-/// Seek `file` to `chunk.offset` and check whether the `chunk.cb_original`
-/// bytes there already match `chunk.crc` (Adler-32).
-///
-/// A short read (the file isn't long enough to contain this chunk, e.g. a
-/// stale or truncated local file) is treated as "doesn't match" rather
-/// than propagated as an error - that's the normal, expected case for a
-/// chunk that genuinely needs downloading, not a failure of this check
-/// itself. Any other I/O error is propagated.
 pub fn chunk_matches_on_disk<F: Read + Seek>(
     file: &mut F,
     chunk: &ChunkData,

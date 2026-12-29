@@ -1,10 +1,3 @@
-//! A small set of original, hand-drawn pictograms (24x24 viewBox, rounded
-//! shapes - M3's "rounded" icon style) used throughout the UI.
-//!
-//! Each is rendered through [`icon`], which applies iced's `svg::Style.color`
-//! filter so one monochrome vector can be tinted to whatever the current
-//! theme/state calls for.
-
 use iced::widget::{svg, Svg};
 use iced::{Color, Length, Theme};
 
@@ -12,7 +5,6 @@ fn handle(bytes: &'static [u8]) -> svg::Handle {
     svg::Handle::from_memory(bytes)
 }
 
-/// Wrap a raw SVG icon so it renders at `size` and is tinted by `color`.
 pub fn icon<'a>(bytes: &'static [u8], size: f32, color: impl Fn(&Theme) -> Color + 'a) -> Svg<'a, Theme> {
     svg(handle(bytes))
         .width(Length::Fixed(size))
@@ -31,8 +23,6 @@ macro_rules! svg_icon {
         .as_bytes();
     };
 }
-
-// Title bar: thin 1.8 px strokes, same proportions as the reference. --------
 
 svg_icon!(
     CLOSE,
@@ -57,8 +47,6 @@ svg_icon!(
     ARROW_DOWN,
     r#"<path d="M6 9.5l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
-
-// Navigation rail -------------------------------------------------------------
 
 svg_icon!(
     LIBRARY,
@@ -138,8 +126,6 @@ svg_icon!(
        <rect x="3.5" y="16.6" width="17" height="1.8" rx="0.9"/>
        <circle cx="16" cy="17.5" r="2.6"/>"#
 );
-
-// General ---------------------------------------------------------------------
 
 svg_icon!(
     SEARCH,
@@ -232,7 +218,7 @@ svg_icon!(
     BACK,
     r#"<path d="M19 12H5m0 0l5.5-5.5M5 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
-// Open in another program: opens the official Steam client.
+
 svg_icon!(
     BELL,
     r#"<path d="M12 4a5 5 0 0 0-5 5v3.2L5 15.5h14l-2-3.3V9a5 5 0 0 0-5-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 18.2a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#

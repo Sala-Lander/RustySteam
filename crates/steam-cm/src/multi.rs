@@ -1,16 +1,3 @@
-//! Unwrapping `CMsgMulti` - the server's way of batching several messages
-//! into one wire packet. It does this for logged-on sessions (e.g. the
-//! license list) *and* for some unauthenticated service-method replies
-//! (seen live: `GetPasswordRSAPublicKey` answers arrived wrapped like this).
-//!
-//! Confirmed against SteamKit's `CMClient.HandleMulti`: the body is
-//! optionally gzip-compressed (iff `size_unzipped > 0`), and once
-//! decompressed is just `[u32 length (LE)][that many raw packet bytes]`
-//! repeated to the end - each "raw packet" being a complete, independently
-//! decodable message in the same framing `proto_envelope` already handles
-//! (so a sub-message can itself be another `CMsgMulti`; callers are
-//! expected to unwrap recursively).
-
 use std::io::Read;
 
 use thiserror::Error;
@@ -23,15 +10,26 @@ pub enum MultiError {
     TruncatedLength,
     #[error("Multi body was truncated (declared sub-message length {declared}, only {available} bytes left)")]
     TruncatedSubMessage { declared: u32, available: usize },
+
+    #[error("Multi body decompresses past the size limit")]
+    TooLarge,
 }
 
-/// Split one (already decrypted) `CMsgMulti` payload into its individual
-/// raw sub-packets, decompressing first if `size_unzipped > 0`.
+const MAX_UNZIPPED: usize = 64 * 1024 * 1024;
+
 pub fn unwrap(message_body: &[u8], size_unzipped: u32) -> Result<Vec<Vec<u8>>, MultiError> {
     let decompressed;
     let data: &[u8] = if size_unzipped > 0 {
-        let mut out = Vec::with_capacity(size_unzipped as usize);
-        flate2::read::GzDecoder::new(message_body).read_to_end(&mut out)?;
+
+        if size_unzipped as usize > MAX_UNZIPPED {
+            return Err(MultiError::TooLarge);
+        }
+        let mut out = Vec::with_capacity((size_unzipped as usize).min(256 * 1024));
+        let mut limited = flate2::read::GzDecoder::new(message_body).take(MAX_UNZIPPED as u64 + 1);
+        limited.read_to_end(&mut out)?;
+        if out.len() > MAX_UNZIPPED {
+            return Err(MultiError::TooLarge);
+        }
         decompressed = out;
         &decompressed
     } else {
@@ -47,7 +45,12 @@ pub fn unwrap(message_body: &[u8], size_unzipped: u32) -> Result<Vec<Vec<u8>>, M
         }
         let len = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
         let body_start = offset + 4;
-        let body_end = body_start + len as usize;
+        let Some(body_end) = body_start.checked_add(len as usize) else {
+            return Err(MultiError::TruncatedSubMessage {
+                declared: len,
+                available: data.len() - body_start,
+            });
+        };
         if body_end > data.len() {
             return Err(MultiError::TruncatedSubMessage {
                 declared: len,
@@ -96,10 +99,30 @@ mod tests {
     #[test]
     fn rejects_truncated_submessage() {
         let mut body = frame(&[b"hello"]);
-        body.truncate(body.len() - 1); // chop the last byte off "hello"
+        body.truncate(body.len() - 1);
         assert!(matches!(
             unwrap(&body, 0),
             Err(MultiError::TruncatedSubMessage { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn unwrap_never_panics(body in prop::collection::vec(any::<u8>(), 0..256)) {
+            let _ = unwrap(&body, 0);
+            let _ = unwrap(&body, 1024);
+        }
+
+        #[test]
+        fn a_huge_declared_size_is_refused_before_allocating(size in (MAX_UNZIPPED as u32 + 1)..=u32::MAX) {
+            let body = [0u8; 8];
+            prop_assert!(matches!(unwrap(&body, size), Err(MultiError::TooLarge)));
+        }
     }
 }

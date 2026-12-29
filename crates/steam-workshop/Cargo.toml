@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 steam-protos = { path = "../steam-protos" }
+steam-cm = { path = "../steam-cm" }
 steam-session = { path = "../steam-session" }
 steam-content = { path = "../steam-content" }
 steam-crypto = { path = "../steam-crypto" }

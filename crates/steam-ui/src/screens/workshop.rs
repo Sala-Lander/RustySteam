@@ -1,9 +1,3 @@
-//! Steam Workshop screen: browse and search the Workshop of the game selected
-//! in the Library, manage subscriptions, download or update items into the
-//! game's library folder, and remove installed items. Data comes from the
-//! backend over the bridge; preview images come from the local image cache
-//! (the same cache the Store uses).
-
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use iced::Element;
@@ -19,7 +13,6 @@ use crate::theme::Tokens;
 
 mod ui;
 
-/// How many loaded preview images the screen keeps at once.
 const MAX_WORKSHOP_IMAGES: usize = 300;
 const MAX_DETAIL_PREVIEWS: usize = 6;
 const MAX_DESCRIPTION_CHARS: usize = 4000;
@@ -31,11 +24,10 @@ enum Mode {
     Installed,
 }
 
-/// The running (or starting) Workshop download.
 struct DownloadUi {
     item_id: u64,
     preparing: bool,
-    /// The user paused the download; the files stay on disk.
+
     paused: bool,
     bytes_done: u64,
     bytes_total: u64,
@@ -51,14 +43,13 @@ impl DownloadUi {
     }
 }
 
-/// What the Workshop screen wants the app to do after a message or an event.
 #[derive(Debug, Default)]
 pub struct Applied {
-    /// Preview image URLs the backend still has to download into the cache.
+
     pub image_urls: Vec<String>,
-    /// Text for the snackbar, if any.
+
     pub snackbar: Option<String>,
-    /// Item ids whose details the backend should ask Steam for.
+
     pub details: Vec<u64>,
 }
 
@@ -73,9 +64,9 @@ pub enum Message {
     OpenInstalled,
     OpenItem(u64),
     Back,
-    /// Show another preview image on the item page.
+
     GallerySelect(usize),
-    /// Reload the browse list, the subscriptions and the installed items.
+
     Refresh,
     LoadMore,
     Subscribe(u64),
@@ -84,33 +75,33 @@ pub enum Message {
     PauseDownload,
     ResumeDownload,
     CancelDownload,
-    /// Go back to the list of games.
+
     OpenGamePicker,
-    /// Open the Workshop of one game from the list.
+
     ChooseGame(AppId),
     Remove(u64),
     OpenUrl(String),
     RetryList,
     RetrySubscribed,
     RetryDetails(u64),
-    /// Load the comment thread of the open item.
+
     LoadComments(u64),
     CommentDraftChanged(String),
     PostComment,
-    /// Vote up on an item, or take the vote back when `true` is sent again.
+
     Vote(u64, bool),
-    /// Subscribe to every item in a collection.
+
     SubscribeCollection(u64),
 }
 
 pub struct State {
-    /// The game whose Workshop is shown.
+
     game: Option<AppId>,
     game_name: String,
-    /// True while the user picks a game from their library.
+
     picking: bool,
     mode: Mode,
-    /// Sort order of the browse list (not of search results).
+
     sort: WorkshopSort,
     search: String,
     submitted_query: Option<String>,
@@ -120,7 +111,7 @@ pub struct State {
     list_loading: bool,
     list_loading_more: bool,
     list_error: Option<String>,
-    /// Subscribed items in Steam's order (newest updated first).
+
     subscribed_order: Vec<u64>,
     subscribed_ids: HashSet<u64>,
     subscribed_loaded: bool,
@@ -129,22 +120,21 @@ pub struct State {
     installed: Vec<InstalledWorkshopItem>,
     installed_loaded: bool,
     installed_error: Option<String>,
-    /// Item details of every item seen so far.
+
     known: HashMap<u64, WorkshopItem>,
     detail: Option<u64>,
-    /// Which preview image of the open item is shown.
+
     gallery: usize,
     subscription_busy: Option<u64>,
-    /// Running or starting downloads, one per game. They stay in this map
-    /// when the user opens the Workshop of another game.
+
     downloads: HashMap<u32, DownloadUi>,
     download_error: Option<(u64, String)>,
     removing: Option<u64>,
     details_requested: HashSet<u64>,
-    /// The account's votes: item id -> voted up.
+
     votes: HashMap<u64, bool>,
     voting: Option<u64>,
-    /// Comment thread of the item whose page is open.
+
     comments_for: Option<u64>,
     comments: Option<WorkshopComments>,
     comments_loading: bool,
@@ -208,7 +198,6 @@ impl State {
         }
     }
 
-    /// Clear everything that belongs to the signed-in account.
     pub fn reset_account(&mut self) {
         self.game = None;
         self.game_name.clear();
@@ -250,7 +239,6 @@ impl State {
         self.images_failed.clear();
     }
 
-    /// True while something on the screen loads or a download runs.
     pub fn is_animating(&self) -> bool {
         self.list_loading
             || self.list_loading_more
@@ -261,52 +249,114 @@ impl State {
             || self.comments_loading
             || self.comment_posting
             || self.collection_busy
-            || !self.downloads.is_empty()
+
+            || !self.images_requested.is_empty()
+
+            || self.downloads.values().any(|download| !download.paused)
     }
 
-    /// The download of the game whose Workshop is shown, if any.
     fn current_download(&self) -> Option<&DownloadUi> {
         self.game.and_then(|id| self.downloads.get(&id.0))
     }
 
-    /// The download that runs anywhere, if any.
     fn any_download(&self) -> Option<&DownloadUi> {
         self.downloads.values().next()
     }
 
-    /// True when the Workshop already has a chosen game.
     pub fn has_game(&self) -> bool {
         self.game.is_some()
     }
 
-    /// The chosen game and its name, for a refresh.
     pub fn chosen_game(&self) -> Option<(AppId, String)> {
         self.game.map(|id| (id, self.game_name.clone()))
     }
 
-    /// Go back to the list with the games of the library.
+    pub fn items(&self) -> &[WorkshopItem] {
+        &self.items
+    }
+
+    pub fn sort(&self) -> WorkshopSort {
+        self.sort
+    }
+
+    pub fn list_loading(&self) -> bool {
+        self.list_loading
+    }
+
+    pub fn list_error(&self) -> Option<&str> {
+        self.list_error.as_deref()
+    }
+
+    pub fn game(&self) -> Option<AppId> {
+        self.game
+    }
+
+    pub fn is_subscribed(&self, item_id: u64) -> bool {
+        self.subscribed_ids.contains(&item_id)
+    }
+
+    pub fn is_installed(&self, item_id: u64) -> bool {
+        self.installed_entry(item_id).is_some()
+    }
+
+    pub fn has_item_update(&self, item: &WorkshopItem) -> bool {
+        ui::has_update(self, item)
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let updates = self.items.iter().filter(|item| self.has_item_update(item)).count();
+        (self.subscribed_ids.len(), self.installed.len(), updates)
+    }
+
+    pub fn image_path(&self, url: &str) -> Option<&str> {
+        self.images.get(url).map(String::as_str)
+    }
+
+    pub fn image_failed(&self, url: &str) -> bool {
+        self.images_failed.contains(url)
+    }
+
+    pub fn art(&self) -> &art::ArtCache {
+        &self.art
+    }
+
+    pub fn sync_big_picture_images(&mut self) -> Vec<String> {
+        let urls: Vec<String> = self.items.iter().map(|item| item.preview_url.clone()).collect();
+        let needed: HashSet<String> = urls.iter().filter(|url| !url.is_empty()).cloned().collect();
+        self.images_failed.retain(|url| needed.contains(url));
+        while self.images.len() > MAX_WORKSHOP_IMAGES {
+            let Some(url) = self.image_order.iter().find(|url| !needed.contains(*url)).cloned() else {
+                break;
+            };
+            self.image_order.retain(|queued| queued != &url);
+            if let Some(path) = self.images.remove(&url) {
+                self.art.forget(&path);
+            }
+        }
+        let mut out = Vec::new();
+        for url in &urls {
+            self.want_image(url, &mut out);
+        }
+        out
+    }
+
     pub fn open_game_picker(&mut self) {
         self.picking = true;
         self.detail = None;
     }
 
-    /// Open the Workshop of one game from the game list. Loads the first
-    /// browse page, the subscribed items and the installed items of that game.
     pub fn choose_game(&mut self, game: Option<(AppId, String)>) -> Vec<Command> {
         self.picking = false;
         self.ensure_loaded(game)
     }
 
-    /// Open the Workshop of the game selected in the Library. Loads the first
-    /// browse page, the subscribed items and the installed items of that game.
     pub fn ensure_loaded(&mut self, game: Option<(AppId, String)>) -> Vec<Command> {
         let Some((app_id, name)) = game else {
             self.game = None;
             return Vec::new();
         };
         if self.game == Some(app_id) {
-            // Same game: refresh the subscriptions and installed items. A
-            // download or a fresh install may have finished in the meantime.
+
             return vec![
                 Command::WorkshopSubscribed { app_id },
                 Command::WorkshopInstalled { app_id },
@@ -374,8 +424,6 @@ impl State {
         ]
     }
 
-    /// Start a browse page again. A search uses `WorkshopSort::TextSearch`
-    /// with the submitted query; any other sort clears the search.
     fn reload_browse(&mut self, sort: WorkshopSort) -> Option<Command> {
         let app_id = self.game?;
         let query = if sort == WorkshopSort::TextSearch {
@@ -509,7 +557,6 @@ impl State {
         Some(Command::WorkshopPostComment { item_id, text })
     }
 
-    /// Vote up on an item; when the account already voted up, take the vote back.
     pub fn vote(&mut self, item_id: u64, vote_up: bool) -> Option<Command> {
         if self.voting.is_some() {
             return None;
@@ -548,12 +595,10 @@ impl State {
         self.images_failed.clear();
     }
 
-    /// Show another preview image on the item page.
     pub fn select_gallery(&mut self, index: usize) {
         self.gallery = index;
     }
 
-    /// Reload the browse list, the subscriptions and the installed items.
     pub fn refresh(&mut self) -> Vec<Command> {
         let Some(app_id) = self.game else {
             return Vec::new();
@@ -608,7 +653,6 @@ impl State {
         Some(Command::WorkshopSubscribed { app_id })
     }
 
-    /// Ask for the next page of the browse or search list.
     pub fn load_more(&mut self) -> Option<Command> {
         let app_id = self.game?;
         if self.mode != Mode::Browse || self.list_loading || self.list_loading_more || self.next_page < 2 {
@@ -711,7 +755,6 @@ impl State {
         out.push(url.to_string());
     }
 
-    /// Preview image URLs of the data the current view shows.
     fn view_image_urls(&self) -> Vec<String> {
         if let Some(id) = self.detail {
             let Some(item) = self.known.get(&id) else {
@@ -719,7 +762,13 @@ impl State {
             };
             let mut urls = vec![item.preview_url.clone()];
             urls.extend(item.previews.iter().take(MAX_DETAIL_PREVIEWS).cloned());
-            // Previews of the "More like this" cards on the item page.
+
+            for child in &item.children {
+                if let Some(child_item) = self.known.get(child) {
+                    urls.push(child_item.preview_url.clone());
+                }
+            }
+
             urls.extend(self.items.iter().take(8).map(|other| other.preview_url.clone()));
             return urls;
         }
@@ -740,10 +789,9 @@ impl State {
         }
     }
 
-    /// Keep the loaded-image window small and make sure the current view has
-    /// its previews. Returns URLs the app still has to ask the backend for.
     pub fn sync_images(&mut self) -> Vec<String> {
-        let needed: HashSet<String> = self.view_image_urls().into_iter().filter(|url| !url.is_empty()).collect();
+        let urls = self.view_image_urls();
+        let needed: HashSet<String> = urls.iter().filter(|url| !url.is_empty()).map(|url| url.to_string()).collect();
         while self.images.len() > MAX_WORKSHOP_IMAGES {
             let Some(url) = self.image_order.iter().find(|url| !needed.contains(*url)).cloned() else {
                 break;
@@ -754,16 +802,13 @@ impl State {
             }
         }
         let mut out = Vec::new();
-        // A preview that failed once gets a new try when the user moves
-        // around (for example switches between Browse and Subscribed).
-        self.images_failed.retain(|url| self.images_requested.contains(url));
-        for url in self.view_image_urls() {
-            self.want_image(&url, &mut out);
+        self.images_failed.retain(|url| needed.contains(url));
+        for url in &urls {
+            self.want_image(url, &mut out);
         }
         out
     }
 
-    /// Forget every loaded preview (after Settings > Clear cache).
     pub fn reset_image_cache(&mut self) {
         for path in self.images.values() {
             self.art.forget(path);
@@ -774,8 +819,6 @@ impl State {
         self.images_failed.clear();
     }
 
-    /// A Store image download finished; take it when it is a preview this
-    /// screen asked for.
     pub fn on_image(&mut self, url: &str, path: Option<&str>) {
         if !self.images_requested.remove(url) {
             return;
@@ -793,14 +836,25 @@ impl State {
         }
     }
 
-    /// Apply an update from the backend and return the follow-up work.
     pub fn on_event(&mut self, event: WorkshopEvent) -> Applied {
         let mut images = Vec::new();
         let mut snackbar = None;
         let mut details = Vec::new();
         match event {
-            WorkshopEvent::Browse { app_id, page, result } => {
-                if self.game != Some(AppId(app_id)) {
+            WorkshopEvent::Browse {
+                app_id,
+                page,
+                sort,
+                search,
+                result,
+            } => {
+                let expected_sort = if self.submitted_query.is_some() {
+                    WorkshopSort::TextSearch
+                } else {
+                    self.sort
+                };
+                let expected_search = self.submitted_query.clone().unwrap_or_default();
+                if self.game != Some(AppId(app_id)) || sort != expected_sort || search != expected_search {
                     return Applied::default();
                 }
                 if page <= 1 {
@@ -945,7 +999,7 @@ impl State {
                     Some(error) => snackbar = Some(error),
                     None => {
                         if self.game == Some(AppId(app_id)) {
-                            // Subscriptions changed: reload them next time.
+
                             self.subscribed_loaded = false;
                         }
                         snackbar = Some("Subscribed to every item in this collection".to_string());
@@ -1034,7 +1088,7 @@ impl State {
                 bytes_done,
                 bytes_total,
             } => {
-                // Keep progress for every game, also when another game is shown.
+
                 if let Some(download) = self.downloads.get_mut(&app_id) {
                     if download.item_id == item_id {
                         download.preparing = false;
@@ -1136,8 +1190,6 @@ impl State {
     }
 }
 
-// -- view ---------------------------------------------------------------------
-
 pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -> Element<'a, Message> {
     ui::view(state, library, tokens)
 }
@@ -1183,6 +1235,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_browse_answer_for_an_older_sort_is_ignored() {
+        let mut state = State::new();
+        state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
+        assert!(state.choose_sort(WorkshopSort::Recent).is_some());
+        state.on_event(WorkshopEvent::Browse {
+            app_id: 4000,
+            page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
+            result: Ok(page(2, &[1, 2])),
+        });
+        assert!(state.items.is_empty());
+        assert!(state.list_loading);
+        state.on_event(WorkshopEvent::Browse {
+            app_id: 4000,
+            page: 1,
+            sort: WorkshopSort::Recent,
+            search: String::new(),
+            result: Ok(page(1, &[7])),
+        });
+        assert_eq!(state.items.len(), 1);
+        assert!(!state.list_loading);
+    }
+
+    #[test]
     fn browse_pages_append_until_the_total_is_shown() {
         let mut state = State::new();
         state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
@@ -1190,6 +1267,8 @@ mod tests {
         state.on_event(WorkshopEvent::Browse {
             app_id: 4000,
             page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
             result: Ok(page(45, &first)),
         });
         assert_eq!(state.items.len(), 30);
@@ -1200,6 +1279,8 @@ mod tests {
         state.on_event(WorkshopEvent::Browse {
             app_id: 4000,
             page: 2,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
             result: Ok(page(45, &second)),
         });
         assert_eq!(state.items.len(), 45);
@@ -1213,6 +1294,8 @@ mod tests {
         state.on_event(WorkshopEvent::Browse {
             app_id: 4000,
             page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
             result: Ok(page(1, &[7])),
         });
         state.on_event(WorkshopEvent::Subscribed {
@@ -1247,6 +1330,8 @@ mod tests {
         state.on_event(WorkshopEvent::Browse {
             app_id: 4000,
             page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
             result: Ok(page(1, &[7])),
         });
         state.download(7).unwrap();
@@ -1256,7 +1341,7 @@ mod tests {
             bytes_done: 40,
             bytes_total: 100,
         });
-        // Open the Workshop of another game, then come back.
+
         state.ensure_loaded(Some((AppId(5000), "Other Game".to_string())));
         assert!(state.current_download().is_none());
         state.on_event(WorkshopEvent::Progress {
@@ -1293,6 +1378,8 @@ mod tests {
         state.on_event(WorkshopEvent::Browse {
             app_id: 4000,
             page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
             result: Ok(page(1, &[7])),
         });
         let command = state.download(7).unwrap();
@@ -1340,7 +1427,7 @@ mod tests {
     #[test]
     fn the_workshop_starts_with_the_game_list() {
         let mut state = State::new();
-        // No game chosen yet: the view shows the list of games.
+
         assert!(state.game.is_none());
         assert!(state.ensure_loaded(None).is_empty());
         assert!(state.chosen_game().is_none());
@@ -1348,7 +1435,7 @@ mod tests {
         assert_eq!(commands.len(), 3);
         assert!(!state.picking);
         assert_eq!(state.chosen_game(), Some((AppId(620), "Portal 2".to_string())));
-        // Going back to the list keeps the game choice for a refresh.
+
         state.open_game_picker();
         assert!(state.picking);
         assert_eq!(state.chosen_game(), Some((AppId(620), "Portal 2".to_string())));
@@ -1379,7 +1466,7 @@ mod tests {
         let download = state.current_download().expect("download");
         assert!(download.paused);
         assert_eq!(download.bytes_done, 400);
-        // Resume re-uses the same entry and clears the paused flag.
+
         let _ = state.resume_download();
         state.on_event(WorkshopEvent::Preparing {
             app_id: 4000,
@@ -1391,12 +1478,26 @@ mod tests {
     }
 
     #[test]
+    fn a_workshop_download_cannot_be_paused_while_preparing() {
+        let mut state = State::new();
+        state.choose_game(Some((AppId(4000), "Test Game".to_string())));
+        let command = state.download(9);
+        assert!(matches!(command, Some(Command::WorkshopDownload { item_id: 9, .. })));
+        assert!(state.current_download().unwrap().preparing);
+
+        assert!(state.pause_download().is_none());
+        assert!(matches!(state.cancel_download(), Some(Command::WorkshopCancelDownload)));
+    }
+
+    #[test]
     fn refresh_reloads_browse_subscribed_and_installed() {
         let mut state = State::new();
         state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
         state.on_event(WorkshopEvent::Browse {
             app_id: 4000,
             page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
             result: Ok(page(1, &[7])),
         });
         state.on_event(WorkshopEvent::Subscribed {
@@ -1408,7 +1509,7 @@ mod tests {
         assert!(matches!(commands[0], Command::WorkshopBrowse { app_id: AppId(4000), .. }));
         assert!(matches!(commands[1], Command::WorkshopSubscribed { app_id: AppId(4000) }));
         assert!(matches!(commands[2], Command::WorkshopInstalled { app_id: AppId(4000) }));
-        // A second press while those requests run only asks for the installed list again.
+
         let again = state.refresh();
         assert_eq!(again.len(), 1);
         assert!(matches!(again[0], Command::WorkshopInstalled { app_id: AppId(4000) }));
@@ -1425,5 +1526,46 @@ mod tests {
         state.select_gallery(1);
         state.back();
         assert_eq!(state.gallery, 0);
+    }
+
+    #[test]
+    fn a_paused_download_and_pending_previews_drive_the_frame_loop() {
+        let mut state = State::new();
+        state.ensure_loaded(Some((AppId(4000), "Test Game".to_string())));
+        state.on_event(WorkshopEvent::Browse {
+            app_id: 4000,
+            page: 1,
+            sort: WorkshopSort::Trend,
+            search: String::new(),
+            result: Ok(page(0, &[])),
+        });
+        state.on_event(WorkshopEvent::Subscribed {
+            app_id: 4000,
+            result: Ok(page(0, &[])),
+        });
+        state.on_event(WorkshopEvent::Installed {
+            app_id: 4000,
+            items: Vec::new(),
+            error: None,
+        });
+        assert!(!state.is_animating());
+        state.images_requested.insert("https://cdn.example/preview.jpg".to_string());
+        assert!(state.is_animating());
+        state.images_requested.clear();
+        let _ = state.download(9);
+        assert!(state.is_animating());
+        state.on_event(WorkshopEvent::Progress {
+            app_id: 4000,
+            item_id: 9,
+            bytes_done: 10,
+            bytes_total: 100,
+        });
+        state.on_event(WorkshopEvent::DownloadPaused {
+            app_id: 4000,
+            item_id: 9,
+            bytes_done: 10,
+            bytes_total: 100,
+        });
+        assert!(!state.is_animating());
     }
 }

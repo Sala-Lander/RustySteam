@@ -1,9 +1,3 @@
-//! The envelope every CM message uses once the channel is encrypted:
-//! `[emsg|PROTO_MASK (4 bytes LE)] [header_len (4 bytes LE)] [CMsgProtoBufHeader bytes] [body bytes]`.
-//!
-//! This is distinct from the plain 20-byte [`crate::header::MsgHeader`] used
-//! only for the three pre-encryption handshake messages.
-
 use prost::Message;
 use steam_protos::CMsgProtoBufHeader;
 use thiserror::Error;
@@ -24,8 +18,6 @@ pub enum EnvelopeError {
     HeaderDecode(#[from] prost::DecodeError),
 }
 
-/// Encode `body` (already protobuf-serialized) wrapped in `header` and
-/// tagged with `emsg` (without the protobuf flag - this function sets it).
 pub fn encode(emsg: u32, header: &CMsgProtoBufHeader, body: &[u8]) -> Vec<u8> {
     let header_bytes = header.encode_to_vec();
     let kind = emsg | PROTO_MASK;
@@ -38,9 +30,6 @@ pub fn encode(emsg: u32, header: &CMsgProtoBufHeader, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A decoded envelope: the EMsg (protobuf flag stripped), the header, and
-/// the remaining raw body bytes (not yet decoded into a concrete message -
-/// the caller knows, from the EMsg/job id, which type that should be).
 #[derive(Debug)]
 pub struct DecodedEnvelope<'a> {
     pub emsg: u32,
@@ -105,5 +94,39 @@ mod tests {
         packet[0..4].copy_from_slice(&crate::emsg::K_EMSG_CHANNEL_ENCRYPT_REQUEST.to_le_bytes());
         let err = decode(&packet).unwrap_err();
         assert!(matches!(err, EnvelopeError::NotProtobuf { .. }));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn encode_then_decode_gives_the_same_message(
+            emsg in any::<u32>(),
+            job in any::<Option<u64>>(),
+            target in any::<Option<String>>(),
+            body in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let emsg = emsg & !PROTO_MASK;
+            let header = CMsgProtoBufHeader {
+                jobid_source: job,
+                target_job_name: target.clone(),
+                ..Default::default()
+            };
+            let packet = encode(emsg, &header, &body);
+            let decoded = decode(&packet).unwrap();
+            prop_assert_eq!(decoded.emsg, emsg);
+            prop_assert_eq!(decoded.header.jobid_source, job);
+            prop_assert_eq!(decoded.header.target_job_name, target);
+            prop_assert_eq!(decoded.body, body.as_slice());
+        }
+
+        #[test]
+        fn decode_never_panics(packet in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = decode(&packet);
+        }
     }
 }

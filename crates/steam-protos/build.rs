@@ -1,37 +1,12 @@
-//! Build script: compiles Valve's Steam client protobuf schemas into Rust
-//! types at build time.
-//!
-//! The `.proto` files under `proto/steam/` are vendored, unmodified, from the
-//! public `SteamDatabase/Protobufs` repository (public domain / Unlicense,
-//! see `proto/STEAM_PROTOBUFS_LICENSE.txt`). They are Valve's own wire
-//! schemas, extracted from the official Steam client - not reverse-engineered
-//! guesses - which is why we compile them directly rather than hand-writing
-//! equivalents.
-//!
-//! None of these `.proto` files declare a `package`, so (matching the layout
-//! Valve itself uses in the C++ client) every generated message lives in one
-//! flat Rust module. `google.protobuf.*` well-known types referenced by the
-//! `extend` declarations in `steammessages_base.proto` are *not* regenerated:
-//! prost maps them to the `prost-types` crate automatically.
-
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    // `prost-build` shells out to a real `protoc` binary. We rely on one being
-    // available on PATH (or pointed to by the PROTOC env var). CI installs it
-    // (protobuf-compiler on Linux, the protobuf download in appveyor.yml).
-    // Locally, install protoc the same way.
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let proto_root = manifest_dir.join("proto").join("steam");
 
-    // Compile every top-level .proto file in proto/steam/. The nested
-    // proto/steam/google/protobuf/*.proto files are *not* listed here - they
-    // only exist so protoc can resolve the `import "google/protobuf/..."`
-    // statements used by Valve's custom field/message options; prost never
-    // generates Rust code for them (see module doc above).
     let mut proto_files: Vec<PathBuf> = fs::read_dir(&proto_root)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", proto_root.display()))
         .filter_map(|entry| entry.ok())
@@ -51,12 +26,9 @@ fn main() {
 
     let mut config = prost_build::Config::new();
     config
-        // Steam's protobufs are proto2 and carry a lot of binary payloads
-        // (app tickets, depot chunk hashes, encrypted blobs) - `Bytes` avoids
-        // copying those around once we get to the download pipeline.
+
         .bytes(["."])
-        // Emit one `mod.rs` under OUT_DIR that `src/lib.rs` can `include!`,
-        // instead of us having to guess/hardcode generated file names.
+
         .include_file("mod.rs");
 
     config

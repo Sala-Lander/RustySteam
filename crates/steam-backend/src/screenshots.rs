@@ -1,13 +1,9 @@
-//! Local screenshots: the folder where RustySteam saves a screenshot when
-//! you press F12 in a running game, and the screenshots of the official
-//! Steam client (`Steam/userdata/<account>/760/remote/<app>/screenshots`).
-
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::model::Screenshot;
+use crate::model::{AppId, Screenshot};
 
-/// The folder with the user's pictures.
 pub fn pictures_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let profile = profile.trim().trim_end_matches(['\\', '/']);
@@ -24,8 +20,6 @@ pub fn pictures_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// The folder where RustySteam keeps the screenshots of one game:
-/// `Pictures\RustySteam\<app id>`.
 pub fn rustysteam_dir(app_id: u32) -> PathBuf {
     pictures_dir().join("RustySteam").join(app_id.to_string())
 }
@@ -68,9 +62,6 @@ fn scan_dir(dir: &Path, source: &str, out: &mut Vec<Screenshot>) {
     }
 }
 
-/// All local screenshots of one game, newest first. Includes the folder of
-/// RustySteam and the screenshot folders of the official Steam client for
-/// this account.
 pub fn list_screenshots(app_id: u32, account_id: u32) -> Vec<Screenshot> {
     let mut items: Vec<Screenshot> = Vec::new();
     scan_dir(&rustysteam_dir(app_id), "RustySteam", &mut items);
@@ -88,6 +79,56 @@ pub fn list_screenshots(app_id: u32, account_id: u32) -> Vec<Screenshot> {
     }
     items.sort_by(|a, b| b.taken_unix.cmp(&a.taken_unix).then_with(|| a.file_name.cmp(&b.file_name)));
     items
+}
+
+fn numeric_folder_id(path: &Path) -> Option<u32> {
+    if !path.is_dir() {
+        return None;
+    }
+    path.file_name()?.to_str()?.parse::<u32>().ok()
+}
+
+pub fn list_overview(known: &HashSet<u32>, account_id: u32) -> Vec<(AppId, Vec<Screenshot>)> {
+    let mut ids: HashSet<u32> = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(pictures_dir().join("RustySteam")) {
+        for entry in entries.flatten() {
+            if let Some(id) = numeric_folder_id(&entry.path()) {
+                if known.contains(&id) {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    if account_id != 0 {
+        for root in crate::installed::steam_roots() {
+            let remote = root.join("userdata").join(account_id.to_string()).join("760").join("remote");
+            let Ok(entries) = std::fs::read_dir(&remote) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(id) = numeric_folder_id(&path) else {
+                    continue;
+                };
+                if known.contains(&id) && path.join("screenshots").is_dir() {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    let mut found: Vec<(AppId, Vec<Screenshot>)> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let items = list_screenshots(id, account_id);
+            if items.is_empty() {
+                None
+            } else {
+                Some((AppId(id), items))
+            }
+        })
+        .collect();
+    found.sort_by_key(|(id, _)| id.0);
+    found
 }
 
 #[cfg(test)]

@@ -1,6 +1,3 @@
-//! Shared Store types that cross the backend/UI bridge.
-
-/// A price as the Steam Store reports it. Amounts are in cents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorePrice {
     pub currency: String,
@@ -17,7 +14,6 @@ impl StorePrice {
     }
 }
 
-/// Which platforms a game supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StorePlatforms {
     pub windows: bool,
@@ -25,7 +21,6 @@ pub struct StorePlatforms {
     pub linux: bool,
 }
 
-/// A game as it appears on a Store card (search, featured, wishlist).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreListing {
     pub app_id: u32,
@@ -40,24 +35,20 @@ impl StoreListing {
     }
 }
 
-/// One screenshot of a game page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreScreenshot {
     pub thumbnail: String,
     pub full: String,
 }
 
-/// One trailer of a game page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreMovie {
     pub name: String,
     pub thumbnail: String,
-    /// A video file the browser can play (mp4 or webm). Empty when Steam
-    /// only gives a stream link; the app then opens the Store page.
+
     pub video_url: String,
 }
 
-/// The full native game page data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreGameDetails {
     pub app_id: u32,
@@ -68,10 +59,10 @@ pub struct StoreGameDetails {
     pub developers: Vec<String>,
     pub publishers: Vec<String>,
     pub header_image: String,
-    /// Large background image for the top of the game page.
+
     pub hero_image: String,
     pub screenshots: Vec<StoreScreenshot>,
-    /// Trailers, in Steam's order (the first one is shown first).
+
     pub movies: Vec<StoreMovie>,
     pub platforms: StorePlatforms,
     pub requirements_minimum: String,
@@ -98,17 +89,15 @@ impl StoreGameDetails {
     }
 }
 
-/// Result of one page of a Store search or browse list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreSearch {
-    /// Total number of results Steam reports for the search.
+
     pub total: u32,
     pub items: Vec<StoreListing>,
-    /// Start index of the next page. Equal to `total` when there is no next page.
+
     pub next_start: usize,
 }
 
-/// Browse the Store by genre, tag or category instead of a search term.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreBrowseBy {
     Genre(String),
@@ -129,7 +118,6 @@ impl StoreBrowseBy {
         StoreBrowseBy::Category { id, name: name.to_string() }
     }
 
-    /// Text shown on the heading and on the browse chip.
     pub fn label(&self) -> String {
         match self {
             StoreBrowseBy::Genre(name) | StoreBrowseBy::Tag { name, .. } | StoreBrowseBy::Category { name, .. } => {
@@ -138,7 +126,6 @@ impl StoreBrowseBy {
         }
     }
 
-    /// The Steam `search/results` query parameter for this choice.
     pub fn query_param(&self) -> (&'static str, String) {
         match self {
             StoreBrowseBy::Genre(name) => ("genre", name.clone()),
@@ -148,7 +135,6 @@ impl StoreBrowseBy {
     }
 }
 
-/// Store genres offered on the browse panel (Steam's `genre` names).
 pub const STORE_GENRES: &[&str] = &[
     "Action",
     "Adventure",
@@ -164,7 +150,6 @@ pub const STORE_GENRES: &[&str] = &[
     "Free to Play",
 ];
 
-/// Popular Store tags (Steam tag ids).
 pub const STORE_TAGS: &[(u32, &str)] = &[
     (492, "Indie"),
     (19, "Action"),
@@ -184,7 +169,6 @@ pub const STORE_TAGS: &[(u32, &str)] = &[
     (3839, "First-Person"),
 ];
 
-/// Feature categories offered on the browse panel (Steam `category2` ids).
 pub const STORE_CATEGORIES: &[(u32, &str)] = &[
     (2, "Single-player"),
     (1, "Multi-player"),
@@ -193,7 +177,6 @@ pub const STORE_CATEGORIES: &[(u32, &str)] = &[
     (22, "Steam Achievements"),
 ];
 
-/// One Steam Community guide of a game.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreGuide {
     pub title: String,
@@ -202,7 +185,6 @@ pub struct StoreGuide {
     pub image_url: String,
 }
 
-/// The featured categories of the Store home page.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreFeatured {
     pub specials: Vec<StoreListing>,
@@ -217,7 +199,6 @@ impl StoreFeatured {
     }
 }
 
-/// One news or patch-notes post.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreNewsItem {
     pub title: String,
@@ -227,7 +208,6 @@ pub struct StoreNewsItem {
     pub contents: String,
 }
 
-/// Overall review score of a game.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreReviewSummary {
     pub score_desc: String,
@@ -238,7 +218,7 @@ pub struct StoreReviewSummary {
 }
 
 impl StoreReviewSummary {
-    /// Share of positive reviews as a whole percentage (0..=100).
+
     pub fn positive_percent(&self) -> u32 {
         let total = self.total_positive.saturating_add(self.total_negative);
         if total == 0 {
@@ -248,7 +228,6 @@ impl StoreReviewSummary {
     }
 }
 
-/// One user review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreReview {
     pub recommended: bool,
@@ -259,14 +238,12 @@ pub struct StoreReview {
     pub votes_down: u32,
 }
 
-/// Review score plus the top reviews of a game.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreReviews {
     pub summary: Option<StoreReviewSummary>,
     pub reviews: Vec<StoreReview>,
 }
 
-/// The wishlist of the signed-in account.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreWishlist {
     pub app_ids: Vec<u32>,
@@ -274,7 +251,6 @@ pub struct StoreWishlist {
     pub error: Option<String>,
 }
 
-/// News from the backend about Store work.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StoreEvent {
     Featured(Result<StoreFeatured, String>),
@@ -285,7 +261,7 @@ pub enum StoreEvent {
     },
     Details {
         app_id: u32,
-        // Boxed: the details are much larger than the other events.
+
         result: Box<Result<StoreGameDetails, String>>,
     },
     News {
@@ -296,18 +272,18 @@ pub enum StoreEvent {
         app_id: u32,
         result: Result<StoreReviews, String>,
     },
-    /// One page of a browse list (genre, tag or category).
+
     Browse {
         filter: StoreBrowseBy,
         start: usize,
         result: Result<StoreSearch, String>,
     },
-    /// Games Steam recommends to players of this game ("More like this").
+
     MoreLike {
         app_id: u32,
         result: Result<Vec<StoreListing>, String>,
     },
-    /// Steam Community guides of a game.
+
     Guides {
         app_id: u32,
         result: Result<Vec<StoreGuide>, String>,
@@ -316,7 +292,7 @@ pub enum StoreEvent {
         url: String,
         path: Option<String>,
     },
-    /// Store cards for more wishlist games.
+
     Listings {
         result: Result<Vec<StoreListing>, String>,
     },

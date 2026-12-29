@@ -1,11 +1,3 @@
-//! The custom, OS-chrome-free title bar (`decorations = false`).
-//!
-//! Only draws the bar and reports intent ([`Message`]); `app.rs` owns the
-//! window id and turns each message into the matching `iced::window` task.
-//! Window buttons are animated ([`AnimatedButton`]): a soft state-layer
-//! tint fades in on hover (fast effects spring) and the close button blends
-//! to Windows red.
-
 use iced::widget::{container, mouse_area, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
@@ -67,7 +59,6 @@ pub fn title_bar<'a>(subtitle: Option<&str>, maximized: bool, tokens: Tokens) ->
         _ => brand.into(),
     };
 
-    // The empty middle strip drags the window.
     let drag_region = mouse_area(
         container(theme::space(Length::Fill, Length::Fill))
             .width(Length::Fill)

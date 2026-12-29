@@ -1,14 +1,5 @@
-//! The basic (non-"extended") 20-byte message header Steam uses for every CM
-//! packet before a job system / routing is in play - which is exactly the
-//! case for the three channel-encryption messages this crate handles.
-//! Regular protobuf client messages use a different, longer header; that's
-//! out of scope here and lands with the auth/session phase that builds on
-//! top of this crate.
-
 pub const HEADER_LEN: usize = 20;
 
-/// No job is associated with a channel-encryption message, so both job ids
-/// are always this sentinel.
 pub const NO_JOB_ID: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

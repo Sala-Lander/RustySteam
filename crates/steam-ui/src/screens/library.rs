@@ -1,11 +1,5 @@
-//! Library screen: filterable list on the left, rich detail panel on the
-//! right. The games themselves live in `steam-backend`; this screen keeps
-//! only what the view needs (search text, filter, selection, the detail
-//! fade clock) and shows the latest snapshot the backend sent. The
-//! Downloads screen and the detail panel read from this same state.
-
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use iced::widget::{column, container, grid, image, mouse_area, responsive, row, scrollable, stack, text, text_input};
@@ -32,7 +26,6 @@ pub enum Filter {
     NotInstalled,
 }
 
-/// How the filtered game list is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
     Name,
@@ -92,34 +85,31 @@ pub enum Message {
     SearchCleared,
     ResetFilters,
     FilterChanged(Filter),
-    /// The sort order of the list changed.
+
     SortChanged(Sort),
-    /// The filter menu button was clicked.
+
     ToggleFilterPanel,
-    /// The sort menu button was clicked.
+
     ToggleSortPanel,
     GameSelected(AppId),
     PrimaryAction(AppId),
     PauseToggled(AppId),
     CancelRequested(AppId),
     PropertiesRequested(AppId),
-    /// Start the game through the official Steam client.
+
     LaunchViaSteam(AppId),
-    /// Open the Steam Workshop of this game.
+
     OpenWorkshop(AppId),
-    /// An action in the "most recent achievements" block.
+
     Achievements(achievements::Message),
-    /// Wheel / trackpad scroll of the game list (positive scrolls down).
+
     ListScrolled(f32),
     ListBarPressed,
     ListBarReleased,
-    /// Cursor moved over the list scrollbar (y is relative to the list top).
+
     ListBarDragged(f32),
 }
 
-/// Fixed row geometry of the library list. The list is drawn as a window of
-/// visible rows (no renderer translation), so cover images stay clipped to the
-/// list area on every renderer.
 const ROW_H: f32 = 74.0;
 const ROW_GAP: f32 = 2.0;
 const LIST_BOTTOM: f32 = 6.0;
@@ -133,7 +123,6 @@ fn list_content_height(count: usize) -> f32 {
     }
 }
 
-/// Returns (max offset, thumb height, drag span) for the list scrollbar.
 fn list_bar_geometry(count: usize, view_h: f32) -> (f32, f32, f32) {
     let total = list_content_height(count);
     let max = (total - view_h).max(0.0);
@@ -150,20 +139,19 @@ fn scroll_delta(delta: mouse::ScrollDelta) -> f32 {
     }
 }
 
-/// Sentinel for "no detail state seen yet": the library starts empty until
-/// the backend sends its first snapshot.
 const NO_KIND: u8 = u8::MAX;
 
 pub struct State {
     games: Vec<Game>,
+    lower_names: HashMap<AppId, String>,
     selected: AppId,
     search: String,
     filter: Filter,
     sort: Sort,
-    /// Filter / sort menus under their buttons are open.
+
     filter_open: bool,
     sort_open: bool,
-    /// Queued downloads in the order the backend starts them.
+
     queue: Vec<AppId>,
     completed: Vec<CompletedItem>,
     install_dir: String,
@@ -171,23 +159,21 @@ pub struct State {
     disk_total_bytes: u64,
     disk_used_bytes: u64,
     disk_label: String,
-    /// Wave clock frozen while a download is paused.
+
     frozen_secs: f32,
-    /// When the right-hand detail pane last changed game or state; drives
-    /// its fade-in.
+
     detail_started: Instant,
     last_detail_kind: u8,
-    /// Cached image handles for the cover/hero files the backend downloaded.
+
     art: art::ArtCache,
-    /// Installed games whose folder ships the Steam client library; the
-    /// detail pane offers "Launch via Steam" for them.
+
     steamworks: HashSet<AppId>,
-    /// Own installed games that have a newer build on Steam.
+
     updates: HashSet<AppId>,
-    /// Top row offset of the library list and whether the scrollbar is held.
+
     list_offset: f32,
     list_drag: bool,
-    /// Height of the list viewport, filled in by the view.
+
     list_view_h: Cell<f32>,
 }
 
@@ -195,6 +181,7 @@ impl State {
     pub fn new() -> Self {
         Self {
             games: Vec::new(),
+            lower_names: HashMap::new(),
             selected: AppId(0),
             search: String::new(),
             filter: Filter::All,
@@ -211,7 +198,7 @@ impl State {
             frozen_secs: 0.0,
             detail_started: Instant::now(),
             last_detail_kind: NO_KIND,
-            art: art::ArtCache::new(),
+            art: art::ArtCache::with_limit(96),
             steamworks: HashSet::new(),
             updates: HashSet::new(),
             list_offset: 0.0,
@@ -224,11 +211,40 @@ impl State {
         &self.art
     }
 
+    pub fn clear_art_cache(&self) {
+        self.art.clear();
+    }
+
+    pub fn art_targets(&self) -> Vec<AppId> {
+        const BUFFER_ROWS: usize = 4;
+        const MAX_TARGETS: usize = 28;
+        let filtered = self.filtered();
+        let mut ids: Vec<AppId> = Vec::new();
+        if let Some(game) = self.selected() {
+            if game.cover_path.is_none() || game.hero_path.is_none() {
+                ids.push(game.app_id);
+            }
+        }
+        let pitch = ROW_H + ROW_GAP;
+        let view_h = if self.list_view_h.get() > 1.0 { self.list_view_h.get() } else { 900.0 };
+        let offset = self.list_offset.max(0.0);
+        let first = ((offset / pitch).floor() as usize).saturating_sub(BUFFER_ROWS);
+        let rows = ((view_h / pitch).ceil() as usize) + BUFFER_ROWS * 2 + 2;
+        for game in filtered.iter().skip(first).take(rows) {
+            if ids.len() >= MAX_TARGETS {
+                break;
+            }
+            if (game.cover_path.is_none() || game.hero_path.is_none()) && !ids.contains(&game.app_id) {
+                ids.push(game.app_id);
+            }
+        }
+        ids
+    }
+
     pub fn games(&self) -> &[Game] {
         &self.games
     }
 
-    /// Every game in the library (used by pickers on other screens).
     pub fn all_games(&self) -> &[Game] {
         &self.games
     }
@@ -261,16 +277,12 @@ impl State {
         self.game(self.selected)
     }
 
-    /// Take the library exactly as the backend just sent it: games,
-    /// completed downloads and the install folder. Picks the first game
-    /// when the current selection is gone (the very first snapshot), freezes
-    /// the wave clock when a download becomes paused, and restarts the
-    /// detail fade when the selected game moves to another state.
     pub fn apply_snapshot(&mut self, snapshot: LibrarySnapshot) {
         let now = Instant::now();
         let was_paused = self.paused_any();
+        self.lower_names = snapshot.games.iter().map(|game| (game.app_id, game.name.to_lowercase())).collect();
         self.games = snapshot.games;
-        // Drop Steam-library flags of games that are no longer installed.
+
         let installed: HashSet<AppId> = self
             .games
             .iter()
@@ -278,8 +290,20 @@ impl State {
             .map(|game| game.app_id)
             .collect();
         self.steamworks.retain(|id| installed.contains(id));
+
+        let has_update_mark: HashSet<AppId> = self
+            .games
+            .iter()
+            .filter(|game| {
+                matches!(
+                    game.status,
+                    InstallStatus::Installed { .. } | InstallStatus::Updating { .. } | InstallStatus::Paused { .. }
+                )
+            })
+            .map(|game| game.app_id)
+            .collect();
         self.updates = snapshot.updates.into_iter().collect();
-        self.updates.retain(|id| installed.contains(id));
+        self.updates.retain(|id| has_update_mark.contains(id));
         self.queue = snapshot.queue;
         self.completed = snapshot.completed;
         self.install_dir = snapshot.install_dir;
@@ -300,8 +324,22 @@ impl State {
         self.sync_detail_kind(now);
     }
 
-    /// True while something on this screen moves on its own: a download is
-    /// running, a launch is starting, or the detail pane is fading in.
+    pub fn apply_progress(&mut self, app_id: AppId, bytes_done: u64, bytes_total: u64, bytes_per_sec: u64) {
+        let Some(game) = self.games.iter_mut().find(|game| game.app_id == app_id) else {
+            return;
+        };
+        match &mut game.status {
+            InstallStatus::Installing { progress: shown }
+            | InstallStatus::Updating { progress: shown }
+            | InstallStatus::Verifying { progress: shown } => {
+                shown.bytes_total = bytes_total;
+                shown.bytes_done = bytes_done;
+                shown.bytes_per_sec = bytes_per_sec;
+            }
+            _ => {}
+        }
+    }
+
     pub fn is_animating(&self, now: Instant) -> bool {
         self.games.iter().any(|g| {
             matches!(
@@ -318,19 +356,14 @@ impl State {
         self.games.iter().any(|g| matches!(g.status, InstallStatus::Paused { .. }))
     }
 
-    /// The game currently downloading (running or paused), if any.
     pub fn active_download(&self) -> Option<&Game> {
         self.games.iter().find(|g| g.status.is_downloading())
     }
 
-    /// The game whose files are being checked right now, if any.
     pub fn verifying(&self) -> Option<&Game> {
         self.games.iter().find(|g| g.status.is_verifying())
     }
 
-    /// True while work keeps going in the background: a download, a file
-    /// check, or a running game (its saves upload after it stops). Closing
-    /// the window then hides to the tray instead of quitting.
     pub fn has_background_work(&self) -> bool {
         self.games.iter().any(|g| {
             matches!(
@@ -351,7 +384,7 @@ impl State {
             .filter_map(|id| self.game(*id))
             .filter(|game| game.status == InstallStatus::Queued)
             .collect();
-        // Games queued before the backend sent their queue position go last.
+
         for game in self.games.iter().filter(|game| game.status == InstallStatus::Queued) {
             if !ordered.iter().any(|found| found.app_id == game.app_id) {
                 ordered.push(game);
@@ -387,8 +420,6 @@ impl State {
         self.game(id).map(|g| g.status == InstallStatus::Launching).unwrap_or(false)
     }
 
-    /// Remember whether an installed game uses the official Steam client
-    /// (the backend checked its folder for the Steam library file).
     pub fn set_steamworks(&mut self, app_id: AppId, yes: bool) {
         if yes {
             self.steamworks.insert(app_id);
@@ -401,7 +432,6 @@ impl State {
         self.steamworks.clear();
     }
 
-    /// True when Steam has a newer build of this installed game.
     pub fn has_update(&self, id: AppId) -> bool {
         self.updates.contains(&id)
     }
@@ -469,9 +499,6 @@ impl State {
         }
     }
 
-    /// Starts the detail fade again when the selected game switches between
-    /// coarse states (not installed / downloading / installed / launching /
-    /// running / failed); pause and resume keep the same state.
     fn sync_detail_kind(&mut self, now: Instant) {
         let Some(kind) = self.game(self.selected).map(|g| status_kind(&g.status)) else {
             return;
@@ -484,44 +511,45 @@ impl State {
 
     fn filtered(&self) -> Vec<&Game> {
         let query = self.search.trim().to_lowercase();
-        let mut list: Vec<&Game> = self
+        let mut list: Vec<(&Game, &str)> = self
             .games
             .iter()
-            .filter(|game| {
-                if !query.is_empty() && !game.name.to_lowercase().contains(&query) {
-                    return false;
+            .filter_map(|game| {
+                let lower = self
+                    .lower_names
+                    .get(&game.app_id)
+                    .map(String::as_str)
+                    .unwrap_or(game.name.as_str());
+                if !query.is_empty() && !lower.contains(&query) {
+                    return None;
                 }
-                self.filter.matches(game)
+                if !self.filter.matches(game) {
+                    return None;
+                }
+                Some((game, lower))
             })
             .collect();
-        let by_name = |a: &Game, b: &Game| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then(a.app_id.0.cmp(&b.app_id.0))
-        };
+        let by_name = |a: &(&Game, &str), b: &(&Game, &str)| a.1.cmp(b.1).then(a.0.app_id.0.cmp(&b.0.app_id.0));
         match self.sort {
-            Sort::Name => list.sort_by(|a, b| by_name(a, b)),
+            Sort::Name => list.sort_by(by_name),
             Sort::LastPlayed => list.sort_by(|a, b| {
-                b.last_played_unix
-                    .cmp(&a.last_played_unix)
+                b.0.last_played_unix
+                    .cmp(&a.0.last_played_unix)
                     .then_with(|| by_name(a, b))
             }),
             Sort::Playtime => list.sort_by(|a, b| {
-                b.playtime_minutes
-                    .cmp(&a.playtime_minutes)
+                b.0.playtime_minutes
+                    .cmp(&a.0.playtime_minutes)
                     .then_with(|| by_name(a, b))
             }),
             Sort::Installed => list.sort_by(|a, b| {
-                b.installed_unix
-                    .cmp(&a.installed_unix)
+                b.0.installed_unix
+                    .cmp(&a.0.installed_unix)
                     .then_with(|| by_name(a, b))
             }),
         }
-        list
+        list.into_iter().map(|(game, _)| game).collect()
     }
-
-    // -- view -------------------------------------------------------------
 
     pub fn view<'a>(
         &'a self,
@@ -555,7 +583,6 @@ impl State {
         ]
         .spacing(3);
 
-        // Search pill: text input with overlaid search icon and clear button.
         let input = text_input("Search library", &self.search)
             .on_input(Message::SearchChanged)
             .padding(theme::padding4(14.0, 40.0, 14.0, 42.0))
@@ -588,15 +615,12 @@ impl State {
         }
         let search = stack(search_layers).width(Length::Fill);
 
-        // Filter chips live in a menu under a compact "Filter" button so
-        // they do not take a lot of room above the list.
         let filter_chips: Vec<Element<'_, Message>> = Filter::ALL
             .iter()
             .map(|filter| {
                 let selected = self.filter == *filter;
                 let label_color = if selected { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
-                // The check always exists in the tree so it really pops in
-                // (via the spatial spring) when the chip becomes selected.
+
                 let check: Element<'_, Message> =
                     Pop::new(icon(icons::CHECK, 14.0, move |_t| label_color), selected).into();
                 let slot = container(check)
@@ -623,8 +647,6 @@ impl State {
             .padding(theme::padding4(8.0, 8.0, 8.0, 8.0))
             .style(theme::surface::low);
 
-        // Sort chips: the order of the list (name, last played, playtime,
-        // installed date), also in a menu under a compact button.
         let sort_chips: Vec<Element<'_, Message>> = Sort::ALL
             .iter()
             .map(|sort| {
@@ -694,11 +716,7 @@ impl State {
             .clip(true)
             .into()
         } else {
-            // Draw every row that touches the viewport, clipped to the
-            // visible part. The partly scrolled-out top row is shifted up
-            // and clipped, so rows slide away like a normal scroll instead
-            // of popping in or out. No renderer translation is used, so
-            // cover images stay clipped to the list area on every renderer.
+
             responsive(move |size| {
                 let view_h = size.height.max(1.0);
                 self.list_view_h.set(view_h);
@@ -721,8 +739,7 @@ impl State {
                     if visible_h <= 0.01 {
                         continue;
                     }
-                    // Exact gap (or the small space left when a row just
-                    // scrolled completely out of view).
+
                     if visible_top > cursor_y + 0.01 {
                         body.push(theme::space(Length::Fill, Length::Fixed(visible_top - cursor_y)).into());
                     }
@@ -811,8 +828,7 @@ impl State {
         now: Instant,
         ach_state: &'a achievements::State,
     ) -> Element<'a, Message> {
-        // The pane rebuilds with its real width, so the hero art and the
-        // details use all the room on a maximized window.
+
         responsive(move |size| self.detail_pane_sized(tokens, now_secs, now, ach_state, size.width))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -833,7 +849,6 @@ impl State {
             return theme::space(Length::Fill, Length::Fill).into();
         };
 
-        // Hero: cover art, a bottom-heavy scrim, status chip and title.
         let chip_overlay = container(container(status_chip_hero(&game.status, tokens)).padding(16))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -894,7 +909,6 @@ impl State {
             ..container::Style::default()
         });
 
-        // Action row.
         let launching = self.is_launching(game.app_id);
         let primary: Element<'_, Message> = if launching {
             let spinner = Spinner::new(18.0, theme::ON_SURFACE_VARIANT).track_visible(false).thickness(2.2).view();
@@ -939,9 +953,7 @@ impl State {
         .clip_radius(theme::PILL)
         .on_press(Message::PropertiesRequested(game.app_id))
         .style(theme::button_style::tonal(tokens));
-        // Installed games that ship the Steam client library get a second way
-        // to start: through the official Steam client, so online play,
-        // invites, the overlay and anti-cheat work.
+
         let show_steam = matches!(game.status, InstallStatus::Installed { .. })
             && self.steamworks.contains(&game.app_id);
         let workshop_button = AnimatedButton::new(
@@ -972,7 +984,11 @@ impl State {
             .style(theme::button_style::tonal(tokens));
             action_items.push(steam_button.into());
         }
-        let action_row = row(action_items).spacing(10).align_y(Alignment::Center);
+
+        let action_row: Element<'_, Message> = FlowRow::new(action_items, 10.0)
+            .line_spacing(10.0)
+            .width(Length::Fill)
+            .into();
         let actions: Element<'_, Message> = if show_steam {
             column![
                 action_row,
@@ -986,14 +1002,22 @@ impl State {
             action_row.into()
         };
 
-        // Inline download card.
         let dl_block: Option<Element<'_, Message>> = match &game.status {
             InstallStatus::Installing { progress } | InstallStatus::Paused { progress } | InstallStatus::Updating { progress } => {
                 let paused = matches!(game.status, InstallStatus::Paused { .. });
-                let updating = matches!(game.status, InstallStatus::Updating { .. });
+                let updating = matches!(game.status, InstallStatus::Updating { .. })
+                    || (paused && self.has_update(game.app_id));
                 let pct_color = if paused { theme::WARNING } else { tokens.primary() };
                 let header = row![
-                    text(if updating { "Updating" } else { "Downloading" }).size(14).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    text(if paused {
+                        "Paused"
+                    } else if updating {
+                        "Updating"
+                    } else {
+                        "Downloading"
+                    })
+                    .size(14)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
                     theme::space(Length::Fill, Length::Shrink),
                     text(format!("{}%", progress.percent_floor()))
                         .size(15)
@@ -1020,12 +1044,8 @@ impl State {
                 .clip_radius(theme::PILL)
                 .on_press(Message::CancelRequested(game.app_id))
                 .style(theme::button_style::outlined_danger);
-                // An update cannot be paused: it only gets a button to stop it.
-                let buttons: Element<'_, Message> = if updating {
-                    row![cancel_btn].spacing(8).into()
-                } else {
-                    row![pause_btn, cancel_btn].spacing(8).into()
-                };
+
+                let buttons: Element<'_, Message> = row![pause_btn, cancel_btn].spacing(8).into();
                 Some(
                     container(
                         column![
@@ -1145,8 +1165,6 @@ impl State {
             .width(Length::Fill)
             .max_width(1400.0);
 
-        // Fade the right-hand details in whenever another game is picked (or
-        // the game moves to a new state), so the pane never snaps.
         let p = motion::eased(self.detail_started, DETAIL_FADE, Curve::EmphDecel, now).clamp(0.0, 1.0);
         let content = Zoom::new(content).fade(p, theme::SURFACE).clip_pad(48.0);
 

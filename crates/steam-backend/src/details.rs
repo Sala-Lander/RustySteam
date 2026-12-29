@@ -1,7 +1,3 @@
-//! Store details for a game: developer, genre and a short description,
-//! from Steam's public store API (`store.steampowered.com/api/appdetails`),
-//! cached on disk so each game is fetched only once.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::AppId;
 
-/// The extra game info shown on the library and properties screens.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GameDetails {
     pub developer: String,
@@ -27,7 +22,6 @@ fn cache_file(cache_dir: &Path, app_id: AppId) -> std::path::PathBuf {
     cache_dir.join(format!("{}.json", app_id.0))
 }
 
-/// Details from the local cache, if this game was fetched before.
 pub fn cached(cache_dir: &Path, app_id: AppId) -> Option<GameDetails> {
     let bytes = std::fs::read(cache_file(cache_dir, app_id)).ok()?;
     let details: GameDetails = serde_json::from_slice(&bytes).ok()?;
@@ -38,8 +32,6 @@ pub fn cached(cache_dir: &Path, app_id: AppId) -> Option<GameDetails> {
     }
 }
 
-/// Fetch the details from the store API (or the cache) and save them to the
-/// cache. Returns `None` when Steam does not answer or has no data.
 pub async fn fetch(http: &reqwest::Client, cache_dir: &Path, app_id: AppId) -> Option<GameDetails> {
     if let Some(hit) = cached(cache_dir, app_id) {
         return Some(hit);
@@ -59,7 +51,6 @@ pub async fn fetch(http: &reqwest::Client, cache_dir: &Path, app_id: AppId) -> O
     Some(details)
 }
 
-/// Pull developer, genre and short description out of the store API reply.
 pub fn parse_details(app_id: AppId, bytes: &[u8]) -> Option<GameDetails> {
     let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let entry = root.get(app_id.0.to_string())?;

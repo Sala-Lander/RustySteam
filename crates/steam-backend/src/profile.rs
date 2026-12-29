@@ -1,12 +1,4 @@
-//! Friend profiles: the public Steam Community profile (avatar, online
-//! state, status message, member since) and the friend's games with hours
-//! from `Player.GetOwnedGames`.
-//!
-//! The profile page is public XML on steamcommunity.com. Owned games come
-//! from the Steam CM service and only work when the friend shares their game
-//! list. Both parts are best effort: a profile with only an avatar still
-//! shows, with a note that says why the games are missing.
-
+use std::collections::HashMap;
 use std::time::Duration;
 
 use steam_protos::{CPlayerGetOwnedGamesRequest, CPlayerGetOwnedGamesResponse, CPlayerGetPlayerLinkDetailsRequest, CPlayerGetPlayerLinkDetailsResponse};
@@ -16,7 +8,6 @@ use crate::model::{FriendProfile, ProfileGame};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Fields of the Steam Community profile XML we show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileXml {
     pub name: String,
@@ -46,8 +37,6 @@ fn xml_tag(body: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// Read the fields we use from the profile XML. An `<error>` answer gives
-/// an empty profile.
 pub fn parse_profile_xml(body: &str) -> ProfileXml {
     if body.contains("<error>") && !body.contains("<steamID64>") {
         return ProfileXml::default();
@@ -63,9 +52,6 @@ pub fn parse_profile_xml(body: &str) -> ProfileXml {
     }
 }
 
-/// Fold one `GetOwnedGames` answer into the profile: games sorted by
-/// playtime (most played first, top 12 kept), the total playtime and the
-/// number of games. Games without a name are skipped.
 pub fn apply_owned_games(profile: &mut FriendProfile, response: &CPlayerGetOwnedGamesResponse) {
     let mut games: Vec<ProfileGame> = response
         .games
@@ -102,11 +88,36 @@ pub fn apply_owned_games(profile: &mut FriendProfile, response: &CPlayerGetOwned
     profile.games = games;
 }
 
-fn avatar_from_hash(hash: &[u8]) -> String {
+pub(crate) fn avatar_from_hash(hash: &[u8]) -> String {
     if hash.is_empty() {
         return String::new();
     }
-    format!("https://avatars.steamstatic.com/{}_full.jpg", hex::encode(hash))
+    format!("https://avatars.steamstatic.com/{}_medium.jpg", hex::encode(hash))
+}
+
+pub(crate) async fn fetch_avatar_urls(
+    session: &mut LoggedOnSession,
+    ids: &[u64],
+) -> Result<HashMap<u64, String>, SessionError> {
+    let mut found = HashMap::new();
+    for batch in ids.chunks(64) {
+        let request = CPlayerGetPlayerLinkDetailsRequest {
+            steamids: batch.to_vec(),
+        };
+        let response: CPlayerGetPlayerLinkDetailsResponse =
+            tokio::time::timeout(CALL_TIMEOUT, session.call_service_method("Player.GetPlayerLinkDetails#1", &request))
+                .await
+                .map_err(|_| SessionError::Timeout)??;
+        for account in response.accounts {
+            if let Some(public) = account.public_data {
+                let url = avatar_from_hash(public.sha_digest_avatar.as_deref().unwrap_or(&[]));
+                if !url.is_empty() {
+                    found.insert(public.steamid, url);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn session_message(error: &SessionError) -> String {
@@ -120,9 +131,6 @@ fn session_message(error: &SessionError) -> String {
     }
 }
 
-/// Load the profile of one friend: Community XML over HTTP, then the Steam
-/// link details (fallback name and avatar) and the friend's owned games.
-/// Returns the profile and whether the session died.
 pub async fn fetch_profile(session: &mut LoggedOnSession, friend_id: u64) -> (FriendProfile, bool) {
     let mut profile = FriendProfile {
         friend_id,
@@ -131,7 +139,6 @@ pub async fn fetch_profile(session: &mut LoggedOnSession, friend_id: u64) -> (Fr
     let mut dead = false;
     let mut had_error: Option<String> = None;
 
-    // Public profile XML: avatar, online state, status message.
     let url = format!("https://steamcommunity.com/profiles/{friend_id}/?xml=1");
     match steam_store::client().get(&url).send().await {
         Ok(response) if response.status().is_success() => {
@@ -150,7 +157,6 @@ pub async fn fetch_profile(session: &mut LoggedOnSession, friend_id: u64) -> (Fr
         Err(_) => had_error = Some("Could not reach the Steam Community. Check your internet and try again.".to_string()),
     }
 
-    // Steam link details: reliable name, avatar hash and "in game" text.
     let request = CPlayerGetPlayerLinkDetailsRequest { steamids: vec![friend_id] };
     let details = tokio::time::timeout(CALL_TIMEOUT, session.call_service_method("Player.GetPlayerLinkDetails#1", &request)).await;
     match details {
@@ -200,7 +206,6 @@ pub async fn fetch_profile(session: &mut LoggedOnSession, friend_id: u64) -> (Fr
         }
     }
 
-    // Owned games with hours, when the friend shares them.
     let games_request = CPlayerGetOwnedGamesRequest {
         steamid: Some(friend_id),
         include_appinfo: Some(true),
@@ -237,7 +242,7 @@ pub async fn fetch_profile(session: &mut LoggedOnSession, friend_id: u64) -> (Fr
     if profile.name.is_empty() {
         profile.name = format!("Steam user {}", crate::model::account_id_from_steam_id(friend_id));
     }
-    // Only report an error when nothing could be shown at all.
+
     if profile.note.is_empty() && !profile.games.is_empty() {
         profile.error = None;
     } else if profile.name.starts_with("Steam user ") && profile.avatar_url.is_empty() && profile.games.is_empty() {
@@ -249,6 +254,15 @@ pub async fn fetch_profile(session: &mut LoggedOnSession, friend_id: u64) -> (Fr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_hash_becomes_a_steam_avatar_url() {
+        assert_eq!(
+            avatar_from_hash(&[0xab, 0xcd, 0x01]),
+            "https://avatars.steamstatic.com/abcd01_medium.jpg"
+        );
+        assert!(avatar_from_hash(&[]).is_empty());
+    }
 
     #[test]
     fn reads_profile_xml_fields() {

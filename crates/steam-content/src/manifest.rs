@@ -1,12 +1,3 @@
-//! Downloading and parsing depot manifests.
-//!
-//! A manifest is fetched over HTTP from a CDN server as a **zip file with a
-//! single entry**; that entry's bytes are the actual manifest, framed as a
-//! sequence of `[u32 LE magic][i32 LE length][that many bytes of a protobuf
-//! message]` sections, terminated by an end-of-manifest magic with no
-//! length/body after it. Magic values and this framing are confirmed
-//! against SteamKit2's `Types/DepotManifest.cs`.
-
 use std::io::{Cursor, Read};
 
 use prost::Message;
@@ -16,16 +7,12 @@ use thiserror::Error;
 use crate::cdn_directory::manifest_url;
 use steam_protos::CContentServerDirectoryServerInfo;
 
-/// `ContentManifestPayload` - the file/chunk list.
 const MAGIC_PAYLOAD: u32 = 0x71F6_17D0;
-/// `ContentManifestMetadata` - depot id, manifest gid, sizes, whether
-/// filenames are encrypted, etc.
+
 const MAGIC_METADATA: u32 = 0x1F48_12BE;
-/// `ContentManifestSignature` - may be present but empty; the section
-/// itself is never omitted even when there's no signature to carry.
+
 const MAGIC_SIGNATURE: u32 = 0x1B81_B817;
-/// Marks the end of the manifest; critically, unlike the other sections,
-/// nothing (no length, no body) follows this magic.
+
 const MAGIC_END: u32 = 0x32C4_15AB;
 
 #[derive(Debug, Error)]
@@ -52,26 +39,32 @@ pub enum ManifestError {
     FilenameDecrypt(#[from] steam_crypto::SymmetricError),
     #[error("a decrypted filename was not valid UTF-8: {0}")]
     FilenameUtf8(#[from] std::string::FromUtf8Error),
+    #[error("{section} expands past the manifest size limit")]
+    TooLarge { section: &'static str },
     #[error("manifest ended without a terminating end-of-manifest marker")]
     MissingEndMarker,
+    #[error("manifest CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}")]
+    ChecksumMismatch { expected: u32, actual: u32 },
+    #[error("manifest signature is present but did not verify with Steam's public key")]
+    InvalidSignature,
+    #[error("manifest identifies depot {actual_depot:?} and manifest {actual_manifest:?}, but depot {expected_depot} and manifest {expected_manifest} were requested")]
+    WrongManifest {
+        expected_depot: u32,
+        actual_depot: Option<u32>,
+        expected_manifest: u64,
+        actual_manifest: Option<u64>,
+    },
 }
 
-/// A fully parsed depot manifest: file list, metadata, and signature.
-/// Filenames are already decrypted (if the manifest required it) by the
-/// time this is returned.
 #[derive(Debug)]
 pub struct DepotManifest {
     pub payload: ContentManifestPayload,
     pub metadata: ContentManifestMetadata,
     pub signature: ContentManifestSignature,
+
+    pub integrity_warnings: Vec<String>,
 }
 
-/// Download, unzip, and parse a depot manifest from `server`.
-///
-/// `depot_key` is required whenever the manifest turns out to have
-/// `filenames_encrypted` set (which is the common case) - fetch it first
-/// with [`crate::depot_key::get_depot_decryption_key`] if you don't already
-/// have it cached from a previous manifest of the same depot.
 pub async fn download_manifest(
     http: &reqwest::Client,
     server: &CContentServerDirectoryServerInfo,
@@ -92,6 +85,23 @@ pub async fn download_manifest(
     let raw_manifest = unzip_single_entry(&zip_bytes)?;
     let mut manifest = parse_sections(&raw_manifest)?;
 
+    let wrong_depot = manifest
+        .metadata
+        .depot_id
+        .is_some_and(|manifest_depot| manifest_depot != depot_id);
+    let wrong_manifest = manifest
+        .metadata
+        .gid_manifest
+        .is_some_and(|manifest_gid| manifest_gid != manifest_id);
+    if wrong_depot || wrong_manifest {
+        return Err(ManifestError::WrongManifest {
+            expected_depot: depot_id,
+            actual_depot: manifest.metadata.depot_id,
+            expected_manifest: manifest_id,
+            actual_manifest: manifest.metadata.gid_manifest,
+        });
+    }
+
     if manifest.metadata.filenames_encrypted.unwrap_or(false) {
         let key = depot_key.ok_or(ManifestError::MissingDepotKey)?;
         decrypt_filenames(&mut manifest.payload, key)?;
@@ -105,41 +115,54 @@ pub(crate) fn unzip_single_entry(zip_bytes: &[u8]) -> Result<Vec<u8>, ManifestEr
     if archive.is_empty() {
         return Err(ManifestError::EmptyZip);
     }
-    let mut entry = archive.by_index(0)?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut out).map_err(|e| {
-        // read_to_end on a zip entry can fail mid-stream (corrupt/truncated
-        // deflate data); surface it the same way other truncation does.
+    let entry = archive.by_index(0)?;
+    if entry.size() > MAX_UNZIPPED as u64 {
+        return Err(ManifestError::TooLarge { section: "the manifest zip entry" });
+    }
+    let mut out = Vec::with_capacity((entry.size() as usize).min(16 * 1024 * 1024));
+    entry.take(MAX_UNZIPPED as u64 + 1).read_to_end(&mut out).map_err(|e| {
+
         let _ = e;
         ManifestError::Truncated {
             context: "reading the unzipped manifest entry",
         }
     })?;
+    if out.len() > MAX_UNZIPPED {
+        return Err(ManifestError::TooLarge { section: "the manifest zip entry" });
+    }
     Ok(out)
 }
+
+const MAX_UNZIPPED: usize = 512 * 1024 * 1024;
 
 fn parse_sections(data: &[u8]) -> Result<DepotManifest, ManifestError> {
     let mut payload = None;
     let mut metadata = None;
     let mut signature = None;
+    let mut payload_raw: Option<&[u8]> = None;
+    let mut metadata_raw: Option<&[u8]> = None;
+    let mut signature_offset = None;
 
     let mut cursor = 0usize;
     loop {
+        let section_offset = cursor;
         let magic = read_u32_le(data, &mut cursor, "reading a section magic")?;
         if magic == MAGIC_END {
             break;
         }
         let length = read_u32_le(data, &mut cursor, "reading a section length")? as usize;
-        if cursor + length > data.len() {
+        let end = cursor.checked_add(length).filter(|end| *end <= data.len());
+        let Some(end) = end else {
             return Err(ManifestError::Truncated {
                 context: "reading a section body",
             });
-        }
-        let body = &data[cursor..cursor + length];
-        cursor += length;
+        };
+        let body = &data[cursor..end];
+        cursor = end;
 
         match magic {
             MAGIC_PAYLOAD => {
+                payload_raw = Some(body);
                 payload = Some(ContentManifestPayload::decode(body).map_err(|source| {
                     ManifestError::Decode {
                         source,
@@ -148,6 +171,7 @@ fn parse_sections(data: &[u8]) -> Result<DepotManifest, ManifestError> {
                 })?);
             }
             MAGIC_METADATA => {
+                metadata_raw = Some(body);
                 metadata = Some(ContentManifestMetadata::decode(body).map_err(|source| {
                     ManifestError::Decode {
                         source,
@@ -156,6 +180,7 @@ fn parse_sections(data: &[u8]) -> Result<DepotManifest, ManifestError> {
                 })?);
             }
             MAGIC_SIGNATURE => {
+                signature_offset = Some(section_offset);
                 signature = Some(ContentManifestSignature::decode(body).map_err(|source| {
                     ManifestError::Decode {
                         source,
@@ -164,26 +189,96 @@ fn parse_sections(data: &[u8]) -> Result<DepotManifest, ManifestError> {
                 })?);
             }
             _ => {
-                // Unknown section from a future manifest format revision -
-                // we've already consumed its length-prefixed body above,
-                // so just skip it and keep looking for sections we do know
-                // (and, eventually, the end marker).
+
             }
         }
     }
 
-    // The signature section is documented as always present (even if
-    // empty), unlike payload/metadata which we still require explicitly -
-    // but we don't hard-fail just because a future/odd manifest omits it.
+    let payload = payload.ok_or(ManifestError::Truncated {
+        context: "manifest had no ContentManifestPayload section",
+    })?;
+    let metadata = metadata.ok_or(ManifestError::Truncated {
+        context: "manifest had no ContentManifestMetadata section",
+    })?;
+    let signature = signature.unwrap_or_default();
+
+    if let Some(expected) = manifest_crc(&metadata) {
+        if let Some(raw) = payload_raw {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&(raw.len() as u32).to_le_bytes());
+            hasher.update(raw);
+            let actual = hasher.finalize();
+            if actual != expected {
+                return Err(ManifestError::ChecksumMismatch { expected, actual });
+            }
+        }
+    }
+
+    let mut integrity_warnings = Vec::new();
+    let signature_bytes = signature.signature.as_deref().unwrap_or(&[]);
+    if signature_bytes.is_empty() {
+        let warning = "the manifest has no signature; integrity relies on HTTPS, the manifest CRC-32 and the chunk SHA-1 checks".to_string();
+        tracing::warn!(
+            depot_id = ?metadata.depot_id,
+            manifest_id = ?metadata.gid_manifest,
+            "{warning}"
+        );
+        integrity_warnings.push(warning);
+    } else if !signature_matches(data, payload_raw, metadata_raw, signature_offset, signature_bytes) {
+        return Err(ManifestError::InvalidSignature);
+    }
+
     Ok(DepotManifest {
-        payload: payload.ok_or(ManifestError::Truncated {
-            context: "manifest had no ContentManifestPayload section",
-        })?,
-        metadata: metadata.ok_or(ManifestError::Truncated {
-            context: "manifest had no ContentManifestMetadata section",
-        })?,
-        signature: signature.unwrap_or_default(),
+        payload,
+        metadata,
+        signature,
+        integrity_warnings,
     })
+}
+
+fn manifest_crc(metadata: &ContentManifestMetadata) -> Option<u32> {
+    let crc = if metadata.filenames_encrypted.unwrap_or(false) {
+        metadata.crc_encrypted
+    } else {
+        metadata.crc_clear
+    };
+    crc.filter(|value| *value != 0)
+}
+
+fn signature_matches(
+    data: &[u8],
+    payload_raw: Option<&[u8]>,
+    metadata_raw: Option<&[u8]>,
+    signature_offset: Option<usize>,
+    signature: &[u8],
+) -> bool {
+    let mut candidates: Vec<Vec<u8>> = Vec::new();
+    if let Some(payload) = payload_raw {
+        candidates.push(payload.to_vec());
+        let mut framed = Vec::with_capacity(4 + payload.len());
+        framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        framed.extend_from_slice(payload);
+        candidates.push(framed);
+    }
+    if let Some(metadata) = metadata_raw {
+        candidates.push(metadata.to_vec());
+    }
+    if let (Some(payload), Some(metadata)) = (payload_raw, metadata_raw) {
+        let mut payload_then_metadata = Vec::with_capacity(payload.len() + metadata.len());
+        payload_then_metadata.extend_from_slice(payload);
+        payload_then_metadata.extend_from_slice(metadata);
+        candidates.push(payload_then_metadata);
+        let mut metadata_then_payload = Vec::with_capacity(payload.len() + metadata.len());
+        metadata_then_payload.extend_from_slice(metadata);
+        metadata_then_payload.extend_from_slice(payload);
+        candidates.push(metadata_then_payload);
+    }
+    if let Some(offset) = signature_offset {
+        candidates.push(data[..offset].to_vec());
+    }
+    candidates
+        .iter()
+        .any(|candidate| steam_crypto::verify_signature(candidate, signature))
 }
 
 fn read_u32_le(data: &[u8], cursor: &mut usize, context: &'static str) -> Result<u32, ManifestError> {
@@ -206,7 +301,7 @@ fn decrypt_filenames(
         if let Some(filename) = mapping.filename.take() {
             mapping.filename = Some(decrypt_encrypted_name(&filename, depot_key)?);
         }
-        // Symlink targets are encrypted the same way as the filenames.
+
         if let Some(linktarget) = mapping.linktarget.take() {
             mapping.linktarget = Some(if linktarget.is_empty() {
                 linktarget
@@ -218,12 +313,6 @@ fn decrypt_filenames(
     Ok(())
 }
 
-/// Decrypt one base64-encoded, encrypted manifest string (filename or
-/// linktarget): Steam wraps the base64 text with newlines (seen live at 72
-/// characters), which strict base64 decoding rejects, so all whitespace is
-/// dropped first. The bytes are then the same ECB-encrypted-IV + CBC-PKCS7
-/// scheme `steam_crypto::decrypt` uses everywhere else, with a trailing NUL
-/// terminator after the UTF-8 name.
 fn decrypt_encrypted_name(
     name: &str,
     depot_key: &[u8; steam_crypto::symmetric::KEY_LEN],
@@ -269,18 +358,86 @@ mod tests {
 
         let manifest = parse_sections(&data).unwrap();
         assert_eq!(manifest.metadata.depot_id, Some(42));
+        assert!(!manifest.integrity_warnings.is_empty());
+        assert!(manifest.integrity_warnings[0].contains("no signature"));
+    }
+
+    #[test]
+    fn invalid_non_empty_signature_is_rejected() {
+        let payload = ContentManifestPayload::default();
+        let metadata = ContentManifestMetadata::default();
+        let signature = ContentManifestSignature {
+            signature: Some(vec![0xAB; 128].into()),
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        data.extend(section(MAGIC_PAYLOAD, &payload.encode_to_vec()));
+        data.extend(section(MAGIC_METADATA, &metadata.encode_to_vec()));
+        data.extend(section(MAGIC_SIGNATURE, &signature.encode_to_vec()));
+        data.extend(MAGIC_END.to_le_bytes());
+
+        let err = parse_sections(&data).unwrap_err();
+        assert!(matches!(err, ManifestError::InvalidSignature), "{err}");
+    }
+
+    #[test]
+    fn payload_crc_is_checked_when_present() {
+        let payload = ContentManifestPayload::default();
+        let payload_raw = payload.encode_to_vec();
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&(payload_raw.len() as u32).to_le_bytes());
+        hasher.update(&payload_raw);
+        let crc = hasher.finalize();
+
+        let metadata = ContentManifestMetadata {
+            crc_clear: Some(crc),
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        data.extend(section(MAGIC_PAYLOAD, &payload_raw));
+        data.extend(section(MAGIC_METADATA, &metadata.encode_to_vec()));
+        data.extend(section(MAGIC_SIGNATURE, &ContentManifestSignature::default().encode_to_vec()));
+        data.extend(MAGIC_END.to_le_bytes());
+        assert!(parse_sections(&data).is_ok());
+
+        let bad = ContentManifestMetadata {
+            crc_clear: Some(crc.wrapping_add(1)),
+            ..Default::default()
+        };
+        let mut bad_data = Vec::new();
+        bad_data.extend(section(MAGIC_PAYLOAD, &payload_raw));
+        bad_data.extend(section(MAGIC_METADATA, &bad.encode_to_vec()));
+        bad_data.extend(section(MAGIC_SIGNATURE, &ContentManifestSignature::default().encode_to_vec()));
+        bad_data.extend(MAGIC_END.to_le_bytes());
+        let err = parse_sections(&bad_data).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::ChecksumMismatch { expected, actual } if expected == crc.wrapping_add(1) && actual == crc),
+            "{err}"
+        );
+
+        let encrypted = ContentManifestMetadata {
+            filenames_encrypted: Some(true),
+            crc_encrypted: Some(crc),
+            crc_clear: Some(crc.wrapping_add(1)),
+            ..Default::default()
+        };
+        let mut encrypted_data = Vec::new();
+        encrypted_data.extend(section(MAGIC_PAYLOAD, &payload_raw));
+        encrypted_data.extend(section(MAGIC_METADATA, &encrypted.encode_to_vec()));
+        encrypted_data.extend(section(MAGIC_SIGNATURE, &ContentManifestSignature::default().encode_to_vec()));
+        encrypted_data.extend(MAGIC_END.to_le_bytes());
+        assert!(parse_sections(&encrypted_data).is_ok());
     }
 
     #[test]
     fn missing_end_marker_but_complete_sections_is_fine() {
-        // We don't require trailing garbage after a well-formed body, but
-        // we do require payload+metadata to actually be present.
+
         let payload = ContentManifestPayload::default();
         let metadata = ContentManifestMetadata::default();
         let mut data = Vec::new();
         data.extend(section(MAGIC_PAYLOAD, &payload.encode_to_vec()));
         data.extend(section(MAGIC_METADATA, &metadata.encode_to_vec()));
-        // Deliberately omit the end marker and signature.
+
         let err = parse_sections(&data).unwrap_err();
         assert!(matches!(err, ManifestError::Truncated { .. }));
     }
@@ -320,7 +477,7 @@ mod tests {
         let key = [0x7Au8; steam_crypto::symmetric::KEY_LEN];
         let filename = base64::engine::general_purpose::STANDARD
             .encode(steam_crypto::encrypt(b"Helltaker_Data/sharedassets0.assets\0", &key));
-        // Steam wraps the base64 in newlines; decoding must ignore them.
+
         let wrapped: String = filename
             .as_bytes()
             .chunks(72)
@@ -342,5 +499,23 @@ mod tests {
             Some("Helltaker_Data/sharedassets0.assets")
         );
         assert_eq!(payload.mappings[0].linktarget.as_deref(), Some("target/file"));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn unzip_single_entry_never_panics(data in prop::collection::vec(any::<u8>(), 0..256)) {
+            let _ = unzip_single_entry(&data);
+        }
+
+        #[test]
+        fn parse_sections_never_panics(data in prop::collection::vec(any::<u8>(), 0..256)) {
+            let _ = parse_sections(&data);
+        }
     }
 }

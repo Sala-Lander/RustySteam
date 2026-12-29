@@ -1,10 +1,3 @@
-//! A hard clip band for a fixed-height child: it hides `offset` pixels at
-//! the top of the child and takes only `height` pixels of layout space. The
-//! child is laid out at its natural (full) height and moved up, then drawn
-//! inside a clip layer, so scrolling rows slide away in part instead of
-//! popping in or out. Used by the library list to cut the top row at the
-//! viewport edge without a renderer translation.
-
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::Renderer as _;
 use iced::advanced::{layout, mouse, renderer, Clipboard, Layout, Shell, Widget};
@@ -25,13 +18,11 @@ impl<'a, M: 'a> Clip<'a, M> {
         }
     }
 
-    /// How many pixels at the top of the child are hidden.
     pub fn offset(mut self, offset: f32) -> Self {
         self.offset = offset.max(0.0);
         self
     }
 
-    /// Height of the visible band in the layout.
     pub fn height(mut self, height: f32) -> Self {
         self.height = height.max(0.0);
         self
@@ -106,10 +97,7 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Clip<'a, M> {
             return;
         };
         let bounds = layout.bounds();
-        // Pointer input over the hidden part must not reach the child (it
-        // would hover or click a row that is not visible there). Other
-        // events (redraw ticks, keys) always pass through so ripples and
-        // other motion keep running.
+
         if matches!(event, Event::Mouse(_) | Event::Touch(_)) {
             let inside = cursor.position().is_some_and(|p| bounds.contains(p));
             if !inside {
@@ -145,10 +133,7 @@ impl<'a, M: 'a> Widget<M, Theme, Renderer> for Clip<'a, M> {
         let Some(child_layout) = layout.children().next() else {
             return;
         };
-        // Clip to the visible band and pass that band down as the viewport.
-        // Nested widgets that open their own layer (buttons, motion) intersect
-        // their layer with the viewport, so they stay inside this clip too -
-        // iced does not intersect nested layer bounds with the parent layer.
+
         let Some(clipped) = bounds.intersection(viewport) else {
             return;
         };

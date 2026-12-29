@@ -1,6 +1,3 @@
-//! Sanity check that the generated protobuf types actually encode/decode -
-//! not just that `build.rs` ran without panicking.
-
 use prost::Message;
 use steam_protos::{CMsgClientLogon, CMsgMulti, CMsgProtoBufHeader};
 

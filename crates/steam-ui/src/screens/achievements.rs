@@ -1,10 +1,3 @@
-//! Achievements of one game: the full list in the per-game settings tab,
-//! and a short "most recent" block under the app info in the library.
-//!
-//! The list itself is read and changed by the backend (Steam's `Player`
-//! service and stats store); this module only shows a snapshot and sends the
-//! user's choices back.
-
 use std::collections::HashMap;
 
 use iced::widget::text::Wrapping;
@@ -20,13 +13,13 @@ use crate::widgets::spinner::Spinner;
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Filter the list: all, unlocked or locked.
+
     FilterChanged(Filter),
-    /// Read the achievements from Steam again.
+
     Refresh(AppId),
-    /// Unlock or lock one achievement on Steam.
+
     Toggle { app_id: AppId, internal_name: String, unlocked: bool },
-    /// Open the per-game settings on the Achievements tab.
+
     OpenAll(AppId),
 }
 
@@ -61,7 +54,7 @@ impl Filter {
 pub struct State {
     snapshots: HashMap<AppId, AchievementsSnapshot>,
     pub filter: Filter,
-    /// The achievement whose change is on its way to Steam.
+
     pub saving: Option<(AppId, String)>,
     art: ArtCache,
 }
@@ -80,7 +73,6 @@ impl State {
         *self = Self::new();
     }
 
-    /// Store a snapshot from the backend.
     pub fn apply(&mut self, snapshot: AchievementsSnapshot) {
         self.snapshots.insert(snapshot.app_id, snapshot);
     }
@@ -99,7 +91,6 @@ impl State {
         }
     }
 
-    /// True while a save is on its way (keeps the spinner animating).
     pub fn any_saving(&self) -> bool {
         self.saving.is_some()
     }
@@ -115,11 +106,6 @@ impl Default for State {
     }
 }
 
-// -- library: most recent achievements ---------------------------------------
-
-/// The "most recent achievements" card under the app info. Hidden while
-/// loading, when Steam has no achievements for the game, or when the read
-/// failed (the settings tab shows the error).
 pub fn recent_view<'a>(state: &'a State, app_id: AppId, tokens: Tokens) -> Option<Element<'a, Message>> {
     let snapshot = state.get(app_id)?;
     if snapshot.loading && snapshot.achievements.is_empty() {
@@ -243,11 +229,6 @@ fn recent_row<'a>(state: &'a State, achievement: &Achievement, tokens: Tokens) -
     .into()
 }
 
-// -- per-game settings tab ---------------------------------------------------
-
-/// The Achievements tab of the per-game settings. Unlock and Lock buttons
-/// are only shown while Developer mode is on; changing an achievement
-/// writes to the real Steam account.
 pub fn view<'a>(state: &'a State, game: &Game, developer_mode: bool, tokens: Tokens) -> Element<'a, Message> {
     let app_id = game.app_id;
     let snapshot = state.get(app_id);
@@ -306,7 +287,6 @@ pub fn view<'a>(state: &'a State, game: &Game, developer_mode: bool, tokens: Tok
         return column(content).spacing(10).width(Length::Fill).into();
     }
 
-    // Progress: a slim linear bar with the percentage.
     let total = snapshot.total();
     let unlocked = snapshot.unlocked();
     let fraction = if total == 0 { 0.0 } else { unlocked as f32 / total as f32 };
@@ -329,7 +309,6 @@ pub fn view<'a>(state: &'a State, game: &Game, developer_mode: bool, tokens: Tok
         .into(),
     );
 
-    // Filter chips with counts.
     let chips: Vec<Element<'a, Message>> = Filter::ALL
         .iter()
         .map(|&filter| {
@@ -353,7 +332,6 @@ pub fn view<'a>(state: &'a State, game: &Game, developer_mode: bool, tokens: Tok
         .collect();
     content.push(row(chips).spacing(6).align_y(Alignment::Center).into());
 
-    // The achievements that pass the filter, in the game's own order.
     let visible: Vec<&Achievement> = snapshot
         .achievements
         .iter()
@@ -401,7 +379,6 @@ fn achievement_row<'a>(
     let saving = state.is_saving(app_id, &achievement.internal_name);
     let unlocked = achievement.unlocked;
 
-    // Icon and texts.
     let name_color = if unlocked { theme::ON_SURFACE } else { theme::ON_SURFACE_VARIANT };
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
     let mut title: Vec<Element<'a, Message>> = vec![
@@ -434,8 +411,7 @@ fn achievement_row<'a>(
     } else {
         "Locked".to_string()
     };
-    // A hidden, locked achievement keeps its content secret, so it does not
-    // show how many players unlocked it either.
+
     if !(achievement.hidden && !unlocked) {
         if let Some(percent) = achievement.global_percent {
             meta.push_str(&format!(" · {} of players", fmt_percent(percent)));
@@ -448,7 +424,6 @@ fn achievement_row<'a>(
             .into(),
     );
 
-    // Action: unlock, lock, or a spinner while Steam is saving the change.
     let action: Element<'a, Message> = if saving {
         let ink = tokens.on_secondary_container();
         AnimatedButton::new(
@@ -467,7 +442,7 @@ fn achievement_row<'a>(
     } else if achievement.archived && !unlocked {
         chip("Unavailable", theme::Role::Neutral, tokens)
     } else if !developer_mode {
-        // Read-only: no Lock/Unlock buttons unless Developer mode is on.
+
         theme::space(Length::Shrink, Length::Shrink).into()
     } else if unlocked {
         AnimatedButton::new(
@@ -524,8 +499,6 @@ fn achievement_row<'a>(
     .into()
 }
 
-/// Achievement icon: the cached Steam image when there is one, else a
-/// trophy badge in the accent color (unlocked) or muted (locked).
 fn ach_icon<'a>(
     state: &'a State,
     achievement: &Achievement,
@@ -612,7 +585,6 @@ fn error_banner<'a>(message: &str) -> Element<'a, Message> {
     .into()
 }
 
-/// "42%" or "3.5%" depending on the value.
 fn fmt_percent(value: f32) -> String {
     if value >= 10.0 || value.fract() == 0.0 {
         format!("{:.0}%", value)
@@ -621,12 +593,11 @@ fn fmt_percent(value: f32) -> String {
     }
 }
 
-/// "24 Dec 2026" for a Unix time (UTC, like the cloud save times).
 fn fmt_date(ts: u64) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let secs = ts as i64;
     let days = secs.div_euclid(86_400);
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;

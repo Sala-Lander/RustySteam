@@ -1,18 +1,3 @@
-//! Material 3 motion helpers.
-//!
-//! The mock-up this UI follows expresses M3 motion with CSS transitions and
-//! springs. iced has no CSS engine, so the same curves and timings live here
-//! as small pure functions, and every animated widget computes its values
-//! from a `start: Instant` plus the current time. Widgets request new frames
-//! only while one of their own animations is still running; app-level
-//! animations keep the frame subscription alive instead.
-//!
-//! M3 Expressive is the default scheme: *spatial* springs move things and may
-//! overshoot slightly, *effects* springs animate colour/opacity and never
-//! overshoot. Whole-screen transitions keep the legacy easing/duration
-//! system (top-level = fade-through, enter/exit = expand/collapse along one
-//! axis).
-
 use std::time::{Duration, Instant};
 
 use iced::Color;
@@ -30,9 +15,6 @@ fn bez_d(s: f32, a: f32, b: f32) -> f32 {
     3.0 * (1.0 - s) * (1.0 - s) * a + 6.0 * (1.0 - s) * s * (b - a) + 3.0 * s * s * (1.0 - b)
 }
 
-/// Evaluates a CSS-style cubic bezier `cubic-bezier(x1, y1, x2, y2)` at
-/// progress `t` in `0..=1`. The y-axis is deliberately not clamped, so
-/// spring curves may overshoot past 1.0 (and dip below 0.0).
 pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
@@ -55,13 +37,13 @@ pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Curve {
-    /// Legacy "standard" (and the CSS fallback used for "emphasized").
+
     Standard,
     EmphDecel,
     EmphAccel,
-    /// M3 Expressive fast spatial: small components, position/size, bounce.
+
     SpatialFast,
-    /// Fast effects: colour and opacity, no bounce.
+
     EffectsFast,
     EffectsDefault,
 }
@@ -72,15 +54,13 @@ impl Curve {
             Curve::Standard => bezier(0.2, 0.0, 0.0, 1.0, t),
             Curve::EmphDecel => bezier(0.05, 0.7, 0.1, 1.0, t),
             Curve::EmphAccel => bezier(0.3, 0.0, 0.8, 0.15, t),
-            // Web conversions of the M3 Expressive spring tokens.
+
             Curve::SpatialFast => bezier(0.42, 1.67, 0.21, 0.90, t),
             Curve::EffectsFast => bezier(0.31, 0.94, 0.34, 1.00, t),
             Curve::EffectsDefault => bezier(0.34, 0.80, 0.34, 1.00, t),
         }
     }
 }
-
-// -- durations ---------------------------------------------------------------
 
 pub const HOVER: Duration = Duration::from_millis(150);
 pub const PRESS: Duration = Duration::from_millis(150);
@@ -102,25 +82,17 @@ pub const SWITCH_MOVE: Duration = Duration::from_millis(350);
 pub const SWITCH_COLOR: Duration = Duration::from_millis(150);
 pub const STAGE: Duration = Duration::from_millis(320);
 
-/// Fade-through of the main views (no outgoing page redraw, only the new
-/// page fades/scales in).
 pub const VIEW_NAV: Duration = Duration::from_millis(260);
-/// Fade of the library detail pane when the selected game (or its state)
-/// changes.
+
 pub const DETAIL_FADE: Duration = Duration::from_millis(280);
-/// Duration of the height morph + fade between two dialog bodies.
+
 pub const DIALOG_MORPH: Duration = Duration::from_millis(320);
 
-// -- helpers -----------------------------------------------------------------
-
-/// Linear progress of an animation in `0..=1`.
 pub fn progress(start: Instant, duration: Duration, now: Instant) -> f32 {
     let d = duration.as_secs_f32().max(0.0001);
     clamp01(now.saturating_duration_since(start).as_secs_f32() / d)
 }
 
-/// Eased progress of an animation using an M3 curve. Curves that overshoot
-/// may return values slightly outside `0..=1`.
 pub fn eased(start: Instant, duration: Duration, curve: Curve, now: Instant) -> f32 {
     let t = progress(start, duration, now);
     if t >= 1.0 {
@@ -134,7 +106,6 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Smooth 0→1 ramp between `edge0` and `edge1`.
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -150,9 +121,6 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-/// A tiny time-based value animation: moves from wherever it currently is to
-/// a new target with a chosen M3 curve. Widgets keep one of these in their
-/// state and retarget it whenever the pointer/state changes.
 #[derive(Debug, Clone, Copy)]
 pub struct Anim {
     pub from: f32,
@@ -186,7 +154,6 @@ impl Anim {
         self.from + (self.target - self.from) * self.curve.eval(t)
     }
 
-    /// True while this animation is still moving towards its target.
     pub fn running(&self, now: Instant) -> bool {
         self.active && progress(self.start, self.duration, now) < 1.0
     }

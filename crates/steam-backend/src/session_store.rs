@@ -1,17 +1,3 @@
-//! Saving the login session so the user is not asked for a password and
-//! Steam Guard code on every launch - the "Remember session" switch.
-//!
-//! The stored shape is [`steam_auth::StoredLogin`] itself (account name,
-//! SteamID, refresh token, guard data) plus a UI-only `persona_name`.
-//! On Windows the JSON is encrypted with DPAPI (`CryptProtectData`, user
-//! scope) and written to `%APPDATA%\RustySteam\ui_session.bin`. On other
-//! targets (dev builds only) the file is written as plain JSON next to it.
-//!
-//! The backend writes the file only after a real sign-in succeeded, loads it
-//! at startup for a token sign-in without a password, and removes it when
-//! Steam rejects the token or when the user signs out or turns the switch
-//! off.
-
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -22,8 +8,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CachedSession {
     pub login: StoredLogin,
-    /// UI-only convenience, not part of the login flow itself - shown on
-    /// the "welcome back" card before any profile data has been fetched.
+
     pub persona_name: String,
 }
 
@@ -60,12 +45,6 @@ fn io_err(path: &Path, source: io::Error) -> TokenStoreError {
     }
 }
 
-/// A sibling of `steam_auth::store::default_session_path()`'s
-/// `session.json` - same per-user config directory
-/// (`%APPDATA%\RustySteam\` on Windows), different file
-/// (`ui_session.bin`) so this encrypted cache never collides with the
-/// CLI's plaintext one. Falls back to a dev-only path on other platforms
-/// (see module docs) purely so this builds outside Windows.
 pub fn default_session_path() -> Result<PathBuf, TokenStoreError> {
     #[cfg(windows)]
     {
@@ -101,7 +80,7 @@ pub fn save_to(path: &Path, session: &CachedSession) -> Result<(), TokenStoreErr
     }
     let json = serde_json::to_vec(session).map_err(TokenStoreError::Encode)?;
     let on_disk = encrypt(&json)?;
-    std::fs::write(path, on_disk).map_err(|e| io_err(path, e))
+    steam_install::atomic::write(path, &on_disk).map_err(|e| io_err(path, e))
 }
 
 pub fn load_from(path: &Path) -> Result<Option<CachedSession>, TokenStoreError> {
@@ -144,19 +123,6 @@ fn decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, TokenStoreError> {
     Ok(ciphertext.to_vec())
 }
 
-/// The actual DPAPI FFI, isolated in its own tiny module so the one unsafe
-/// boundary in this crate is easy to find and audit. User-scope protection
-/// (no `CRYPTPROTECT_LOCAL_MACHINE`), no extra entropy, no prompt - matches
-/// `CryptUnprotectData`'s own "just give me back what I protected for this
-/// user" use case.
-///
-/// Not buildable or testable in this sandbox (no Windows target available
-/// here - see the workspace notes on cross-compilation) - written directly
-/// against Microsoft's documented `CryptProtectData`/`CryptUnprotectData`
-/// contract (a `CRYPT_INTEGER_BLOB { cbData, pbData }` in, one out,
-/// `LocalFree`'d after copying it into an owned `Vec`) and the `windows`
-/// crate's standard generated signatures for them, but flagged here as
-/// unverified by a compiler until it's built on an actual Windows machine.
 #[cfg(windows)]
 mod dpapi {
     use windows::Win32::Foundation::LocalFree;
@@ -172,11 +138,6 @@ mod dpapi {
         }
     }
 
-    /// Copies `out.pbData[..out.cbData]` into an owned `Vec`, then
-    /// `LocalFree`s the buffer Windows allocated for it - every successful
-    /// `CryptProtectData`/`CryptUnprotectData` call hands back memory the
-    /// caller is responsible for freeing this way, per their documented
-    /// contract.
     unsafe fn take_owned(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
         let slice = std::slice::from_raw_parts(out.pbData, out.cbData as usize);
         let owned = slice.to_vec();
@@ -187,9 +148,7 @@ mod dpapi {
     pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, u32> {
         let input = blob_of(plaintext);
         let mut output = CRYPT_INTEGER_BLOB::default();
-        // SAFETY: `input` borrows `plaintext` for the duration of this call
-        // only; `output` is zero-initialized and only ever written to by
-        // the API, never read before the call succeeds.
+
         let ok = unsafe {
             CryptProtectData(
                 &input,
@@ -210,8 +169,7 @@ mod dpapi {
     pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, u32> {
         let input = blob_of(ciphertext);
         let mut output = CRYPT_INTEGER_BLOB::default();
-        // SAFETY: same reasoning as `protect` - `input` only borrows
-        // `ciphertext` for the call, `output` is write-only until success.
+
         let ok = unsafe {
             CryptUnprotectData(
                 &input,
@@ -273,9 +231,7 @@ mod tests {
 
         clear_at(&path).unwrap();
         assert!(!path.exists());
-        // Clearing an already-cleared session is a no-op, not an error -
-        // "log out" should never fail just because there was nothing to
-        // log out of.
+
         clear_at(&path).unwrap();
     }
 

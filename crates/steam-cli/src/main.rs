@@ -1,22 +1,3 @@
-//! A small interactive smoke-test CLI, not a library: logs in against the
-//! real Steam network with a username/password/Steam Guard code
-//! (`steam-auth` + `steam-session`), or with the refresh token saved by an
-//! earlier run, prints whatever owned packages come back, fetches one app's
-//! PICS info (`steam-content`), optionally installs one of its depots
-//! (`steam-install`), and - phase 6 - can then launch the installed app
-//! (`steam-launch`): parse its `config.launch` entries, pick the Windows
-//! one, and spawn the process.
-//!
-//! Run it with `cargo run -p steam-cli` and follow the prompts. Everything
-//! here is a thin, deliberately unpolished wrapper around the library
-//! crates - the point is to exercise them against the live network by
-//! hand, not to be a real client UI (that's a later phase).
-//!
-//! `anyhow` (rather than this workspace's usual per-crate `thiserror`
-//! enums) is used throughout on purpose: this is a binary whose only
-//! "caller" is a human reading error messages in a terminal, not other
-//! code that needs to match on error variants.
-
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -35,8 +16,6 @@ use steam_session::{LogOnError, LogOnParams, LoggedOnSession};
 async fn main() -> Result<()> {
     println!("=== RustySteam CLI - handmatige smoke test (login, licenses, PICS) ===\n");
 
-    // A login saved by an earlier run: its refresh token is enough to log
-    // on again, so no username/password/Steam Guard is needed.
     let session_path = steam_auth::default_session_path();
     let stored = match session_path.as_deref() {
         Some(path) => match steam_auth::load_session(path) {
@@ -66,8 +45,7 @@ async fn main() -> Result<()> {
         let username = prompt("Steam-accountnaam (niet je e-mailadres): ")?;
         let password = rpassword::prompt_password("Steam-wachtwoord (niet zichtbaar): ")
             .context("wachtwoord lezen mislukt")?;
-        // Only the length, never the password itself - lets the user spot
-        // an empty or badly pasted entry without echoing the secret.
+
         println!("  wachtwoord ontvangen: {} tekens.", password.chars().count());
         credentials = Some((username, password));
     }
@@ -77,9 +55,6 @@ async fn main() -> Result<()> {
     let mut connection = connect_to_cm().await?;
     println!("  verbonden (universe = {})", connection.universe);
 
-    // Kept in memory for the whole run: lets the CLI open a fresh CM
-    // connection and log on again with the same refresh token if Steam
-    // drops the first connection while the CLI waits for user input.
     let relogin: Relogin;
 
     let (mut session, mut licenses) = if reuse_stored {
@@ -94,8 +69,7 @@ async fn main() -> Result<()> {
             steam_id: login.steam_id,
         };
         let mut attempt = log_on_with_token(connection, &info).await;
-        // A dropped websocket is not a rejected token. Try once more on a
-        // brand-new connection before concluding the token is bad.
+
         if let Err(e) = &attempt {
             if !matches!(e, LogOnError::Rejected(_)) {
                 println!(
@@ -122,9 +96,7 @@ async fn main() -> Result<()> {
                 (session, licenses)
             }
             Err(e) => {
-                // Only drop the saved login when Steam itself rejected it
-                // (expired/revoked token, wrong account name). A network
-                // problem must never delete it.
+
                 let token_rejected = matches!(
                     &e,
                     LogOnError::Rejected(code)
@@ -148,9 +120,7 @@ async fn main() -> Result<()> {
             Some(pair) => pair,
             None => return Err(anyhow!("interne fout: geen wachtwoord gevraagd")),
         };
-        // Saved guard data for this same account (e.g. left over from an
-        // older token that Steam no longer accepts) lets Steam skip asking
-        // for a Steam Guard code again.
+
         let saved_guard_data = stored
             .as_ref()
             .filter(|login| login.account_name.eq_ignore_ascii_case(&username))
@@ -199,8 +169,6 @@ async fn main() -> Result<()> {
         .context("CMsgClientLogon is mislukt")?;
         println!("  ingelogd. SteamID = {}", session.steam_id);
 
-        // Only save after the logon itself succeeded, so a token Steam
-        // rejects never ends up on disk.
         if let Some(path) = session_path.as_deref() {
             let login = steam_auth::StoredLogin {
                 account_name: account_name.clone(),
@@ -227,9 +195,7 @@ async fn main() -> Result<()> {
 
     println!("\n[4/5] Owned packages/licenties...");
     if licenses.is_empty() {
-        // The license list isn't guaranteed to arrive bundled with the
-        // logon response - give the server a short window to push it
-        // separately before giving up.
+
         licenses = collect_license_list(&mut session, Duration::from_secs(3)).await;
     }
     if licenses.is_empty() {
@@ -253,7 +219,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The login pieces needed to log on to CM again later in the same run.
 struct Relogin {
     account_name: String,
     refresh_token: String,
@@ -277,11 +242,6 @@ async fn log_on_with_token(
     .await
 }
 
-/// Open a fresh CM connection and log on again with the refresh token held
-/// in memory. Steam's websocket gateway closes connections that stay silent
-/// for a while (the official client sends heartbeats; this CLI does not), so
-/// a connection opened before a long prompt may already be gone by the time
-/// the next request is sent.
 async fn reconnect(relogin: &Relogin) -> Result<LoggedOnSession> {
     let connection = connect_to_cm().await?;
     let (session, _licenses) = log_on_with_token(connection, relogin)
@@ -307,9 +267,6 @@ fn prompt(label: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-/// Ask a yes/no question. "j", "ja", "y" and "yes" (any capitalisation) all
-/// count as yes, so answering in Dutch or English both works; an empty
-/// answer picks `default_yes`, anything else is no.
 fn confirm(question: &str, default_yes: bool) -> bool {
     let choices = if default_yes { "(J/n)" } else { "(j/N)" };
     let answer = prompt(&format!("\n{question} {choices}: ")).unwrap_or_default();
@@ -319,11 +276,6 @@ fn confirm(question: &str, default_yes: bool) -> bool {
     matches!(answer.to_lowercase().as_str(), "j" | "ja" | "y" | "yes")
 }
 
-/// `EResult 5` (`InvalidPassword`) from `BeginAuthSessionViaCredentials`
-/// means Steam did not accept the account name / password pair - in
-/// practice a typo, a pasted password with extra characters, or an email
-/// address typed where Steam wants the account name. Print that in plain
-/// words before the raw error, since the bare "EResult 5" says nothing.
 fn report_invalid_password_hint(error: &steam_auth::AuthError, username: &str) {
     let is_invalid_password = matches!(
         error,
@@ -349,9 +301,7 @@ fn report_invalid_password_hint(error: &steam_auth::AuthError, username: &str) {
 }
 
 fn prompt_app_id() -> Result<u32> {
-    // Helltaker: free, small (about 65 MB download), single-player, no
-    // anti-cheat, and it starts without the official Steam client running -
-    // a better smoke-test default than a 30 GB multiplayer game like TF2.
+
     const DEFAULT_APP_ID: u32 = 1289310;
     let raw = prompt(&format!("App-ID voor PICS-info [{DEFAULT_APP_ID}]: "))?;
     if raw.is_empty() {
@@ -361,18 +311,6 @@ fn prompt_app_id() -> Result<u32> {
         .with_context(|| format!("'{raw}' is geen geldige App-ID"))
 }
 
-/// Connect to a CM server, preferring the websocket gateway and only
-/// falling back to plain TCP if every websocket attempt failed. Earlier
-/// versions of this CLI only ever tried plain TCP ("netfilter") CM
-/// servers; that protocol still works, but hung or failed specifically at
-/// `BeginAuthSessionViaCredentials` far more often in practice than it
-/// should have, because Valve's netfilter CM fleet has become
-/// comparatively unreliable for new, non-official clients at exactly that
-/// "no session yet" stage. Websocket CM (`wss://.../cmsocket/`, TLS-secured,
-/// no extra handshake - see `steam_cm::connection` module docs) is the path
-/// the real Steam client and other independent open-source Rust Steam
-/// clients (`steam-vent`, `vapour-protocol`) actually rely on, so it's
-/// tried first here.
 async fn connect_to_cm() -> Result<CmConnection> {
     match steam_cm::discover_cm_websocket_servers(0).await {
         Ok(urls) => {
@@ -392,8 +330,6 @@ async fn connect_to_cm() -> Result<CmConnection> {
     connect_to_any_tcp(&addrs).await
 }
 
-/// Try every discovered websocket URL in order and connect to the first
-/// one that accepts the connection.
 async fn connect_to_any_websocket(urls: &[String]) -> Result<CmConnection> {
     let mut last_error = None;
     for url in urls {
@@ -411,9 +347,6 @@ async fn connect_to_any_websocket(urls: &[String]) -> Result<CmConnection> {
     })
 }
 
-/// Try every discovered CM address in order and connect to the first one
-/// that accepts the connection - the directory sometimes returns servers
-/// that are temporarily unreachable.
 async fn connect_to_any_tcp(addrs: &[SocketAddr]) -> Result<CmConnection> {
     let mut last_error = None;
     for addr in addrs {
@@ -431,8 +364,6 @@ async fn connect_to_any_tcp(addrs: &[SocketAddr]) -> Result<CmConnection> {
     })
 }
 
-/// Handle whatever Steam Guard confirmation the account needs, then poll
-/// until tokens come back.
 async fn resolve_steam_guard(
     connection: &mut CmConnection,
     session: &AuthSession,
@@ -474,9 +405,6 @@ async fn resolve_steam_guard(
         .context("wachten op bevestiging is verlopen of mislukt")
 }
 
-/// Wait up to `timeout` for the server to push `CMsgClientLicenseList`
-/// (EMsg 780) - an unsolicited message, not a request/response pair, so
-/// this just drains whatever else shows up in the meantime.
 async fn collect_license_list(
     session: &mut LoggedOnSession,
     timeout: Duration,
@@ -499,14 +427,13 @@ async fn collect_license_list(
     }
 }
 
-/// Fetch and print a short summary of one app's PICS info, returning it so
-/// the caller can reuse it (e.g. to look up a depot's manifest gid)
-/// without fetching it twice. Errors are printed rather than propagated -
-/// a missing/gated app shouldn't abort the whole run, since the point of
-/// this command is to be run repeatedly against different app ids while
-/// poking at the client.
 async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<steam_content::AppInfo> {
-    let http = reqwest::Client::new();
+    let http = steam_cm::network::shared_http_builder()
+        .unwrap_or_else(|_| reqwest::Client::builder())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let info = match steam_content::get_app_info(&http, session, app_id, None, false).await {
         Ok(info) => info,
         Err(e) => {
@@ -537,7 +464,7 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<st
     println!("  depots:");
     for (key, _) in depots {
         let Ok(depot_id) = key.parse::<u32>() else {
-            continue; // "branches", "baselanguages" etc. live alongside depot ids here too
+            continue;
         };
         let depot_name = info
             .vdf
@@ -554,16 +481,6 @@ async fn print_app_info(session: &mut LoggedOnSession, app_id: u32) -> Option<st
     Some(info)
 }
 
-/// Offer to actually install one or more of the app's depots to disk - the
-/// first end-to-end exercise of the full phase4+5 pipeline (CDN discovery,
-/// depot key, manifest, chunk download, file assembly) from this CLI,
-/// against the real network. Several depot ids can be given at once (comma
-/// or space separated, e.g. `1289311,1289315`); each is installed into the
-/// same directory, one after the other, and tracked per depot in the
-/// directory's `.rustysteam-state.json`. Always does a fresh/resume install
-/// (no diff against an older manifest yet) - that path is already covered
-/// by `steam-install`'s own unit tests; wiring up a real previous-manifest
-/// diff from the CLI is left for later.
 async fn maybe_install_depot(
     session: &mut LoggedOnSession,
     app_id: u32,
@@ -605,13 +522,10 @@ async fn maybe_install_depot(
     let install_dir = std::path::PathBuf::from(install_dir);
 
     let mut installed_dir = None;
+    let mut acf_depots: Vec<AcfDepot> = Vec::new();
     for depot_id in depot_ids {
         println!("\n  === depot {depot_id} ===");
-        // The user spent time typing at the prompts and a download can take
-        // a while, and this CLI sends no heartbeat, so Steam's websocket
-        // gateway has likely dropped the CM connection by now (the next
-        // request would fail with "Connection reset"). Open a fresh
-        // connection and log on again before the CM calls of each depot.
+
         println!("  opnieuw verbinden met Steam voor de installatie...");
         match reconnect(relogin).await {
             Ok(fresh_session) => *session = fresh_session,
@@ -621,9 +535,16 @@ async fn maybe_install_depot(
         }
 
         match install_depot_from_cdn(session, app_id, depot_id, app_info, &install_dir).await {
-            Ok(()) => installed_dir = Some(install_dir.clone()),
+            Ok(depot) => {
+                installed_dir = Some(install_dir.clone());
+                acf_depots.push(depot);
+            }
             Err(e) => println!("  installatie van depot {depot_id} mislukt: {e:#}"),
         }
+    }
+    if installed_dir.is_some() && !acf_depots.is_empty() {
+
+        write_acf_manifest(session, app_id, app_info, &install_dir, &acf_depots);
     }
     installed_dir
 }
@@ -634,16 +555,14 @@ async fn install_depot_from_cdn(
     depot_id: u32,
     app_info: &steam_content::AppInfo,
     install_dir: &Path,
-) -> Result<()> {
+) -> Result<AcfDepot> {
     let manifest_id = steam_content::public_manifest_gid(app_info, depot_id)
         .ok_or_else(|| anyhow!("depot {depot_id} heeft geen public manifest"))?;
 
     println!("  depot-sleutel ophalen...");
     let depot_key = match steam_content::get_depot_decryption_key(session, app_id, depot_id).await {
         Ok(key) => key,
-        // EResult 15 (AccessDenied): Steam only hands out a depot key to an
-        // account that has a license for the app. Free games still have to
-        // be added to the library once before that is true.
+
         Err(steam_content::DepotKeyError::Rejected(15)) => {
             return Err(anyhow!(
                 "depot-sleutel ophalen is mislukt: Steam weigert de sleutel voor depot {depot_id} (EResult 15 = AccessDenied). Je account heeft waarschijnlijk geen licentie voor app {app_id}. Voeg het spel eerst (gratis) toe aan je bibliotheek op store.steampowered.com met hetzelfde account en probeer het opnieuw."
@@ -735,30 +654,22 @@ async fn install_depot_from_cdn(
         println!("  waarschuwing: {warning}");
     }
 
-    write_acf_manifest(session, app_id, app_info, install_dir, depot_id, manifest_id, &manifest);
-
-    Ok(())
+    Ok(AcfDepot {
+        depot_id,
+        manifest_id,
+        size_bytes: manifest.metadata.cb_disk_original.unwrap_or(0),
+    })
 }
 
-/// Best-effort write of a real, Valve-compatible `appmanifest_<app_id>.acf`
-/// next to `install_dir` (see `steam_install::acf` module docs for exactly
-/// where and why there) - so an ACF-aware tool, including the real Steam
-/// client if pointed at the right folder, can recognize this install. A
-/// failure here is only ever printed, never propagated: the depot is
-/// already fully installed and usable at this point regardless of whether
-/// this convenience file could be written.
 fn write_acf_manifest(
     session: &LoggedOnSession,
     app_id: u32,
     app_info: &steam_content::AppInfo,
     install_dir: &Path,
-    depot_id: u32,
-    manifest_id: u64,
-    manifest: &steam_content::DepotManifest,
+    depots: &[AcfDepot],
 ) {
     let name = app_info.vdf.path("common.name").and_then(steam_vdf::Vdf::as_str);
-    // Not parsed anywhere else in this project yet (see AppManifestInfo's
-    // own doc comment) - best-effort straight from the raw PICS tree.
+
     let build_id = app_info
         .vdf
         .path("depots.branches.public.buildid")
@@ -767,11 +678,6 @@ fn write_acf_manifest(
         .unwrap_or(0);
     let last_updated = unix_now();
 
-    let depots = [AcfDepot {
-        depot_id,
-        manifest_id,
-        size_bytes: manifest.metadata.cb_disk_original.unwrap_or(0),
-    }];
     let info = AppManifestInfo {
         app_id,
         name,
@@ -779,7 +685,7 @@ fn write_acf_manifest(
         build_id,
         last_updated,
         last_owner: Some(session.steam_id),
-        depots: &depots,
+        depots,
     };
 
     match steam_install::acf::write_app_manifest(&info) {
@@ -788,21 +694,6 @@ fn write_acf_manifest(
     }
 }
 
-/// Offer to launch the app - phase 6. Parses `config.launch`, picks the
-/// default Windows/x64 entry (`steam-launch`'s own selection logic - see
-/// that crate's docs for how it chooses among alternates/architectures),
-/// and spawns it. `installed_dir_hint` is the directory `maybe_install_depot`
-/// just installed to in this same run, if any, offered as the default so
-/// the common "install then launch in one go" flow doesn't ask twice; the
-/// user can still type a different directory (e.g. launching something
-/// installed in an earlier run of this CLI).
-///
-/// This genuinely spawns a process - on a machine that actually has the
-/// game installed at that path, running `steam-cli` and answering the
-/// launch prompt with "j" will start the real game. On a dev machine
-/// without the game (or on this project's own Linux dev sandbox, where a
-/// Windows .exe can't run at all), the spawn will simply fail and print
-/// why - that's expected, not a bug in this step.
 fn maybe_launch_app(app_id: u32, app_info: &steam_content::AppInfo, installed_dir_hint: Option<&Path>) {
     if !confirm("De app launchen?", false) {
         return;

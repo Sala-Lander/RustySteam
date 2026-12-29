@@ -1,20 +1,7 @@
-//! The look of the client: a true-black Material Design 3 dark theme with a
-//! switchable accent (5 presets, same idea as Google's own dark-mode brand
-//! colors), used the way M3 intends - sparingly, as status and emphasis.
-//!
-//! Every color comes from the exact token set of the design reference (a
-//! Material 3 HTML/CSS mock-up): surface ladder, outline tones, semantic
-//! colors and the five accents. Screens read these helpers, never raw hex,
-//! so switching the accent in Settings repaints the whole app for free.
-//!
-//! Button *shapes* live here too; the motion (state layer, ripple, hover
-//! shadow fade) lives in `widgets::m3button`.
-
 use iced::border::Radius;
-use iced::widget::{button, container, progress_bar, scrollable, text_input};
+use iced::widget::{button, container, progress_bar, scrollable, slider, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
-/// Parse a `#rrggbb` literal into a [`Color`].
 pub const fn hex(rgb: u32) -> Color {
     Color {
         r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
@@ -28,7 +15,6 @@ pub fn with_alpha(color: Color, a: f32) -> Color {
     Color { a, ..color }
 }
 
-/// Flattens `fg` at `alpha` over an opaque `bg` into one solid color.
 pub fn mix(fg: Color, bg: Color, alpha: f32) -> Color {
     Color {
         r: fg.r * alpha + bg.r * (1.0 - alpha),
@@ -38,7 +24,6 @@ pub fn mix(fg: Color, bg: Color, alpha: f32) -> Color {
     }
 }
 
-// ---------- neutral surface ladder (true black) ----------
 pub const BACKDROP: Color = hex(0x030304);
 pub const BACKGROUND: Color = hex(0x070708);
 pub const SURFACE: Color = hex(0x0b0b0d);
@@ -63,7 +48,6 @@ pub const INVERSE_SURFACE: Color = hex(0xe6e6ea);
 pub const INVERSE_ON_SURFACE: Color = hex(0x1b1b1f);
 pub const INVERSE_PRIMARY: Color = hex(0x0b57d0);
 
-/// One of the five switchable accents from Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Accent {
     #[default]
@@ -84,6 +68,26 @@ impl Accent {
             Accent::Amber => "Amber",
             Accent::Violet => "Violet",
             Accent::Pink => "Pink",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Accent::Blue => "blue",
+            Accent::Green => "green",
+            Accent::Amber => "amber",
+            Accent::Violet => "violet",
+            Accent::Pink => "pink",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Accent {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "green" => Accent::Green,
+            "amber" => Accent::Amber,
+            "violet" => Accent::Violet,
+            "pink" => Accent::Pink,
+            _ => Accent::Blue,
         }
     }
 
@@ -149,8 +153,6 @@ struct AccentTones {
     tertiary: Color,
 }
 
-/// Everything a view needs to pick a color, bundled so it can be threaded
-/// through `view()` calls as one value.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tokens {
     pub accent: Accent,
@@ -184,8 +186,6 @@ impl Tokens {
     }
 }
 
-/// The app's iced [`Theme`] is always the stock dark palette - every actual
-/// color used anywhere in this crate comes from the constants/[`Tokens`].
 pub fn theme() -> Theme {
     Theme::custom(
         "RustySteam Dark".to_string(),
@@ -208,10 +208,8 @@ pub mod color {
     }
 }
 
-/// Pill radius used by pill-shaped controls.
 pub const PILL: f32 = 999.0;
 
-/// Container styles - the surface ladder by M3 elevation intent.
 pub mod surface {
     use super::*;
 
@@ -256,8 +254,6 @@ pub mod surface {
         }
     }
 
-    /// Floating profile menu in the sidebar; `reveal` scales the shadow so
-    /// it fades in together with the menu.
     pub fn popover(reveal: f32) -> container::Style {
         container::Style {
             background: Some(Background::Color(SURFACE_CONTAINER)),
@@ -268,7 +264,6 @@ pub mod surface {
         }
     }
 
-    /// Modal dialog surface (#222227, 28 px corners, deep shadow).
     pub fn dialog(_theme: &Theme) -> container::Style {
         container::Style {
             background: Some(Background::Color(DIALOG_BG)),
@@ -279,7 +274,6 @@ pub mod surface {
         }
     }
 
-    /// Inverse-surface snackbar.
     pub fn snackbar(_theme: &Theme) -> container::Style {
         container::Style {
             background: Some(Background::Color(INVERSE_SURFACE)),
@@ -290,7 +284,6 @@ pub mod surface {
         }
     }
 
-    /// Translucent login card floating above the collage.
     pub fn login_card(_theme: &Theme) -> container::Style {
         container::Style {
             background: Some(Background::Color(Color { a: 0.90, ..SURFACE_CONTAINER })),
@@ -301,7 +294,6 @@ pub mod surface {
         }
     }
 
-    /// Warning/error banner on the login card.
     pub fn error_banner(_theme: &Theme) -> container::Style {
         container::Style {
             background: Some(Background::Color(with_alpha(ERROR, 0.12))),
@@ -311,8 +303,6 @@ pub mod surface {
         }
     }
 
-    /// Hero scrim: transparent at the top, dark at the bottom so the title
-    /// stays readable on every banner.
     pub fn hero_scrim() -> Background {
         use iced::gradient::Linear;
         use iced::Radians;
@@ -335,7 +325,6 @@ pub enum Role {
     Accent,
 }
 
-/// A small status-chip background, keyed by semantic role.
 pub fn chip_style(role: Role, tokens: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_theme| {
         let (bg, fg) = match role {
@@ -354,10 +343,6 @@ pub fn chip_style(role: Role, tokens: Tokens) -> impl Fn(&Theme) -> container::S
     }
 }
 
-/// Button shapes for the M3 button family. Hover/press state layers and
-/// ripples are added on top by `widgets::m3button::AnimatedButton`, which
-/// draws `text_color` at 8%/12% over the base style - so every style here
-/// returns the *resting* background for Active, Hovered and Pressed.
 pub mod button_style {
     use super::*;
     use button::Status;
@@ -366,7 +351,6 @@ pub mod button_style {
         !matches!(status, Status::Disabled)
     }
 
-    /// Emphasized call-to-action: "Spelen", "Installeren".
     pub fn filled(tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| button::Style {
             background: Some(Background::Color(if rest(status) { tokens.primary() } else { mix(tokens.primary(), SURFACE, 0.55) })),
@@ -381,7 +365,6 @@ pub mod button_style {
         }
     }
 
-    /// Softer filled button: "Eigenschappen", tonal actions.
     pub fn tonal(tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| button::Style {
             background: Some(Background::Color(if rest(status) { tokens.secondary_container() } else { SURFACE_HIGH })),
@@ -391,7 +374,6 @@ pub mod button_style {
         }
     }
 
-    /// Outlined pill with an error-red label ("Annuleren" on a download).
     pub fn outlined_danger(_theme: &Theme, status: Status) -> button::Style {
         button::Style {
             background: None,
@@ -401,7 +383,6 @@ pub mod button_style {
         }
     }
 
-    /// Borderless text button with a primary label.
     pub fn text(tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| button::Style {
             background: None,
@@ -411,7 +392,6 @@ pub mod button_style {
         }
     }
 
-    /// Error text button ("Verwijderen", "Afmelden").
     pub fn danger(_theme: &Theme, status: Status) -> button::Style {
         button::Style {
             background: None,
@@ -421,7 +401,6 @@ pub mod button_style {
         }
     }
 
-    /// Borderless icon button (search-clear, trash, window buttons).
     pub fn icon(_theme: &Theme, status: Status) -> button::Style {
         button::Style {
             background: None,
@@ -431,7 +410,6 @@ pub mod button_style {
         }
     }
 
-    /// Left-rail navigation pill.
     pub fn nav_rail(selected: bool, tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| {
             if selected {
@@ -451,7 +429,6 @@ pub mod button_style {
         }
     }
 
-    /// Filter chip in the library sidebar.
     pub fn filter_chip(selected: bool, tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| {
             if selected {
@@ -471,42 +448,6 @@ pub mod button_style {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum SegPos {
-        Only,
-        First,
-        Middle,
-        Last,
-    }
-
-    /// One member of a segmented control (download speed limit).
-    pub fn segmented(pos: SegPos, selected: bool, tokens: Tokens) -> impl Fn(&Theme, Status) -> button::Style {
-        move |_theme, status| {
-            let radius = match pos {
-                SegPos::Only => Radius::from(PILL),
-                SegPos::First => Radius { top_left: PILL, bottom_left: PILL, top_right: 0.0, bottom_right: 0.0 },
-                SegPos::Last => Radius { top_right: PILL, bottom_right: PILL, top_left: 0.0, bottom_left: 0.0 },
-                SegPos::Middle => Radius::from(0.0),
-            };
-            let border = Border { color: OUTLINE, width: 1.0, radius };
-            if selected {
-                return button::Style {
-                    background: Some(Background::Color(tokens.secondary_container())),
-                    text_color: tokens.on_secondary_container(),
-                    border,
-                    ..button::Style::default()
-                };
-            }
-            button::Style {
-                background: None,
-                text_color: if rest(status) { ON_SURFACE_VARIANT } else { OUTLINE },
-                border,
-                ..button::Style::default()
-            }
-        }
-    }
-
-    /// Library list row (and profile-menu row) acting as a button.
     pub fn plain_row(selected: bool) -> impl Fn(&Theme, Status) -> button::Style {
         move |_theme, status| button::Style {
             background: if selected { Some(Background::Color(SURFACE_HIGH)) } else { None },
@@ -516,8 +457,6 @@ pub mod button_style {
         }
     }
 
-    /// Surface card that acts as a button (guide, DLC, collection item).
-    /// The hover layer and ripple come from `AnimatedButton`.
     pub fn card(_theme: &Theme, status: Status) -> button::Style {
         button::Style {
             background: Some(Background::Color(SURFACE_CONTAINER)),
@@ -532,7 +471,6 @@ pub mod button_style {
         }
     }
 
-    /// Accent swatch (color dot + label drawn by the caller).
     pub fn swatch(_theme: &Theme, status: Status) -> button::Style {
         button::Style {
             background: None,
@@ -543,8 +481,6 @@ pub mod button_style {
     }
 }
 
-/// Text field styles: filled M3 fields with a primary focus border, error
-/// and read-only variants, plus the pill search field of the library.
 pub mod input_style {
     use super::*;
     use text_input::Status;
@@ -576,8 +512,6 @@ pub mod input_style {
         move |_theme, status| base(status, true, tokens)
     }
 
-    /// Pill-shaped search input: transparent until focused, then outlined in
-    /// the accent and slightly darker.
     pub fn search(tokens: Tokens) -> impl Fn(&Theme, Status) -> text_input::Style {
         move |_theme, status| {
             let focused = matches!(status, Status::Focused { .. });
@@ -597,7 +531,30 @@ pub mod input_style {
     }
 }
 
-/// Plain linear progress for the disk-space meter (no wave).
+pub fn slider_style(tokens: Tokens) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_theme, status| {
+        let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (
+                    Background::Color(tokens.primary()),
+                    Background::Color(tokens.secondary_container()),
+                ),
+                width: 6.0,
+                border: Border { radius: Radius::from(PILL), ..Border::default() },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle {
+                    radius: if active { 10.0 } else { 9.0 },
+                },
+                background: Background::Color(tokens.primary()),
+                border_width: 3.0,
+                border_color: SURFACE,
+            },
+        }
+    }
+}
+
 pub fn progress_style(tokens: Tokens) -> impl Fn(&Theme) -> progress_bar::Style {
     move |_theme| progress_bar::Style {
         background: Background::Color(tokens.secondary_container()),
@@ -606,7 +563,6 @@ pub fn progress_style(tokens: Tokens) -> impl Fn(&Theme) -> progress_bar::Style 
     }
 }
 
-/// Thin overlay scrollbar in the surface-highest tone.
 pub fn scrollable_style(_theme: &Theme, _status: scrollable::Status) -> scrollable::Style {
     let rail = scrollable::Rail {
         background: None,
@@ -630,23 +586,18 @@ pub fn scrollable_style(_theme: &Theme, _status: scrollable::Status) -> scrollab
     }
 }
 
-/// Four-sided padding in CSS shorthand order (top, right, bottom, left).
 pub fn padding4(top: f32, right: f32, bottom: f32, left: f32) -> iced::Padding {
     iced::Padding::new(0.0).top(top).right(right).bottom(bottom).left(left)
 }
 
-/// `Space::new()` takes no constructor arguments in this iced version.
 pub fn space(width: impl Into<iced::Length>, height: impl Into<iced::Length>) -> iced::widget::Space {
     iced::widget::Space::new().width(width).height(height)
 }
 
-/// A soft drop shadow for elevated/floating surfaces.
 pub fn floating_shadow() -> Shadow {
     Shadow { color: with_alpha(Color::BLACK, 0.5), offset: Vector::new(0.0, 20.0), blur_radius: 60.0 }
 }
 
-/// A monotonic clock shared by every continuously-animated widget (wave
-/// progress bars, spinners) - one process-wide epoch.
 pub fn elapsed() -> std::time::Duration {
     use std::sync::OnceLock;
     use std::time::Instant;

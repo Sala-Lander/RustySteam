@@ -1,22 +1,11 @@
-//! Renders a Steam QR sign-in URL into an RGBA image Iced can display.
-//!
-//! The `qrcode` crate only builds the light/dark module matrix; the pixel
-//! buffer below is rasterized by hand (each module as a solid block, with a
-//! quiet-zone border) instead of pulling in the crate's own `image` feature,
-//! which would need to agree with the `image` crate version already pinned
-//! for screenshot capture (`screenshots.rs`).
-
 use iced::widget::image::Handle;
 use qrcode::types::Color as Module;
 use qrcode::QrCode;
 
-/// Pixels per QR module.
 const MODULE_SIZE: u32 = 8;
-/// Quiet zone around the code, in modules - the spec asks for at least 4.
+
 const QUIET_ZONE: u32 = 4;
 
-/// Render `url` as a QR code image, or `None` if it is too long or otherwise
-/// invalid to encode (the login screen falls back to showing the raw link).
 pub fn render(url: &str) -> Option<Handle> {
     let code = QrCode::new(url.as_bytes()).ok()?;
     let modules = code.width() as u32;

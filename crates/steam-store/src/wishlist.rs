@@ -1,11 +1,3 @@
-//! Steam wishlist: the list comes from Steam's Web API (with an app access
-//! token from the CM connection, so a private wishlist works too); adding and
-//! removing go over the unified protobuf service `Wishlist` on the CM
-//! connection.
-//!
-//! The vendored proto set does not include `service_wishlist.proto`, so the few
-//! request/response messages used here are declared with prost directly.
-
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -37,19 +29,17 @@ pub struct WishlistRemoveResponse {
     pub wishlist_count: Option<u32>,
 }
 
-/// Request of `Authentication.GenerateAccessTokenForApp#1`.
 #[derive(Clone, PartialEq, Message)]
 struct AccessTokenRequest {
     #[prost(string, optional, tag = "1")]
     refresh_token: Option<String>,
     #[prost(fixed64, optional, tag = "2")]
     steamid: Option<u64>,
-    /// `ETokenRenewalType`: 0 = None, 1 = Allow.
+
     #[prost(int32, optional, tag = "3")]
     renewal_type: Option<i32>,
 }
 
-/// Response of `Authentication.GenerateAccessTokenForApp#1`.
 #[derive(Clone, PartialEq, Message)]
 struct AccessTokenResponse {
     #[prost(string, optional, tag = "1")]
@@ -80,12 +70,11 @@ pub struct WishlistGetResponse {
     pub items: Vec<WishlistItem>,
 }
 
-/// Why loading the wishlist failed.
 #[derive(Debug)]
 pub enum WishlistError {
-    /// The CM connection failed, or Steam refused the token request.
+
     Session(SessionError),
-    /// The Web API could not be reached or gave no usable answer.
+
     Message(String),
 }
 
@@ -138,7 +127,7 @@ struct RawWishlistItem {
 }
 
 fn sorted_unique(mut items: Vec<(u32, u32, u64)>) -> Vec<u32> {
-    // Priority 0 (or missing) means the end of the list; newest additions last.
+
     items.sort_by_key(|(app_id, priority, date_added)| {
         (if *priority == 0 { u32::MAX } else { *priority }, *date_added, *app_id)
     });
@@ -152,7 +141,6 @@ fn sorted_unique(mut items: Vec<(u32, u32, u64)>) -> Vec<u32> {
     ids
 }
 
-/// Parse an `IWishlistService/GetWishlist` answer into sorted, unique app IDs.
 pub fn parse_wishlist(body: &str, authenticated: bool) -> Result<Vec<u32>, String> {
     let envelope: RawWishlistEnvelope =
         serde_json::from_str(body).map_err(|_| "Steam sent an unexpected wishlist answer.".to_string())?;
@@ -161,7 +149,7 @@ pub fn parse_wishlist(body: &str, authenticated: bool) -> Result<Vec<u32>, Strin
     };
     let Some(raw_items) = response.items else {
         if authenticated {
-            // With an access token, no items means an empty wishlist.
+
             return Ok(Vec::new());
         }
         return Err(
@@ -183,7 +171,7 @@ async fn fetch_wishlist_web(steam_id: u64, access_token: Option<&str>) -> Result
     if let Some(token) = access_token {
         query.push(("access_token", token));
     }
-    // Never put the access token in an error text.
+
     let response = crate::client()
         .get(WISHLIST_API)
         .query(&query)
@@ -201,7 +189,6 @@ async fn fetch_wishlist_web(steam_id: u64, access_token: Option<&str>) -> Result
     parse_wishlist(&body, access_token.is_some())
 }
 
-/// Ask the CM connection for a short-lived Store access token of this account.
 async fn generate_access_token(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -230,7 +217,6 @@ fn wishlist_from_cm(items: Vec<WishlistItem>) -> Vec<u32> {
     sorted_unique(items)
 }
 
-/// Fetch the app IDs on the wishlist of `steam_id`, in wishlist order.
 pub async fn fetch_wishlist(
     session: &mut LoggedOnSession,
     steam_id: u64,
@@ -257,8 +243,7 @@ pub async fn fetch_wishlist(
             Err(error) => first_error = Some(WishlistError::Session(error)),
         }
     }
-    // The public endpoint works for a public wishlist. It is also a fallback
-    // when the token request is refused.
+
     match fetch_wishlist_web(steam_id, None).await {
         Ok(ids) => return Ok(ids),
         Err(public_error) => {
@@ -267,8 +252,7 @@ pub async fn fetch_wishlist(
             }
         }
     }
-    // Last resort: the CM service method, which works on some sessions even
-    // when the Web API does not answer.
+
     match call_service::<_, WishlistGetResponse>(
         session,
         METHOD_GET,
@@ -284,14 +268,12 @@ pub async fn fetch_wishlist(
     }
 }
 
-/// Add one app to the wishlist.
 pub async fn add_to_wishlist(session: &mut LoggedOnSession, app_id: u32) -> Result<(), SessionError> {
     let request = WishlistAddRequest { appid: Some(app_id) };
     let _response: WishlistAddResponse = call_service(session, METHOD_ADD, &request).await?;
     Ok(())
 }
 
-/// Remove one app from the wishlist.
 pub async fn remove_from_wishlist(session: &mut LoggedOnSession, app_id: u32) -> Result<(), SessionError> {
     let request = WishlistRemoveRequest { appid: Some(app_id) };
     let _response: WishlistRemoveResponse = call_service(session, METHOD_REMOVE, &request).await?;
@@ -349,9 +331,9 @@ mod tests {
 
     #[test]
     fn parses_wishlist_empty_and_private() {
-        // With a token, an absent item list means an empty wishlist.
+
         assert_eq!(parse_wishlist(r#"{"response":{}}"#, true).unwrap(), Vec::<u32>::new());
-        // Without a token, it means the wishlist is not public.
+
         assert!(parse_wishlist(r#"{"response":{}}"#, false).is_err());
         assert!(parse_wishlist("not json", true).is_err());
     }

@@ -1,10 +1,3 @@
-//! Check for a newer RustySteam release on GitHub.
-//!
-//! The check reads the latest release of `Sala-Lander/RustySteam`. It compares
-//! the version in the tag (`v0.2.0`) with the version of this build. It never
-//! installs anything by itself: the update buttons open the installer or the
-//! release page in the default browser.
-
 use serde::Deserialize;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -12,35 +5,33 @@ pub const RELEASES_PAGE: &str = "https://github.com/Sala-Lander/RustySteam/relea
 pub const ISSUES_PAGE: &str = "https://github.com/Sala-Lander/RustySteam/issues/new";
 const LATEST_API: &str = "https://api.github.com/repos/Sala-Lander/RustySteam/releases/latest";
 
-/// A newer release that the user can install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
-    /// Version of the release, without a leading `v` (for example `0.2.0`).
+
     pub version: String,
-    /// GitHub release page.
+
     pub release_url: String,
-    /// Direct download of the Windows installer, when the release has one.
+
     pub installer_url: Option<String>,
-    /// File name of the installer.
+
     pub installer_name: Option<String>,
-    /// SHA-256 of the installer, when GitHub reports it.
+
     pub sha256: Option<String>,
-    /// Release notes (the body of the release).
+
     pub notes: String,
 }
 
-/// What the app knows about updates.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum State {
-    /// No check was run yet.
+
     #[default]
     Idle,
     Checking,
-    /// This build is the newest release.
+
     UpToDate,
-    /// A newer release is available.
+
     Available(UpdateInfo),
-    /// The check did not work (no internet, GitHub error).
+
     Failed(String),
 }
 
@@ -62,22 +53,19 @@ struct Asset {
     digest: Option<String>,
 }
 
-/// Ask GitHub for the latest release. `Ok(None)` means this build is current.
-/// `Ok(Some(info))` means a newer release can be installed.
 pub async fn check() -> Result<Option<UpdateInfo>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("RustySteam/{CURRENT_VERSION}"))
-        .build()
-        .map_err(|error| format!("Could not start the update check: {error}"))?;
+
+    let client = steam_backend::http_client();
     let response = client
         .get(LATEST_API)
+        .timeout(std::time::Duration::from_secs(15))
+        .header("User-Agent", format!("RustySteam/{CURRENT_VERSION}"))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
         .map_err(|error| format!("Could not reach GitHub: {error}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        // No release was published yet.
+
         return Ok(None);
     }
     if !response.status().is_success() {
@@ -91,24 +79,27 @@ pub async fn check() -> Result<Option<UpdateInfo>, String> {
     if latest.is_empty() || !is_newer(&latest, CURRENT_VERSION) {
         return Ok(None);
     }
-    // Prefer the Windows installer of this release.
+
     let installer = release
         .assets
         .iter()
-        .find(|asset| asset.name.to_ascii_lowercase().ends_with(".exe"))
+        .find(|asset| {
+            let name = asset.name.to_ascii_lowercase();
+            name.ends_with(".exe") && name.contains("setup")
+        })
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name.to_ascii_lowercase().ends_with(".exe"))
+        })
         .or_else(|| {
             release
                 .assets
                 .iter()
                 .find(|asset| asset.name.to_ascii_lowercase().ends_with(".msi"))
         });
-    let sha256 = installer.and_then(|asset| {
-        asset
-            .digest
-            .as_deref()
-            .and_then(|digest| digest.strip_prefix("sha256:"))
-            .map(str::to_string)
-    });
+    let sha256 = installer.and_then(|asset| sha256_digest(asset.digest.as_deref()));
     Ok(Some(UpdateInfo {
         version: latest,
         release_url: release.html_url,
@@ -119,8 +110,13 @@ pub async fn check() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-/// `major.minor.patch` of a version text. A suffix after `-` (pre-release) is
-/// ignored, and a missing part counts as zero.
+fn sha256_digest(digest: Option<&str>) -> Option<String> {
+    digest
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|hex| !hex.trim().is_empty())
+        .map(str::to_string)
+}
+
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     let core = text.trim().trim_start_matches(['v', 'V']);
     let core = core.split(['-', '+']).next().unwrap_or(core);
@@ -131,7 +127,6 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// True when `latest` is a newer version than `current`.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
         (Some(latest), Some(current)) => latest > current,
@@ -139,7 +134,6 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// URL-safe encoding for the title and body of a new GitHub issue.
 fn encode_component(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -152,7 +146,6 @@ fn encode_component(text: &str) -> String {
     out
 }
 
-/// Link to a new GitHub issue with the version and system already filled in.
 pub fn bug_report_url() -> String {
     let title = "Bug: ";
     let body = format!(
@@ -165,7 +158,7 @@ pub fn bug_report_url() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer, parse_version, bug_report_url};
+    use super::{bug_report_url, is_newer, parse_version, sha256_digest};
 
     #[test]
     fn versions_are_compared_by_number() {
@@ -184,5 +177,13 @@ mod tests {
         let url = bug_report_url();
         assert!(url.starts_with("https://github.com/Sala-Lander/RustySteam/issues/new?"));
         assert!(url.contains("Bug%3A%20"));
+    }
+
+    #[test]
+    fn installer_sha256_is_read_from_the_github_digest() {
+        assert_eq!(sha256_digest(Some("sha256:abc123")), Some("abc123".to_string()));
+        assert_eq!(sha256_digest(Some("sha512:abc123")), None);
+        assert_eq!(sha256_digest(Some("sha256:")), None);
+        assert_eq!(sha256_digest(None), None);
     }
 }

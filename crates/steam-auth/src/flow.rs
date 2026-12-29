@@ -1,11 +1,3 @@
-//! The modern Steam login flow: `BeginAuthSessionViaCredentials`, optional
-//! Steam Guard confirmation, then `PollAuthSessionStatus` until a refresh
-//! token comes back.
-//!
-//! All of this rides on the CM connection established by `steam-cm`
-//! (`CmConnection::call_service_method_unauthed`) - there is no separate
-//! HTTPS call involved once the CM channel is up.
-
 use std::time::Duration;
 
 use steam_cm::{CmConnection, ServiceMethodError};
@@ -34,21 +26,19 @@ pub enum AuthError {
     QrCode,
 }
 
-/// What Steam is asking for before it will hand out tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardKind {
-    /// No second factor needed - `PollAuthSessionStatus` alone will succeed.
+
     None,
-    /// A code mailed to the account's recovery email.
+
     EmailCode,
-    /// A code from the Steam Mobile Authenticator app.
+
     DeviceCode,
-    /// Approve the login from the Steam Mobile app instead of typing a code.
+
     DeviceConfirmation,
-    /// Confirm via a link in an email instead of typing a code.
+
     EmailConfirmation,
-    /// Some other / future confirmation kind the server listed; the raw
-    /// `EAuthSessionGuardType` value is kept for callers that want it.
+
     Other(i32),
 }
 
@@ -69,12 +59,10 @@ impl GuardKind {
     }
 }
 
-/// One entry from `allowed_confirmations`: a way the server is willing to
-/// accept confirmation of this login.
 #[derive(Debug, Clone)]
 pub struct AllowedConfirmation {
     pub kind: GuardKind,
-    /// Human-readable detail Steam sent along (e.g. a masked email address).
+
     pub message: Option<String>,
 }
 
@@ -87,26 +75,22 @@ impl From<CAuthenticationAllowedConfirmation> for AllowedConfirmation {
     }
 }
 
-/// A session started by `BeginAuthSessionViaCredentials`, not yet resolved
-/// into tokens.
 pub struct AuthSession {
     client_id: u64,
     request_id: Vec<u8>,
     poll_interval: Duration,
     pub steamid: u64,
     pub allowed_confirmations: Vec<AllowedConfirmation>,
-    /// The `s.team` link to show as a QR code. Only set for a QR sign-in.
+
     challenge_url: Option<String>,
 }
 
 impl AuthSession {
-    /// The link the QR code must contain, when this is a QR sign-in.
+
     pub fn qr_challenge_url(&self) -> Option<&str> {
         self.challenge_url.as_deref()
     }
 
-    /// True if Steam will approve this login without any further
-    /// confirmation (`PollAuthSessionStatus` alone is enough).
     pub fn needs_no_guard(&self) -> bool {
         self.allowed_confirmations
             .iter()
@@ -114,24 +98,15 @@ impl AuthSession {
     }
 }
 
-/// Tokens handed back once a login session is fully confirmed.
 #[derive(Debug, Clone)]
 pub struct LoginTokens {
     pub refresh_token: String,
     pub access_token: String,
     pub account_name: Option<String>,
-    /// Opaque blob Steam wants echoed back on the *next* login from this
-    /// device/account pair (via `guard_data` on the begin-session request)
-    /// so it can skip asking for Steam Guard again.
+
     pub new_guard_data: Option<String>,
 }
 
-/// Start a login with account name + password.
-///
-/// `device_friendly_name` is shown to the user in Steam's "devices using
-/// your account" list; `guard_data` is the value a previous successful
-/// login returned as `new_guard_data`, if you have one saved for this
-/// account (passing it can let Steam skip asking for Steam Guard again).
 pub async fn begin_auth_session_via_credentials(
     connection: &mut CmConnection,
     account_name: &str,
@@ -184,10 +159,6 @@ pub async fn begin_auth_session_via_credentials(
     })
 }
 
-/// Start a sign-in with a QR code. The Steam mobile app scans the link in
-/// `AuthSession::qr_challenge_url()` and approves the sign-in on the phone;
-/// `poll_until_tokens` then waits for the tokens, like a Steam Guard
-/// confirmation. There is no account name or password in this flow.
 pub async fn begin_auth_session_via_qr(
     connection: &mut CmConnection,
     device_friendly_name: &str,
@@ -199,7 +170,7 @@ pub async fn begin_auth_session_via_qr(
         device_details: Some(CAuthenticationDeviceDetails {
             device_friendly_name: Some(device_friendly_name.to_string()),
             platform_type: Some(platform),
-            // EOSType::Windows10, the same value the CM logon sends.
+
             os_type: Some(16),
             gaming_device_type: None,
             client_count: None,
@@ -233,10 +204,6 @@ pub async fn begin_auth_session_via_qr(
     })
 }
 
-/// Submit a Steam Guard code (email or mobile-authenticator) for a pending
-/// session. Not needed when `AuthSession::needs_no_guard()` is true, or when
-/// the chosen confirmation kind is `DeviceConfirmation`/`EmailConfirmation`
-/// (those are approved out-of-band and just need polling).
 pub async fn submit_steam_guard_code(
     connection: &mut CmConnection,
     session: &AuthSession,
@@ -274,10 +241,6 @@ pub async fn submit_steam_guard_code(
     Ok(())
 }
 
-/// Poll `PollAuthSessionStatus` until Steam hands back tokens, sleeping for
-/// the server-suggested interval between attempts. Stops after
-/// `max_attempts` polls with `AuthError::TimedOut` rather than looping
-/// forever (device/email confirmation can go unanswered indefinitely).
 pub async fn poll_until_tokens(
     connection: &mut CmConnection,
     session: &AuthSession,
@@ -311,10 +274,6 @@ pub async fn poll_until_tokens(
     Err(AuthError::TimedOut)
 }
 
-/// Like [`poll_until_tokens`], for a QR sign-in. Steam can hand out a new
-/// challenge link while it waits (the QR code then changes); every new link
-/// goes to `on_challenge` so the screen can draw the new code. The session
-/// keeps the newest link and client id for the next poll.
 pub async fn poll_qr_until_tokens(
     connection: &mut CmConnection,
     session: &mut AuthSession,
@@ -354,10 +313,6 @@ pub async fn poll_qr_until_tokens(
     Err(AuthError::TimedOut)
 }
 
-/// The SteamID of a QR sign-in. Steam does not send it with the tokens, so
-/// read the `sub` claim of the access token. Steam access tokens are JWTs:
-/// three base64url parts separated by dots, with a JSON payload in the
-/// second part.
 pub fn steam_id_from_access_token(access_token: &str) -> Option<u64> {
     use base64::Engine as _;
 

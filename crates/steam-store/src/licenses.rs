@@ -1,9 +1,3 @@
-//! Free licences and Steam key activation over the CM connection.
-//!
-//! Both use plain job-correlated CM messages (not unified service methods):
-//! * `CMsgClientRequestFreeLicense` (5572) -> `CMsgClientRequestFreeLicenseResponse` (5573)
-//! * `CMsgClientRegisterKey` (743) -> `CMsgClientPurchaseResponse` (763)
-
 use std::time::Duration;
 
 use steam_protos::{
@@ -19,21 +13,18 @@ const EMSG_CLIENT_REQUEST_FREE_LICENSE_RESPONSE: u32 = 5573;
 const ERESULT_OK: i32 = 1;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Result of asking Steam for the free licence of one app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreeLicenseOutcome {
     pub granted: bool,
     pub error: Option<String>,
 }
 
-/// Result of activating a product key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyOutcome {
     pub success: bool,
     pub message: String,
 }
 
-/// Ask Steam to add the free licence of `app_id` to the account.
 pub async fn request_free_license(
     session: &mut LoggedOnSession,
     app_id: u32,
@@ -74,7 +65,6 @@ pub async fn request_free_license(
     }
 }
 
-/// Activate a Steam product key (CD key) on the signed-on account.
 pub async fn register_key(session: &mut LoggedOnSession, key: &str) -> Result<KeyOutcome, SessionError> {
     let key = key.trim();
     let request = CMsgClientRegisterKey {
@@ -96,8 +86,7 @@ pub async fn register_key(session: &mut LoggedOnSession, key: &str) -> Result<Ke
             message: "Product activated and added to your Library.".to_string(),
         })
     } else {
-        // For a bad key Steam sends EResult 2 (Fail) and puts the real reason
-        // in `purchase_result_details` (for example 14 = bad activation code).
+
         let detail = response.purchase_result_details.unwrap_or(0);
         let reason = purchase_result_text(detail).unwrap_or_else(|| eresult_text(eresult));
         Ok(KeyOutcome {
@@ -107,8 +96,6 @@ pub async fn register_key(session: &mut LoggedOnSession, key: &str) -> Result<Ke
     }
 }
 
-/// Clear text for `purchase_result_details` in a key activation answer.
-/// Returns `None` when the code has no text here.
 pub fn purchase_result_text(detail: i32) -> Option<&'static str> {
     match detail {
         5 => Some("The key has no product that can be activated."),
@@ -128,7 +115,6 @@ pub fn purchase_result_text(detail: i32) -> Option<&'static str> {
     }
 }
 
-/// Human text for the EResult values a product key can return.
 pub fn eresult_text(code: i32) -> &'static str {
     match code {
         1 => "OK",
