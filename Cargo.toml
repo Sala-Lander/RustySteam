@@ -39,7 +39,14 @@ rpassword = "7"
 
 shlex = "1"
 
-iced = { version = "0.14", default-features = true, features = ["tokio", "svg", "advanced", "image", "canvas"] }
+# default-features pulls in BOTH GUI renderer backends at once (wgpu, the
+# GPU one we actually use, and tiny-skia, a CPU fallback nothing in this
+# app references). tiny-skia drags in its own large, mostly disjoint
+# dependency tree (cosmic-text, rustybuzz, skrifa, harfrust, softbuffer,
+# tiny-skia) that was being compiled on every CI build for nothing — a
+# real chunk of the build time that was tripping AppVeyor's time limit.
+# Keep every other default feature, just drop "tiny-skia".
+iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "web-colors", "thread-pool", "linux-theme-detection", "x11", "wayland", "tokio", "svg", "advanced", "image", "canvas"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

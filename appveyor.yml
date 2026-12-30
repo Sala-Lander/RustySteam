@@ -8,8 +8,16 @@ environment:
   RUST_VERSION: 1.90.0
 
 cache:
+  # NOTE: deliberately NOT caching `target\`. AppVeyor restores a cache by
+  # unzipping it to a new location, which resets every file's mtime —
+  # that breaks cargo's incremental-rebuild fingerprinting, so the whole
+  # dependency tree gets recompiled anyway. All a `target` cache adds here
+  # is the time to zip/upload several GB of build output, which is likely
+  # why the build went from timing out at ~40 min to timing out at ~1h
+  # after that was added. A real fix (sccache, which is checksum- rather
+  # than mtime-based) is worth doing separately; for now, trimming actual
+  # compile work (see Cargo.toml) is the safer lever.
   - '%USERPROFILE%\.cargo\registry -> Cargo.lock'
-  - 'target -> Cargo.lock'
 
 install:
   - ps: |
