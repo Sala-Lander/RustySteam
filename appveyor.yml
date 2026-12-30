@@ -9,6 +9,7 @@ environment:
 
 cache:
   - '%USERPROFILE%\.cargo\registry -> Cargo.lock'
+  - 'target -> Cargo.lock'
 
 install:
   - ps: |
@@ -77,7 +78,12 @@ build_script:
       Get-Content "dist\SHA256SUMS.txt"
 
 test_script:
-  - cargo test --workspace --locked
+  # --release + skip steam-ui so this reuses the dependency build from
+  # build_script instead of recompiling the whole (huge, GUI/wgpu-heavy)
+  # tree a second time in debug profile — that duplicate compile is what
+  # was blowing the build time limit. steam-ui has no unit tests of its
+  # own worth the extra rebuild; its crates are still covered above.
+  - cargo test --workspace --exclude steam-ui --locked --release
 
 artifacts:
   - path: dist\*

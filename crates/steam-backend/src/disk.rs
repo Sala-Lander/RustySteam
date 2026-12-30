@@ -103,26 +103,33 @@ fn raw_space(path: &std::path::Path) -> Option<DiskSpace> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    extern "C" {
-        fn statvfs(path: *const i8, buf: *mut u64) -> i32;
-    }
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut raw = [0u64; 64];
-
-    let rc = unsafe { statvfs(c_path.as_ptr(), raw.as_mut_ptr()) };
+    // SAFETY: `raw` is zero-initialized and `libc::statvfs` fills it in; the
+    // buffer and its layout come from the `libc` crate, which is correct for
+    // whatever platform we're compiling for (the previous hand-rolled
+    // `extern "C"` binding hardcoded `*const i8` for the path, which doesn't
+    // even compile on targets where `c_char` is unsigned, like aarch64 Linux,
+    // and reinterpreted the struct as a flat `[u64; 64]`, which only happened
+    // to line up with glibc's x86_64/aarch64 field layout).
+    let mut raw: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut raw) };
     if rc != 0 {
         return None;
     }
-    let frsize = if raw[1] > 0 { raw[1] } else { raw[0] };
-    let total = raw[2].saturating_mul(frsize);
-    let free = raw[4].saturating_mul(frsize);
+    let frsize = if raw.f_frsize > 0 {
+        raw.f_frsize as u64
+    } else {
+        raw.f_bsize as u64
+    };
+    let total = (raw.f_blocks as u64).saturating_mul(frsize);
+    let free = (raw.f_bavail as u64).saturating_mul(frsize);
     if total == 0 {
         return None;
     }
     Some(DiskSpace {
         free_bytes: free,
         total_bytes: total,
-        used_bytes: total.saturating_sub(raw[3].saturating_mul(frsize)),
+        used_bytes: total.saturating_sub((raw.f_bfree as u64).saturating_mul(frsize)),
         label: label_for(path),
     })
 }
