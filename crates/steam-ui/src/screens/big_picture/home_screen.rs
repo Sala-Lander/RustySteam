@@ -107,7 +107,18 @@ fn hero<'a>(ui: parts::Ui, ctx: &Ctx<'a>, game: &'a crate::data::model::Game, fo
     let hero_stack = stack![base, scrim, content]
         .width(ui.fixed(HERO_W))
         .height(ui.fixed(HERO_H));
-    container(hero_stack)
+    let frame = container(hero_stack)
+        .width(ui.fixed(HERO_W))
+        .height(ui.fixed(HERO_H))
+        .style(move |_t: &Theme| container::Style {
+            border: Border {
+                color: Color { r: 0.24, g: 0.23, b: 0.27, a: 1.0 },
+                width: ui.f(1.5),
+                radius: ui.f(28.0).into(),
+            },
+            ..container::Style::default()
+        });
+    container(frame)
         .padding(ui.pad(8.0, SIDE, 0.0, SIDE))
         .width(Length::Fill)
         .into()

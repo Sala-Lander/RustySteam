@@ -133,7 +133,8 @@ svg_icon!(
        <path d="M15.2 15.2L20 20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#
 );
 svg_icon!(PLAY, r#"<path d="M7 4.5v15l13-7.5z"/>"#);
-svg_icon!(PLUS, r#"<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#);
+svg_icon!(PLUS, r#"<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#);
+svg_icon!(MINUS, r#"<path d="M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#);
 svg_icon!(
     USERS,
     r#"<circle cx="9" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 19c.6-3 2.8-4.6 5.5-4.6s4.9 1.6 5.5 4.6M16 5.4a3 3 0 0 1 0 5.6M17.2 14.6c1.8.5 2.9 1.9 3.3 4.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#

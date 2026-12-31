@@ -221,6 +221,7 @@ pub struct App {
     start_with_windows: bool,
 
     developer_mode: bool,
+    advanced_settings: bool,
 
     read_only: bool,
 
@@ -383,6 +384,7 @@ impl App {
             minimize_to_tray: saved.minimize_to_tray,
             start_with_windows: saved.start_with_windows,
             developer_mode: saved.developer_mode,
+            advanced_settings: false,
             read_only: saved.read_only,
             cm_proxy: saved.cm_proxy,
             cm_direct_cidrs: saved.cm_direct_cidrs,
@@ -628,6 +630,7 @@ impl App {
             }
             Message::Workshop(msg) => {
                 self.handle_workshop(msg);
+                self.request_art_visible();
                 Task::none()
             }
             Message::Screenshots(msg) => {

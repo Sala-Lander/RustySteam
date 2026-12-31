@@ -383,20 +383,19 @@ pub(super) fn hero_card<'a>(
     tokens: Tokens,
     avail_width: f32,
 ) -> Element<'a, Message> {
+    const PANEL_WIDTH: f32 = 360.0;
+    const GAP: f32 = 14.0;
+    const CAPSULE_ASPECT: f32 = 616.0 / 353.0;
+    const RADIUS: f32 = 28.0;
 
-    let art_width = (avail_width - 380.0).max(320.0);
-    let height = (art_width / 2.1).clamp(320.0, 580.0);
-    let art_radius = iced::border::Radius {
-        top_left: 28.0,
-        bottom_left: 28.0,
-        ..iced::border::Radius::default()
-    };
+    let art_width = (avail_width - PANEL_WIDTH - GAP).max(300.0);
+    let height = (art_width / CAPSULE_ASPECT).clamp(200.0, 560.0);
     let art: Element<'a, Message> = match state.images.get(&listing.image_url).map(|path| state.art.file(path)) {
         Some(handle) => image(handle)
             .width(Length::Fill)
             .height(Length::Fixed(height))
             .content_fit(ContentFit::Cover)
-            .border_radius(art_radius)
+            .border_radius(RADIUS)
             .into(),
         None => container(Spinner::new(20.0, tokens.primary()).track_visible(false).thickness(2.0).view())
             .width(Length::Fill)
@@ -405,11 +404,16 @@ pub(super) fn hero_card<'a>(
             .align_y(Alignment::Center)
             .style(move |_t: &Theme| container::Style {
                 background: Some(Background::Color(theme::SURFACE_HIGH)),
-                border: Border { radius: art_radius, ..Border::default() },
+                border: Border { radius: RADIUS.into(), ..Border::default() },
                 ..container::Style::default()
             })
             .into(),
     };
+    let art_card = container(art)
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .clip(true)
+        .style(surface_style(RADIUS));
     let owned = library.game(AppId(listing.app_id)).is_some();
     let mut details: Vec<Element<'a, Message>> = Vec::new();
     details.push(chip("FEATURED & RECOMMENDED", theme::Role::Accent, tokens));
@@ -465,18 +469,15 @@ pub(super) fn hero_card<'a>(
     details.push(row![view_btn, wish_btn].spacing(10).width(Length::Fill).into());
 
     let panel = container(column(details).spacing(12).width(Length::Fill))
-        .width(Length::Fixed(380.0))
+        .width(Length::Fixed(PANEL_WIDTH))
         .height(Length::Fixed(height))
-        .padding(24);
-    container(
-        row![container(art).width(Length::Fill).clip(true), panel]
-            .width(Length::Fill)
-            .align_y(Alignment::Start),
-    )
-    .width(Length::Fill)
-    .clip(true)
-    .style(surface_style(28.0))
-    .into()
+        .padding(24)
+        .style(surface_style(RADIUS));
+    row![art_card, panel]
+        .spacing(GAP)
+        .width(Length::Fill)
+        .align_y(Alignment::Start)
+        .into()
 }
 
 pub(super) fn listing_card<'a>(
@@ -485,6 +486,7 @@ pub(super) fn listing_card<'a>(
     listing: &'a StoreListing,
     tokens: Tokens,
 ) -> Element<'a, Message> {
+    let art_height = 170.0;
     let art_radius = iced::border::Radius {
         top_left: 20.0,
         top_right: 20.0,
@@ -493,11 +495,11 @@ pub(super) fn listing_card<'a>(
     let art: Element<'a, Message> = match state.images.get(&listing.image_url).map(|path| state.art.file(path)) {
         Some(handle) => image(handle)
             .width(Length::Fill)
-            .height(Length::Fixed(140.0))
+            .height(Length::Fixed(art_height))
             .content_fit(ContentFit::Cover)
             .border_radius(art_radius)
             .into(),
-        None => art_placeholder(140.0, art_radius),
+        None => art_placeholder(art_height, art_radius),
     };
     let owned = library.game(AppId(listing.app_id)).is_some();
     let mut art_layers: Vec<Element<'a, Message>> = vec![art];
@@ -505,7 +507,7 @@ pub(super) fn listing_card<'a>(
         art_layers.push(
             container(chip("In Library", theme::Role::Success, tokens))
                 .width(Length::Fill)
-                .height(Length::Fixed(140.0))
+                .height(Length::Fixed(art_height))
                 .align_x(Alignment::Start)
                 .align_y(Alignment::Start)
                 .padding(8)
@@ -515,7 +517,7 @@ pub(super) fn listing_card<'a>(
     let art_stack: Element<'a, Message> = mouse_area(
         stack(art_layers)
             .width(Length::Fill)
-            .height(Length::Fixed(140.0)),
+            .height(Length::Fixed(art_height)),
     )
     .on_press(Message::OpenGame(listing.app_id))
     .into();

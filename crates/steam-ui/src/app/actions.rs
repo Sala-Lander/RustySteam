@@ -30,8 +30,14 @@ impl App {
                 let ids = self.library.art_targets();
                 self.request_art(ids);
             }
+            ScreenKind::Main if self.nav == NavDestination::Workshop => {
+                if self.workshop.is_picking() || !self.workshop.has_game() {
+                    let ids = self.workshop.picker_art_targets(&self.library);
+                    self.request_art(ids);
+                }
+            }
             ScreenKind::BigPicture => {
-                let ids = self.big_picture.art_targets(&self.library);
+                let ids = self.big_picture.art_targets(&self.library, self.workshop.has_game());
                 self.request_art(ids);
             }
             _ => {}

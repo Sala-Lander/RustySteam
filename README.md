@@ -111,6 +111,8 @@ Your login can be remembered on this PC. RustySteam stores a login token, not yo
 
 - A full-screen, console-style mode for a TV or couch, with large tiles and controller-friendly navigation.
 - Home (last played and recent games), Library, game page, Downloads and Workshop.
+- The game page ends with an **About this game** panel that shows the description over the background art.
+- The Workshop tab opens a game picker with All games / Installed / Not installed filters and image cards when no game is chosen. Use the **Games** chip to switch to another game later.
 - Navigate with arrow keys, the gamepad D-pad or the left stick (hold to repeat), accept with Enter or A, go back with Esc or B, switch tabs with Tab or the shoulder buttons (LB / RB), and leave with Esc or Start.
 - The **Store page** and **Screenshots** buttons on a game page leave Big Picture and open the desktop screen.
 - Shares the same library, downloads and Workshop data as the desktop screens.
@@ -129,6 +131,7 @@ Your login can be remembered on this PC. RustySteam stores a login token, not yo
 ### Steam Workshop
 
 - Open the Workshop tab in the sidebar, or jump to a game's Workshop from its game page.
+- The game picker shows image cards with search and All games / Installed / Not installed filters. Installed games come first.
 - Browse by Popular, Most subscribed, Newest or Collections, search, and load more pages.
 - **Subscribed** and **Installed** views per game, with badges for Installed, Subscribed, Update available and downloading.
 - Item pages with preview gallery, description, facts, your copy, comments, votes and collection information.
@@ -159,14 +162,15 @@ Your login can be remembered on this PC. RustySteam stores a login token, not yo
 ### Settings and personalization
 
 - Dark Material-inspired design with a choice of accent color.
+- **Advanced settings**: the button at the top right shows or hides the extra cards: download schedule, Steam connection, cache and developer mode.
 - **Store**: region and currency picker (see [Store](#store)).
-- **Connection**: one HTTP or SOCKS5 proxy for all RustySteam traffic, plus direct IP ranges that bypass the proxy for the Steam connection. Leave the proxy empty for a direct connection.
+- **Connection** (advanced): one HTTP or SOCKS5 proxy for all RustySteam traffic, plus direct IP ranges that bypass the proxy for the Steam connection. Leave the proxy empty for a direct connection.
 - **Minimize to tray**: the close button hides RustySteam in the notification area; click the tray icon to bring it back. RustySteam also hides to the tray while a game started with **Play** runs and returns when the game stops.
 - **Start with Windows**: open RustySteam when you sign in to Windows.
-- **Clear cache**: removes cached cover art, game info, Store images and icons; they return when needed.
+- **Clear cache** (advanced): removes cached cover art, game info, Store images and icons; they return when needed.
 - **Read-only mode** (on by default, under Account changes): blocks everything that changes your Steam account or sends data to other people, including achievements, claiming free games, product keys, wishlist changes, Workshop subscriptions, votes, comments, chat, group changes and blocking friends. Downloading, installing, playing, cloud saves, changing your own status and local settings keep working.
-- **Developer mode**: shows achievement Unlock and Lock buttons. Off by default and asks for confirmation first.
-- **About**: app version, update check via GitHub Releases (with the installer's SHA-256 when GitHub publishes it), **Report a bug** and **Open logs folder**.
+- **Developer mode** (advanced): shows achievement Unlock and Lock buttons. Off by default and asks for confirmation first.
+- **About**: app version, update check via GitHub Releases (with the installer's SHA-256 when GitHub publishes it), UI toolkit, a link to the maker **Sala_Lander** on GitHub, **Report a bug** and **Open logs folder**.
 - **Diagnostics export**: one zip with recent logs and a state summary. The summary has no account name, token or folder paths; log files can contain your persona name and local folder paths.
 
 ---
@@ -241,7 +245,7 @@ cargo build --release -p steam-ui
 - Needs Rust 1.90 or newer, Visual Studio C++ Build Tools and `protoc` 27.1 (on `PATH` or in `PROTOC`).
 - Tests: `cargo test --workspace --locked`.
 - Installer: `ISCC.exe /DMyAppVersion=1.0.0 installer\RustySteam.iss` (Inno Setup 6).
-- AppVeyor builds the Windows app and installer, runs the tests on Rust 1.90.0 and verifies the pinned `protoc` download with SHA-256.
+- AppVeyor builds the Windows app and installer on Rust 1.90.0 and verifies the pinned `protoc` download with SHA-256.
 
 Technical notes, architecture and release details are in [DEVELOPMENT.md](DEVELOPMENT.md).
 

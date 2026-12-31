@@ -371,10 +371,10 @@ impl RawFeaturedItem {
         if self.id == 0 || self.name.trim().is_empty() {
             return None;
         }
-        let image_url = if !self.header_image.is_empty() {
-            self.header_image
-        } else if !self.large_capsule_image.is_empty() {
+        let image_url = if !self.large_capsule_image.is_empty() {
             self.large_capsule_image
+        } else if !self.header_image.is_empty() {
+            self.header_image
         } else {
             self.small_capsule_image
         };
@@ -970,6 +970,16 @@ mod tests {
         assert_eq!(featured.specials[0].price.as_ref().unwrap().final_price, 3899);
         assert_eq!(featured.specials[0].image_url, "https://cdn.example/bg3.jpg");
         assert!(featured.top_sellers.is_empty());
+    }
+
+    #[test]
+    fn featured_items_prefer_the_large_capsule_image() {
+        let body = r#"{"specials":{"items":[
+            {"id":1086940,"name":"Baldur's Gate 3","header_image":"https://cdn.example/header.jpg",
+             "large_capsule_image":"https://cdn.example/capsule_616x353.jpg","small_capsule_image":"https://cdn.example/small.jpg"}
+        ]}}"#;
+        let featured = parse_featured(body).unwrap();
+        assert_eq!(featured.specials[0].image_url, "https://cdn.example/capsule_616x353.jpg");
     }
 
     #[test]

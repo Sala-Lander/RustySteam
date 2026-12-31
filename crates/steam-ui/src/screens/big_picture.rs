@@ -100,6 +100,25 @@ impl LibraryFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkshopFilter {
+    All,
+    Installed,
+    Other,
+}
+
+impl WorkshopFilter {
+    pub const ALL: [WorkshopFilter; 3] = [WorkshopFilter::All, WorkshopFilter::Installed, WorkshopFilter::Other];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkshopFilter::All => "All games",
+            WorkshopFilter::Installed => "Installed",
+            WorkshopFilter::Other => "Not installed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
 
     Exit,
@@ -258,10 +277,37 @@ fn downloads_rows(library: &library::State) -> Vec<usize> {
     rows
 }
 
+fn picker_installed(game: &Game) -> bool {
+    matches!(
+        game.status,
+        InstallStatus::Installed { .. } | InstallStatus::Launching | InstallStatus::Running
+    )
+}
+
+pub(crate) fn workshop_picker_games<'a>(library: &'a library::State, filter: WorkshopFilter) -> Vec<&'a Game> {
+    let mut games: Vec<&Game> = library
+        .games()
+        .iter()
+        .filter(|game| match filter {
+            WorkshopFilter::All => true,
+            WorkshopFilter::Installed => picker_installed(game),
+            WorkshopFilter::Other => !picker_installed(game),
+        })
+        .collect();
+    games.sort_by_cached_key(|game| (!picker_installed(game), game.name.to_lowercase()));
+    games
+}
+
 fn workshop_rows(items: usize) -> Vec<usize> {
 
-    let mut rows = vec![Tab::ALL.len(), 4];
+    let mut rows = vec![Tab::ALL.len(), 5];
     rows.extend(grid_rows(items, 4));
+    rows
+}
+
+fn workshop_picker_rows(games: usize) -> Vec<usize> {
+    let mut rows = vec![Tab::ALL.len(), WorkshopFilter::ALL.len() + 1];
+    rows.extend(grid_rows(games, 4));
     rows
 }
 
@@ -364,6 +410,8 @@ pub struct State {
     game_focus: Focus,
     downloads: Focus,
     workshop: Focus,
+    workshop_filter: WorkshopFilter,
+    workshop_picking: bool,
     filter: LibraryFilter,
     sort_desc: bool,
 }
@@ -380,6 +428,8 @@ impl State {
             game_focus: Focus::new(1, 0),
             downloads: Focus::new(1, 0),
             workshop: Focus::new(2, 0),
+            workshop_filter: WorkshopFilter::All,
+            workshop_picking: false,
             filter: LibraryFilter::All,
             sort_desc: false,
         }
@@ -410,7 +460,15 @@ impl State {
         self.game
     }
 
-    pub fn art_targets(&self, library: &library::State) -> Vec<AppId> {
+    pub fn workshop_filter(&self) -> WorkshopFilter {
+        self.workshop_filter
+    }
+
+    pub fn workshop_picking(&self) -> bool {
+        self.workshop_picking
+    }
+
+    pub fn art_targets(&self, library: &library::State, workshop_has_game: bool) -> Vec<AppId> {
         let mut ids = Vec::new();
         match self.screen {
             Screen::Home => {
@@ -453,7 +511,14 @@ impl State {
                     ids.push(id);
                 }
             }
-            Screen::Downloads | Screen::Workshop => {}
+            Screen::Workshop => {
+                if self.workshop_picking || !workshop_has_game {
+                    for game in workshop_picker_games(library, self.workshop_filter).into_iter().take(16) {
+                        ids.push(game.app_id);
+                    }
+                }
+            }
+            Screen::Downloads => {}
         }
         ids.retain(|id| {
             library
@@ -470,7 +535,13 @@ impl State {
             Screen::Library => library_rows(filtered_games(ctx.library, self.filter, self.sort_desc).len()),
             Screen::Game => game_rows(),
             Screen::Downloads => downloads_rows(ctx.library),
-            Screen::Workshop => workshop_rows(ctx.workshop.items().len()),
+            Screen::Workshop => {
+                if self.workshop_picking || !ctx.workshop.has_game() {
+                    workshop_picker_rows(workshop_picker_games(ctx.library, self.workshop_filter).len())
+                } else {
+                    workshop_rows(ctx.workshop.items().len())
+                }
+            }
         }
     }
 
@@ -507,6 +578,8 @@ impl State {
         let rows = self.rows(ctx);
         self.home.reset_to(1, 0);
         self.home.clamp_to(&rows);
+        self.workshop_picking = false;
+        self.workshop_filter = WorkshopFilter::All;
         for focus in [&mut self.library, &mut self.game_focus, &mut self.downloads, &mut self.workshop] {
             focus.memo.clear();
         }
@@ -615,7 +688,39 @@ impl State {
                 }
             }
             Screen::Workshop => {
+                if self.workshop_picking || !ctx.workshop.has_game() {
+                    if row == 0 {
+                        return Some(self.open_tab(Tab::ALL[col.min(Tab::ALL.len() - 1)], ctx));
+                    }
+                    if row == 1 {
+                        match col {
+                            0 => self.workshop_filter = WorkshopFilter::All,
+                            1 => self.workshop_filter = WorkshopFilter::Installed,
+                            2 => self.workshop_filter = WorkshopFilter::Other,
+                            _ => {
+                                if ctx.workshop.has_game() {
+                                    self.workshop_picking = false;
+                                } else {
+                                    return Some(self.open_tab(Tab::Home, ctx));
+                                }
+                            }
+                        }
+                        self.slot(ctx);
+                        return None;
+                    }
+                    let games = workshop_picker_games(ctx.library, self.workshop_filter);
+                    let id = games.get((row - 2) * 4 + col)?.app_id;
+                    self.workshop_picking = false;
+                    return Some(self.open_workshop(id, ctx));
+                }
                 if row == 1 {
+                    if col == 4 {
+                        self.workshop_picking = true;
+                        self.workshop.reset_to(1, 0);
+                        let rows = self.rows(ctx);
+                        self.workshop.clamp_to(&rows);
+                        return None;
+                    }
                     let sort = [
                         WorkshopSort::Trend,
                         WorkshopSort::MostSubscribed,
@@ -659,6 +764,9 @@ impl State {
                 Some(Action::Cancel(game.app_id))
             }
             Screen::Workshop => {
+                if self.workshop_picking || !ctx.workshop.has_game() {
+                    return None;
+                }
                 let item = ctx.workshop.items().get((row.saturating_sub(2)) * 4 + col)?;
                 Some(Action::WorkshopDownload(item.id))
             }
@@ -687,7 +795,7 @@ impl State {
             Screen::Game => self.game.map(Action::OpenStore),
             Screen::Downloads => None,
             Screen::Workshop => {
-                if row == 1 {
+                if row == 1 || self.workshop_picking || !ctx.workshop.has_game() {
                     None
                 } else {
                     Some(Action::WorkshopRefresh)
@@ -704,6 +812,16 @@ impl State {
                 None
             }
             Screen::Home => Some(Action::Exit),
+            Screen::Workshop => {
+                if self.workshop_picking && ctx.workshop.has_game() {
+                    self.workshop_picking = false;
+                    let rows = self.rows(ctx);
+                    self.workshop.clamp_to(&rows);
+                    None
+                } else {
+                    Some(self.open_tab(Tab::Home, ctx))
+                }
+            }
             _ => Some(self.open_tab(Tab::Home, ctx)),
         }
     }
@@ -719,6 +837,7 @@ impl State {
     }
 
     fn open_workshop(&mut self, id: AppId, ctx: &Ctx) -> Action {
+        self.workshop_picking = false;
         self.screen = Screen::Workshop;
         let rows = self.rows(ctx);
         self.workshop.reset_to(2, 0);
@@ -727,12 +846,20 @@ impl State {
     }
 
     pub fn open_tab(&mut self, tab: Tab, ctx: &Ctx) -> Action {
+        if tab != Tab::Workshop {
+            self.workshop_picking = false;
+        }
         self.screen = match tab {
             Tab::Home => Screen::Home,
             Tab::Library => Screen::Library,
             Tab::Workshop => Screen::Workshop,
             Tab::Downloads => Screen::Downloads,
         };
+        if self.focus().row == 0 {
+            if let Some(index) = Tab::ALL.iter().position(|t| *t == tab) {
+                self.focus_mut().col = index;
+            }
+        }
         self.slot(ctx);
         Action::Tab(tab)
     }
@@ -854,8 +981,10 @@ mod tests {
         assert_eq!(home_rows(3), vec![4, 3, 3]);
         assert_eq!(library_rows(0), vec![4, 4]);
         assert_eq!(library_rows(12), vec![4, 4, 5, 5, 2]);
-        assert_eq!(workshop_rows(0), vec![4, 4]);
-        assert_eq!(workshop_rows(6), vec![4, 4, 4, 2]);
+        assert_eq!(workshop_rows(0), vec![4, 5]);
+        assert_eq!(workshop_rows(6), vec![4, 5, 4, 2]);
+        assert_eq!(workshop_picker_rows(0), vec![4, 4]);
+        assert_eq!(workshop_picker_rows(5), vec![4, 4, 4, 1]);
     }
 
     #[test]

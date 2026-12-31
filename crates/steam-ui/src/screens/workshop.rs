@@ -6,7 +6,8 @@ use steam_backend::Command;
 
 use crate::data::art;
 use crate::data::model::{
-    fmt_disk_bytes, AppId, InstalledWorkshopItem, WorkshopComments, WorkshopEvent, WorkshopItem, WorkshopSort,
+    fmt_disk_bytes, AppId, Game, InstallStatus, InstalledWorkshopItem, WorkshopComments, WorkshopEvent,
+    WorkshopItem, WorkshopSort,
 };
 use crate::screens::library;
 use crate::theme::Tokens;
@@ -22,6 +23,25 @@ enum Mode {
     Browse,
     Subscribed,
     Installed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerFilter {
+    All,
+    Installed,
+    Other,
+}
+
+impl PickerFilter {
+    pub const ALL: [PickerFilter; 3] = [PickerFilter::All, PickerFilter::Installed, PickerFilter::Other];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PickerFilter::All => "All games",
+            PickerFilter::Installed => "Installed",
+            PickerFilter::Other => "Not installed",
+        }
+    }
 }
 
 struct DownloadUi {
@@ -77,6 +97,10 @@ pub enum Message {
     CancelDownload,
 
     OpenGamePicker,
+    CloseGamePicker,
+    PickerFilter(PickerFilter),
+    PickerSearchChanged(String),
+    PickerSearchClear,
 
     ChooseGame(AppId),
     Remove(u64),
@@ -100,6 +124,8 @@ pub struct State {
     game_name: String,
 
     picking: bool,
+    picker_filter: PickerFilter,
+    picker_search: String,
     mode: Mode,
 
     sort: WorkshopSort,
@@ -155,6 +181,8 @@ impl State {
             game: None,
             game_name: String::new(),
             picking: false,
+            picker_filter: PickerFilter::All,
+            picker_search: String::new(),
             mode: Mode::Browse,
             sort: WorkshopSort::Trend,
             search: String::new(),
@@ -202,6 +230,8 @@ impl State {
         self.game = None;
         self.game_name.clear();
         self.picking = false;
+        self.picker_filter = PickerFilter::All;
+        self.picker_search.clear();
         self.mode = Mode::Browse;
         self.sort = WorkshopSort::Trend;
         self.search.clear();
@@ -343,6 +373,89 @@ impl State {
     pub fn open_game_picker(&mut self) {
         self.picking = true;
         self.detail = None;
+    }
+
+    pub fn close_game_picker(&mut self) {
+        self.picking = false;
+    }
+
+    pub fn is_picking(&self) -> bool {
+        self.picking
+    }
+
+    pub fn picker_filter(&self) -> PickerFilter {
+        self.picker_filter
+    }
+
+    pub fn picker_search(&self) -> &str {
+        &self.picker_search
+    }
+
+    pub fn set_picker_filter(&mut self, filter: PickerFilter) {
+        self.picker_filter = filter;
+    }
+
+    pub fn picker_search_changed(&mut self, value: String) {
+        self.picker_search = value;
+    }
+
+    pub fn clear_picker_search(&mut self) {
+        self.picker_search.clear();
+    }
+
+    fn picker_is_installed(status: &InstallStatus) -> bool {
+        matches!(
+            status,
+            InstallStatus::Installed { .. } | InstallStatus::Launching | InstallStatus::Running
+        )
+    }
+
+    pub fn picker_counts(&self, library: &library::State) -> (usize, usize) {
+        let installed = library
+            .games()
+            .iter()
+            .filter(|game| Self::picker_is_installed(&game.status))
+            .count();
+        (installed, library.games().len().saturating_sub(installed))
+    }
+
+    pub fn picker_groups<'a>(&self, library: &'a library::State) -> (Vec<&'a Game>, Vec<&'a Game>) {
+        let query = self.picker_search.trim().to_lowercase();
+        let mut installed: Vec<&Game> = Vec::new();
+        let mut others: Vec<&Game> = Vec::new();
+        for game in library.games() {
+            let is_installed = Self::picker_is_installed(&game.status);
+            let in_filter = match self.picker_filter {
+                PickerFilter::All => true,
+                PickerFilter::Installed => is_installed,
+                PickerFilter::Other => !is_installed,
+            };
+            if !in_filter {
+                continue;
+            }
+            if !query.is_empty() && !game.name.to_lowercase().contains(&query) {
+                continue;
+            }
+            if is_installed {
+                installed.push(game);
+            } else {
+                others.push(game);
+            }
+        }
+        installed.sort_by_cached_key(|game| game.name.to_lowercase());
+        others.sort_by_cached_key(|game| game.name.to_lowercase());
+        (installed, others)
+    }
+
+    pub fn picker_art_targets(&self, library: &library::State) -> Vec<AppId> {
+        let (installed, others) = self.picker_groups(library);
+        installed
+            .into_iter()
+            .chain(others)
+            .filter(|game| library.art().cover(game).is_none() || library.art().hero(game).is_none())
+            .take(24)
+            .map(|game| game.app_id)
+            .collect()
     }
 
     pub fn choose_game(&mut self, game: Option<(AppId, String)>) -> Vec<Command> {

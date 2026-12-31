@@ -3,11 +3,11 @@ mod parts;
 
 use iced::border::Radius;
 use iced::widget::{
-    button, column, container, mouse_area, progress_bar, responsive, row, stack, text, text_input,
+    button, column, container, image, mouse_area, progress_bar, responsive, row, stack, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
 
-use super::{DownloadUi, Message, Mode, State};
+use super::{DownloadUi, Message, Mode, PickerFilter, State};
 use crate::data::model::{
     fmt_disk_bytes, AppId, Game, InstallStatus, InstalledWorkshopItem, WorkshopItem, WorkshopSort,
 };
@@ -28,8 +28,23 @@ const CARD_TITLE_CHARS: usize = 36;
 
 pub fn view<'a>(state: &'a State, library: &'a library::State, tokens: Tokens) -> Element<'a, Message> {
     if state.game.is_none() || state.picking {
-        let header = app_bar("Workshop", "Choose a game".to_string(), Vec::new());
-        let body = game_picker(library, state.game, tokens);
+        let mut actions: Vec<Element<'a, Message>> = Vec::new();
+        if state.game.is_some() {
+            actions.push(
+                pill(
+                    "Back",
+                    None,
+                    false,
+                    Kind::Secondary,
+                    Size::Sm,
+                    tokens,
+                    Some(Message::CloseGamePicker),
+                )
+                .into(),
+            );
+        }
+        let header = app_bar("Workshop", "Choose a game".to_string(), actions);
+        let body = game_picker(library, state, tokens);
         let content: Element<'a, Message> = section(body, theme::padding4(6.0, PAD_X, 36.0, PAD_X));
         return column![header, scroll(content)]
             .width(Length::Fill)
@@ -892,100 +907,296 @@ fn load_more<'a>(state: &'a State, shown: usize, total: u32, tokens: Tokens) -> 
     .into()
 }
 
-fn game_picker<'a>(library: &'a library::State, current: Option<AppId>, tokens: Tokens) -> Element<'a, Message> {
-    let mut installed: Vec<&Game> = Vec::new();
-    let mut others: Vec<&Game> = Vec::new();
-    for game in library.games() {
-        match game.status {
-            InstallStatus::Installed { .. } | InstallStatus::Launching | InstallStatus::Running => installed.push(game),
-            _ => others.push(game),
-        }
+fn game_picker<'a>(library: &'a library::State, state: &'a State, tokens: Tokens) -> Element<'a, Message> {
+    let (installed, others) = state.picker_groups(library);
+    let (installed_total, other_total) = state.picker_counts(library);
+    let total_games = installed_total + other_total;
+    let intro = text("Choose a game to open its Steam Workshop.").size(14).style(fg(MUTED));
+    if total_games == 0 {
+        return column![
+            intro,
+            empty_note("Your library is empty. Sign in and load your games first.", tokens)
+        ]
+        .spacing(16)
+        .width(Length::Fill)
+        .into();
     }
-    installed.sort_by_cached_key(|game| game.name.to_lowercase());
-    others.sort_by_cached_key(|game| game.name.to_lowercase());
-
-    let mut children: Vec<Element<'a, Message>> = vec![text(
-        "Choose a game to open its Steam Workshop. Installed games are listed first.",
-    )
-    .size(14)
-    .style(fg(MUTED))
-    .into()];
-    if installed.is_empty() && others.is_empty() {
-        children.push(empty_note(
-            "Your library is empty. Sign in and load your games first.",
+    let filter = state.picker_filter();
+    let count_for = |option: PickerFilter| match option {
+        PickerFilter::All => total_games,
+        PickerFilter::Installed => installed_total,
+        PickerFilter::Other => other_total,
+    };
+    let mut chips: Vec<Element<'a, Message>> = Vec::new();
+    for option in PickerFilter::ALL {
+        chips.push(sort_chip(
+            format!("{} · {}", option.label(), count_for(option)),
+            filter == option,
+            Message::PickerFilter(option),
             tokens,
         ));
+    }
+    let shown = installed.len() + others.len();
+    let count_label = if shown == 1 { "1 game".to_string() } else { format!("{shown} games") };
+    let toolbar: Element<'a, Message> = FlowRow::new(
+        vec![
+            container(picker_search_field(state, tokens))
+                .width(Length::Fixed(280.0))
+                .into(),
+            row(chips).spacing(8).align_y(Alignment::Center).into(),
+            text(count_label).size(13).style(fg(MUTED)).into(),
+        ],
+        12.0,
+    )
+    .line_spacing(10.0)
+    .width(Length::Fill)
+    .into();
+
+    let mut children: Vec<Element<'a, Message>> = vec![intro.into(), toolbar];
+    if installed.is_empty() && others.is_empty() {
+        children.push(empty_note("No games match your search or filter.", tokens));
         return column(children).spacing(16).width(Length::Fill).into();
     }
     if !installed.is_empty() {
-        children.push(game_picker_section("Installed games", &installed, current, tokens));
+        children.push(picker_section(
+            "Installed games",
+            installed,
+            state.game,
+            library,
+            tokens,
+        ));
     }
     if !others.is_empty() {
-        children.push(game_picker_section("Other games in your library", &others, current, tokens));
+        children.push(picker_section(
+            "Other games in your library",
+            others,
+            state.game,
+            library,
+            tokens,
+        ));
     }
-    column(children).spacing(16).width(Length::Fill).into()
+    column(children).spacing(18).width(Length::Fill).into()
 }
 
-fn game_picker_section<'a>(
-    title: &'static str,
-    games: &[&'a Game],
-    current: Option<AppId>,
-    _tokens: Tokens,
-) -> Element<'a, Message> {
-    let rows: Vec<Element<'a, Message>> = games
-        .iter()
-        .map(|game| {
-            let status = match &game.status {
-                InstallStatus::Installed { .. } => "Installed",
-                InstallStatus::Running | InstallStatus::Launching => "Running",
-                InstallStatus::Installing { .. } | InstallStatus::Paused { .. } | InstallStatus::Updating { .. } => {
-                    "Installing"
-                }
-                InstallStatus::Verifying { .. } => "Checking files",
-                InstallStatus::Queued => "Queued",
-                InstallStatus::NotInstalled | InstallStatus::Failed { .. } => "Not installed",
-            };
-            let selected = current == Some(game.app_id);
-            let content = row![
-                icon(icons::WORKSHOP, 18.0, move |_t| MUTED),
-                text(shorten(&game.name, 48))
-                    .size(14)
-                    .font(semibold())
-                    .style(fg(TEXT))
-                    .wrapping(iced::widget::text::Wrapping::None),
-                theme::space(Length::Fill, Length::Shrink),
-                text(if selected {
-                    format!("{status} · Open now")
-                } else {
-                    status.to_string()
-                })
-                .size(12)
-                .style(fg(MUTED)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-            AnimatedButton::new(content)
+fn picker_search_field<'a>(state: &'a State, tokens: Tokens) -> Element<'a, Message> {
+    let input = text_input("Search your library", state.picker_search())
+        .on_input(Message::PickerSearchChanged)
+        .padding(theme::padding4(9.0, 38.0, 9.0, 38.0))
+        .size(13)
+        .width(Length::Fill)
+        .style(input_style(tokens, theme::PILL));
+    let icon_layer = container(icon(icons::SEARCH, 16.0, move |_t| MUTED))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(theme::padding4(0.0, 0.0, 0.0, 14.0))
+        .align_y(Alignment::Center)
+        .align_x(Alignment::Start);
+    let mut layers: Vec<Element<'a, Message>> = vec![input.into(), icon_layer.into()];
+    if !state.picker_search().is_empty() {
+        let clear = AnimatedButton::new(icon(icons::CLOSE, 14.0, move |_t| MUTED))
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(28.0))
+            .padding(0)
+            .clip_radius(theme::PILL)
+            .on_press(Message::PickerSearchClear)
+            .style(|_t: &Theme, _s: button::Status| button::Style {
+                background: None,
+                text_color: MUTED,
+                border: Border {
+                    radius: Radius::from(theme::PILL),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            });
+        layers.push(
+            container(container(clear).padding(theme::padding4(0.0, 6.0, 0.0, 0.0)))
                 .width(Length::Fill)
-                .padding(theme::padding4(12.0, 16.0, 12.0, 16.0))
-                .clip_radius(14.0)
-                .on_press(Message::ChooseGame(game.app_id))
-                .style(move |_t: &Theme, _s: button::Status| button::Style {
-                    background: Some(Background::Color(CARD)),
-                    text_color: TEXT,
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+    }
+    stack(layers).width(Length::Fill).into()
+}
+
+fn picker_section<'a>(
+    title: &'static str,
+    games: Vec<&'a Game>,
+    current: Option<AppId>,
+    library: &'a library::State,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    let heading = row![
+        text(title).size(16).font(semibold()).style(fg(TEXT)),
+        count_chip(games.len().to_string()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let grid = picker_grid(games, current, library, tokens);
+    column![heading, grid].spacing(10).width(Length::Fill).into()
+}
+
+fn picker_grid<'a>(
+    games: Vec<&'a Game>,
+    current: Option<AppId>,
+    library: &'a library::State,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    responsive(move |size| {
+        let width = size.width;
+        let columns: usize = if width >= 1180.0 {
+            4
+        } else if width >= 860.0 {
+            3
+        } else if width >= 560.0 {
+            2
+        } else {
+            1
+        };
+        let gap = 18.0;
+        let cell_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32).max(180.0);
+        let art_h = (cell_w / 1.75).round().clamp(140.0, 240.0);
+        let mut rows: Vec<Element<'a, Message>> = Vec::new();
+        for chunk in games.chunks(columns) {
+            let mut cells: Vec<Element<'a, Message>> = Vec::new();
+            for game in chunk {
+                cells.push(picker_game_card(game, current, library, art_h, tokens));
+            }
+            for _ in chunk.len()..columns {
+                cells.push(theme::space(Length::Fill, Length::Shrink).into());
+            }
+            rows.push(row(cells).spacing(gap).width(Length::Fill).into());
+        }
+        column(rows).spacing(gap).width(Length::Fill).into()
+    })
+    .width(Length::Fill)
+    .into()
+}
+
+fn game_meta(game: &Game) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for value in [game.playtime.as_str(), game.genre.as_str(), game.developer.as_str()] {
+        let value = value.trim();
+        if !value.is_empty() && value != "—" && value != "-" {
+            parts.push(value.to_string());
+        }
+    }
+    if parts.is_empty() {
+        game.size_label.clone()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn picker_game_card<'a>(
+    game: &'a Game,
+    current: Option<AppId>,
+    library: &'a library::State,
+    art_h: f32,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    let art_radius = Radius {
+        top_left: 20.0,
+        top_right: 20.0,
+        bottom_right: 0.0,
+        bottom_left: 0.0,
+    };
+    let opening = current == Some(game.app_id);
+    let badge_el: Element<'a, Message> = if opening {
+        badge("Open now", Tone::Accent, Some(icons::CHECK), tokens)
+    } else {
+        match &game.status {
+            InstallStatus::Installed { .. } => badge("Installed", Tone::Success, Some(icons::CHECK), tokens),
+            InstallStatus::Running | InstallStatus::Launching => badge("Running", Tone::Accent, None, tokens),
+            InstallStatus::Installing { .. }
+            | InstallStatus::Paused { .. }
+            | InstallStatus::Updating { .. } => badge("Installing", Tone::Warning, None, tokens),
+            InstallStatus::Verifying { .. } | InstallStatus::Queued => {
+                badge("Queued", Tone::Neutral, None, tokens)
+            }
+            InstallStatus::NotInstalled | InstallStatus::Failed { .. } => {
+                badge("Not installed", Tone::Neutral, None, tokens)
+            }
+        }
+    };
+    let art: Element<'a, Message> = match library.art().hero(game).or_else(|| library.art().cover(game)) {
+        Some(handle) => image(handle)
+            .width(Length::Fill)
+            .height(Length::Fixed(art_h))
+            .content_fit(ContentFit::Cover)
+            .border_radius(art_radius)
+            .into(),
+        None => {
+            let initial = game
+                .name
+                .chars()
+                .next()
+                .map(|ch| ch.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            container(text(initial).size(34).font(bold()).style(fg(MUTED)))
+                .width(Length::Fill)
+                .height(Length::Fixed(art_h))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_t: &Theme| container::Style {
+                    background: Some(Background::Color(CARD_HIGH)),
                     border: Border {
-                        color: OUTLINE,
-                        width: 1.0,
-                        radius: Radius::from(14.0),
+                        radius: art_radius,
+                        ..Border::default()
                     },
-                    ..button::Style::default()
+                    ..container::Style::default()
                 })
                 .into()
-        })
-        .collect();
-    let heading = text(title).size(16).font(semibold()).style(fg(TEXT));
-    column![heading, column(rows).spacing(8).width(Length::Fill)]
-        .spacing(10)
+        }
+    };
+    let art_stack: Element<'a, Message> = stack(vec![
+        art,
+        container(badge_el)
+            .width(Length::Fill)
+            .height(Length::Fixed(art_h))
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .padding(10)
+            .into(),
+    ])
+    .width(Length::Fill)
+    .into();
+    let info = container(
+        column![
+            text(shorten(&game.name, 42))
+                .size(15)
+                .font(semibold())
+                .style(fg(TEXT))
+                .wrapping(iced::widget::text::Wrapping::None),
+            text(game_meta(game))
+                .size(12)
+                .style(fg(MUTED))
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(theme::padding4(12.0, 14.0, 14.0, 14.0));
+    let content = column![art_stack, info].spacing(0).width(Length::Fill);
+    AnimatedButton::new(content)
         .width(Length::Fill)
+        .padding(0)
+        .clip_radius(20.0)
+        .on_press(Message::ChooseGame(game.app_id))
+        .style(move |_t: &Theme, status: button::Status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(CARD)),
+                text_color: TEXT,
+                border: Border {
+                    color: if hovered { tokens.primary() } else { OUTLINE },
+                    width: 1.0,
+                    radius: Radius::from(20.0),
+                },
+                ..button::Style::default()
+            }
+        })
         .into()
 }

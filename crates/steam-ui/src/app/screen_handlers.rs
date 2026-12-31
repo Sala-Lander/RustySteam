@@ -427,6 +427,12 @@ impl App {
                     self.backend.send(Command::SetDeveloperMode { enabled: false });
                 }
             }
+            settings::Message::AdvancedToggled(value) => {
+                self.advanced_settings = value;
+            }
+            settings::Message::OpenProfileRequested => {
+                open_browser("https://github.com/Sala-Lander");
+            }
             settings::Message::ExportDiagnosticsRequested => {
                 self.export_diagnostics();
             }
@@ -605,7 +611,9 @@ impl App {
         }
         let skip_images = matches!(
             &msg,
-            workshop::Message::SearchChanged(_) | workshop::Message::CommentDraftChanged(_)
+            workshop::Message::SearchChanged(_)
+                | workshop::Message::CommentDraftChanged(_)
+                | workshop::Message::PickerSearchChanged(_)
         );
         let mut command: Option<Command> = None;
         match msg {
@@ -639,6 +647,10 @@ impl App {
             workshop::Message::ResumeDownload => command = self.workshop.resume_download(),
             workshop::Message::CancelDownload => command = self.workshop.cancel_download(),
             workshop::Message::OpenGamePicker => self.workshop.open_game_picker(),
+            workshop::Message::CloseGamePicker => self.workshop.close_game_picker(),
+            workshop::Message::PickerFilter(filter) => self.workshop.set_picker_filter(filter),
+            workshop::Message::PickerSearchChanged(value) => self.workshop.picker_search_changed(value),
+            workshop::Message::PickerSearchClear => self.workshop.clear_picker_search(),
             workshop::Message::ChooseGame(app_id) => {
                 let game = self
                     .library

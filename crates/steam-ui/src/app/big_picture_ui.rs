@@ -183,14 +183,7 @@ impl App {
 
     pub(super) fn bp_workshop_ensure(&mut self) {
         let current = self.workshop.game().filter(|id| self.library.game(*id).is_some());
-        let target = current.or_else(|| {
-            self.library
-                .games()
-                .iter()
-                .max_by_key(|game| game.last_played_unix)
-                .map(|game| game.app_id)
-        });
-        self.bp_workshop_ensure_for(target);
+        self.bp_workshop_ensure_for(current);
     }
 
     pub(super) fn bp_workshop_ensure_for(&mut self, id: Option<AppId>) {
@@ -200,6 +193,16 @@ impl App {
         }
         for url in self.workshop.sync_big_picture_images() {
             self.backend.send(Command::StoreImage { url });
+        }
+        {
+            let workshop = &self.workshop;
+            let ctx = big_picture::Ctx {
+                library: &self.library,
+                workshop,
+                friends: &self.friends.snapshot.friends,
+                account: self.account.as_ref(),
+            };
+            self.big_picture.clamp(&ctx);
         }
     }
 
@@ -213,7 +216,7 @@ impl App {
         }
         self.view_transition = Some(ViewTransition { started: Instant::now() });
         self.nav = dest;
-        if dest == NavDestination::Library {
+        if dest == NavDestination::Library || dest == NavDestination::Workshop {
             self.request_art_visible();
         }
         if dest == NavDestination::Screenshots {

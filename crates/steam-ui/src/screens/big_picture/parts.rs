@@ -1,8 +1,6 @@
 use iced::font::Weight;
 use iced::widget::{column, container, image, mouse_area, row, stack, text, Column, Container, Row, Text};
-use iced::{
-    Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Size, Theme, Vector,
-};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Size, Theme};
 
 use crate::data::model::{Account, Game};
 use crate::icons::{self, icon};
@@ -87,14 +85,6 @@ pub fn label<'a>(ui: Ui, content: impl Into<String>, size: f32, w: u16, color: C
         .style(move |_t: &Theme| iced::widget::text::Style { color: Some(color) })
 }
 
-pub fn glow(ui: Ui) -> Shadow {
-    Shadow {
-        color: theme::with_alpha(ui.primary(), 0.5),
-        offset: Vector::new(0.0, 0.0),
-        blur_radius: ui.f(24.0),
-    }
-}
-
 pub fn focus_wrap<'a>(
     ui: Ui,
     focused: bool,
@@ -106,10 +96,9 @@ pub fn focus_wrap<'a>(
     container(child).padding(ui.pad_all(pad)).style(move |_t: &Theme| container::Style {
         border: Border {
             color: if focused { primary } else { Color::TRANSPARENT },
-            width: ui.f(3.0),
+            width: ui.f(2.5),
             radius: ui.f(radius).into(),
         },
-        shadow: if focused { glow(ui) } else { Shadow::default() },
         ..container::Style::default()
     })
 }
@@ -125,6 +114,7 @@ pub enum Badge {
     Update,
     NotInstalled,
     ContinuePlaying,
+    OpenNow,
 }
 
 pub fn badge<'a>(ui: Ui, kind: Badge) -> Element<'a, Message> {
@@ -139,6 +129,12 @@ pub fn badge<'a>(ui: Ui, kind: Badge) -> Element<'a, Message> {
         Badge::Update => (WARNING_BG, WARNING_FG, Some(icons::DOWNLOADS), "Update available"),
         Badge::NotInstalled => (DARK_PILL, WHITE, None, "Not installed"),
         Badge::ContinuePlaying => (DARK_PILL, WHITE, None, "CONTINUE PLAYING"),
+        Badge::OpenNow => (
+            ui.tokens.primary_container(),
+            ui.tokens.on_primary_container(),
+            Some(icons::CHECK),
+            "Open now",
+        ),
     };
     let mut content: Row<'a, Message> = Row::new().spacing(ui.f(5.0)).align_y(Alignment::Center);
     if let Some(bytes) = icon_bytes {
@@ -490,10 +486,9 @@ pub fn tile<'a>(
     let outer = container(bg_card).width(ui.fixed(width)).padding(ui.pad_all(3.0)).style(move |_t: &Theme| container::Style {
         border: Border {
             color: if focused { primary } else { Color::TRANSPARENT },
-            width: ui.f(3.0),
+            width: ui.f(2.5),
             radius: ui.f(24.0).into(),
         },
-        shadow: if focused { glow(ui) } else { Shadow::default() },
         ..container::Style::default()
     });
     mouse_area(outer).on_press(Message::Press(row_index, col)).into()

@@ -38,6 +38,8 @@ pub enum Message {
     ReadOnlyToggled(bool),
 
     DeveloperModeToggled(bool),
+    AdvancedToggled(bool),
+    OpenProfileRequested,
     ClearCacheRequested,
 
     ExportDiagnosticsRequested,
@@ -71,6 +73,7 @@ pub fn view<'a>(
     start_with_windows: bool,
     read_only: bool,
     developer_mode: bool,
+    advanced: bool,
     update: &'a update::State,
     tokens: Tokens,
 ) -> Element<'a, Message> {
@@ -92,6 +95,7 @@ pub fn view<'a>(
             start_with_windows,
             read_only,
             developer_mode,
+            advanced,
             update,
             tokens,
             size.width >= 1280.0,
@@ -120,20 +124,43 @@ fn page<'a>(
     start_with_windows: bool,
     read_only: bool,
     developer_mode: bool,
+    advanced: bool,
     update: &'a update::State,
     tokens: Tokens,
     wide: bool,
 ) -> Element<'a, Message> {
-    let head = container(
-        column![
-            text("Settings")
-                .size(24)
-                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("Account, appearance and downloads")
+    let advanced_icon = if advanced { tokens.on_secondary_container() } else { theme::ON_SURFACE_VARIANT };
+    let advanced_button = AnimatedButton::new(
+        row![
+            icon(icons::SETTINGS, 16.0, move |_t: &Theme| advanced_icon),
+            text(if advanced { "Hide advanced settings" } else { "Advanced settings" })
                 .size(13)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
         ]
-        .spacing(3),
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding(theme::padding4(10.0, 16.0, 10.0, 16.0))
+    .clip_radius(theme::PILL)
+    .on_press(Message::AdvancedToggled(!advanced))
+    .style(theme::button_style::tonal(tokens));
+    let head = container(
+        row![
+            column![
+                text("Settings")
+                    .size(24)
+                    .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                text("Account, appearance and downloads")
+                    .size(13)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            advanced_button,
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     )
     .width(Length::Fill)
     .padding(theme::padding4(24.0, 28.0, 12.0, 28.0));
@@ -271,10 +298,18 @@ fn page<'a>(
 
     let max_mbps = SpeedLimit::MAX_MBPS;
     let current_mbps = speed_limit.mbps();
-    let speed_readout = text(speed_limit.label())
-        .size(20)
-        .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
-        .style(move |_t: &Theme| iced::widget::text::Style { color: Some(tokens.primary()) });
+    let speed_readout = container(
+        text(speed_limit.label())
+            .size(14)
+            .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+            .style(move |_t: &Theme| iced::widget::text::Style { color: Some(tokens.primary()) }),
+    )
+    .padding(theme::padding4(5.0, 12.0, 5.0, 12.0))
+    .style(move |_t: &Theme| container::Style {
+        background: Some(iced::Background::Color(theme::with_alpha(tokens.primary(), 0.12))),
+        border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
+        ..container::Style::default()
+    });
     let speed_slider = slider(0.0..=max_mbps as f32, current_mbps as f32, move |value: f32| {
         Message::SpeedLimitChanged(SpeedLimit::from_mbps(value.round() as u32))
     })
@@ -297,170 +332,23 @@ fn page<'a>(
             theme::space(Length::Fill, Length::Shrink),
             speed_readout,
         ]
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
         row_sub("Drag to set the highest download speed, from Unlimited to 100 MB/s. The choice applies at once."),
-        container(column![speed_slider, speed_scale].spacing(2).width(Length::Fill))
-            .padding(theme::padding4(10.0, 2.0, 2.0, 2.0))
+        container(column![speed_slider, speed_scale].spacing(4).width(Length::Fill))
+            .padding(theme::padding4(12.0, 2.0, 2.0, 2.0))
             .width(Length::Fill),
     ]
     .spacing(0)
     .width(Length::Fill);
 
-    let schedule = speed_schedule;
-    let schedule_toggle: Element<'a, Message> = row![
-        column![
-            text("Lower limit on a schedule")
-                .size(14)
-                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-            text("Use a lower download limit during a time window, for example at night. Hours are local time and the window can run past midnight.")
-                .size(12)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .width(Length::Fill),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        Switch::new(schedule.enabled, tokens).on_toggle(Message::SpeedScheduleChanged(SpeedSchedule {
-            enabled: !schedule.enabled,
-            ..schedule
-        })),
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center)
-    .into();
-    let mut schedule_rows: Vec<Element<'a, Message>> = vec![
-        divider_padded(),
-        container(schedule_toggle).padding(theme::padding4(0.0, 0.0, 10.0, 0.0)).into(),
-    ];
-    if schedule.enabled {
-        let start_step = |delta: i32| -> SpeedSchedule {
-            SpeedSchedule {
-                start_hour: ((schedule.start_hour as i32 + delta + 24) % 24) as u8,
-                ..schedule
-            }
-        };
-        let end_step = |delta: i32| -> SpeedSchedule {
-            SpeedSchedule {
-                end_hour: ((schedule.end_hour as i32 + delta + 24) % 24) as u8,
-                ..schedule
-            }
-        };
-        let start_minus = AnimatedButton::new(text("−").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
-            .width(Length::Fixed(34.0))
-            .height(Length::Fixed(34.0))
-            .padding(0)
-            .clip_radius(theme::PILL)
-            .on_press(Message::SpeedScheduleChanged(start_step(-1)))
-            .style(theme::button_style::tonal(tokens));
-        let start_plus = AnimatedButton::new(text("+").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
-            .width(Length::Fixed(34.0))
-            .height(Length::Fixed(34.0))
-            .padding(0)
-            .clip_radius(theme::PILL)
-            .on_press(Message::SpeedScheduleChanged(start_step(1)))
-            .style(theme::button_style::tonal(tokens));
-        let end_minus = AnimatedButton::new(text("−").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
-            .width(Length::Fixed(34.0))
-            .height(Length::Fixed(34.0))
-            .padding(0)
-            .clip_radius(theme::PILL)
-            .on_press(Message::SpeedScheduleChanged(end_step(-1)))
-            .style(theme::button_style::tonal(tokens));
-        let end_plus = AnimatedButton::new(text("+").size(15).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }))
-            .width(Length::Fixed(34.0))
-            .height(Length::Fixed(34.0))
-            .padding(0)
-            .clip_radius(theme::PILL)
-            .on_press(Message::SpeedScheduleChanged(end_step(1)))
-            .style(theme::button_style::tonal(tokens));
-        let from_ctl = row![
-            text("From").size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-            start_minus,
-            text(format!("{:02}:00", schedule.start_hour)).size(14).font(iced::Font {
-                weight: iced::font::Weight::Medium,
-                ..iced::Font::DEFAULT
-            }),
-            start_plus,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let to_ctl = row![
-            text("To").size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
-            end_minus,
-            text(format!("{:02}:00", schedule.end_hour)).size(14).font(iced::Font {
-                weight: iced::font::Weight::Medium,
-                ..iced::Font::DEFAULT
-            }),
-            end_plus,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let mut limit_chips: Vec<Element<'a, Message>> = Vec::new();
-        for limit in [SpeedLimit::from_mbps(10), SpeedLimit::from_mbps(5)] {
-            let selected = schedule.limit == limit;
-            limit_chips.push(
-                AnimatedButton::new(
-                    text(limit.label())
-                        .size(13)
-                        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
-                )
-                .padding(theme::padding4(7.0, 14.0, 7.0, 14.0))
-                .clip_radius(theme::PILL)
-                .on_press(Message::SpeedScheduleChanged(SpeedSchedule { limit, ..schedule }))
-                .style(theme::button_style::filter_chip(selected, tokens))
-                .into(),
-            );
-        }
-        schedule_rows.push(
-            FlowRow::new(
-                vec![
-                    container(from_ctl).into(),
-                    container(to_ctl).into(),
-                    container(row![
-                        text("Limit").size(13).style(|t: &Theme| iced::widget::text::Style {
-                            color: Some(theme::color::muted(t))
-                        }),
-                        row(limit_chips).spacing(6).align_y(Alignment::Center),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center))
-                    .into(),
-                ],
-                18.0,
-            )
-            .line_spacing(10.0)
-            .width(Length::Fill)
-            .into(),
-        );
-        if schedule.start_hour == schedule.end_hour {
-            schedule_rows.push(
-                text("The start and end hour are the same, so the schedule is off.")
-                    .size(12)
-                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                    .into(),
-            );
-        } else {
-            schedule_rows.push(
-                text(format!(
-                    "Between {:02}:00 and {:02}:00 the speed limit is at most {}.",
-                    schedule.start_hour,
-                    schedule.end_hour,
-                    schedule.limit.label()
-                ))
-                .size(12)
-                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
-                .into(),
-            );
-        }
-    }
-    let schedule_col = container(column(schedule_rows).spacing(8).width(Length::Fill)).padding(theme::padding4(10.0, 0.0, 0.0, 0.0));
-
+    let schedule_card = advanced.then(|| download_schedule_card(speed_schedule, tokens));
     let downloads_children: Vec<Element<'a, Message>> = vec![
         card_title("Downloads"),
         row_title("Install folder"),
         container(dir_row).padding(theme::padding4(10.0, 0.0, 4.0, 0.0)).into(),
         divider_padded(),
         speed_control.into(),
-        schedule_col.into(),
     ];
     let downloads_card = card(column(downloads_children).spacing(0));
 
@@ -707,12 +595,25 @@ fn page<'a>(
         ),
         update::State::Failed(message) => (format!("Check failed: {message}"), None, None),
     };
+    let maker_link = AnimatedButton::new(
+        row![
+            icon(icons::EXTERNAL, 13.0, move |_t: &Theme| tokens.primary()),
+            text("Sala_Lander")
+                .size(13)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding(theme::padding4(1.0, 8.0, 1.0, 8.0))
+    .clip_radius(8.0)
+    .on_press(Message::OpenProfileRequested)
+    .style(theme::button_style::text(tokens));
     let about_rows: Vec<Element<'a, Message>> = vec![
         over_row("Version", update::CURRENT_VERSION.to_string()),
         over_row("Updates", update_text),
         over_row("UI toolkit", "iced 0.14 · Material 3 Dark"),
-        over_row("Steam backend", "Real connection, sign-in, library, installs, cloud and achievements"),
-        over_row("This app", "Native app with real Steam data"),
+        over_row_custom("Maker", maker_link.into()),
     ];
     let checking = matches!(update, update::State::Checking);
     let mut about_buttons: Vec<Element<'a, Message>> = Vec::new();
@@ -799,33 +700,37 @@ fn page<'a>(
     let about_card = card(about_column.spacing(0));
 
     let cards: Element<'a, Message> = if wide {
+        let mut left: Vec<Element<'a, Message>> = vec![account_card, appearance_card, downloads_card];
+        if let Some(schedule) = schedule_card {
+            left.push(schedule);
+            left.push(connection_card);
+        }
+        left.push(about_card);
+        let mut right: Vec<Element<'a, Message>> = vec![store_card, system_card, read_only_card];
+        if advanced {
+            right.push(cache_card);
+            right.push(developer_card);
+        }
         row![
-            column![account_card, appearance_card, downloads_card, connection_card, about_card]
-                .spacing(14)
-                .width(Length::Fill),
-            column![store_card, system_card, cache_card, read_only_card, developer_card]
-                .spacing(14)
-                .width(Length::Fill),
+            column(left).spacing(14).width(Length::Fill),
+            column(right).spacing(14).width(Length::Fill),
         ]
         .spacing(18)
         .width(Length::Fill)
         .into()
     } else {
-        column![
-            account_card,
-            appearance_card,
-            downloads_card,
-            connection_card,
-            store_card,
-            system_card,
-            cache_card,
-            read_only_card,
-            developer_card,
-            about_card
-        ]
-            .spacing(14)
-            .width(Length::Fill)
-            .into()
+        let mut items: Vec<Element<'a, Message>> = vec![account_card, appearance_card, downloads_card];
+        if let Some(schedule) = schedule_card {
+            items.push(schedule);
+            items.push(connection_card);
+        }
+        items.extend([store_card, system_card, read_only_card]);
+        if advanced {
+            items.push(cache_card);
+            items.push(developer_card);
+        }
+        items.push(about_card);
+        column(items).spacing(14).width(Length::Fill).into()
     };
     let content = container(cards)
         .width(Length::Fill)
@@ -893,13 +798,182 @@ fn divider_padded<'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn over_row<'a>(label: &'static str, value: impl Into<String>) -> Element<'a, Message> {
-    let value: String = value.into();
+fn download_schedule_card<'a>(schedule: SpeedSchedule, tokens: Tokens) -> Element<'a, Message> {
+    let schedule_toggle: Element<'a, Message> = row![
+        column![
+            text("Lower limit on a schedule")
+                .size(14)
+                .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            text("Use a lower download limit during a time window, for example at night. Hours are local time and the window can run past midnight.")
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .width(Length::Fill),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Switch::new(schedule.enabled, tokens).on_toggle(Message::SpeedScheduleChanged(SpeedSchedule {
+            enabled: !schedule.enabled,
+            ..schedule
+        })),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into();
+    let mut schedule_rows: Vec<Element<'a, Message>> = vec![
+        container(schedule_toggle).padding(theme::padding4(0.0, 0.0, 10.0, 0.0)).into(),
+    ];
+    if schedule.enabled {
+        let start_step = |delta: i32| -> SpeedSchedule {
+            SpeedSchedule {
+                start_hour: ((schedule.start_hour as i32 + delta + 24) % 24) as u8,
+                ..schedule
+            }
+        };
+        let end_step = |delta: i32| -> SpeedSchedule {
+            SpeedSchedule {
+                end_hour: ((schedule.end_hour as i32 + delta + 24) % 24) as u8,
+                ..schedule
+            }
+        };
+        let start_minus = step_button(icons::MINUS, tokens, Message::SpeedScheduleChanged(start_step(-1)));
+        let start_plus = step_button(icons::PLUS, tokens, Message::SpeedScheduleChanged(start_step(1)));
+        let end_minus = step_button(icons::MINUS, tokens, Message::SpeedScheduleChanged(end_step(-1)));
+        let end_plus = step_button(icons::PLUS, tokens, Message::SpeedScheduleChanged(end_step(1)));
+        let from_ctl = row![
+            text("From").size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            start_minus,
+            time_label(schedule.start_hour),
+            start_plus,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let to_ctl = row![
+            text("To").size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
+            end_minus,
+            time_label(schedule.end_hour),
+            end_plus,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let mut limit_chips: Vec<Element<'a, Message>> = Vec::new();
+        for limit in [SpeedLimit::from_mbps(10), SpeedLimit::from_mbps(5)] {
+            let selected = schedule.limit == limit;
+            limit_chips.push(
+                AnimatedButton::new(
+                    container(
+                        text(limit.label())
+                            .size(13)
+                            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fixed(76.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .clip_radius(theme::PILL)
+                .on_press(Message::SpeedScheduleChanged(SpeedSchedule { limit, ..schedule }))
+                .style(move |_t: &Theme, _status| iced::widget::button::Style {
+                    background: Some(iced::Background::Color(if selected {
+                        tokens.secondary_container()
+                    } else {
+                        theme::SURFACE_HIGH
+                    })),
+                    text_color: if selected {
+                        tokens.on_secondary_container()
+                    } else {
+                        theme::ON_SURFACE_VARIANT
+                    },
+                    border: iced::Border { radius: theme::PILL.into(), ..iced::Border::default() },
+                    ..iced::widget::button::Style::default()
+                })
+                .into(),
+            );
+        }
+        schedule_rows.push(
+            FlowRow::new(
+                vec![
+                    container(from_ctl).into(),
+                    container(to_ctl).into(),
+                    container(row![
+                        text("Limit").size(13).style(|t: &Theme| iced::widget::text::Style {
+                            color: Some(theme::color::muted(t))
+                        }),
+                        row(limit_chips).spacing(6).align_y(Alignment::Center),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center))
+                    .into(),
+                ],
+                18.0,
+            )
+            .line_spacing(10.0)
+            .width(Length::Fill)
+            .into(),
+        );
+        if schedule.start_hour == schedule.end_hour {
+            schedule_rows.push(
+                text("The start and end hour are the same, so the schedule is off.")
+                    .size(12)
+                    .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                    .into(),
+            );
+        } else {
+            schedule_rows.push(
+                text(format!(
+                    "Between {:02}:00 and {:02}:00 the speed limit is at most {}.",
+                    schedule.start_hour,
+                    schedule.end_hour,
+                    schedule.limit.label()
+                ))
+                .size(12)
+                .style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) })
+                .into(),
+            );
+        }
+    }
+    let schedule_col = container(column(schedule_rows).spacing(8).width(Length::Fill)).padding(theme::padding4(10.0, 0.0, 0.0, 0.0));
+
+    card(column![card_title("Download schedule"), schedule_col].spacing(0))
+}
+
+fn step_button<'a>(glyph: &'static [u8], tokens: Tokens, message: Message) -> Element<'a, Message> {
+    let color = tokens.on_secondary_container();
+    AnimatedButton::new(
+        container(icon(glyph, 18.0, move |_t: &Theme| color))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(36.0))
+    .height(Length::Fixed(36.0))
+    .padding(0)
+    .clip_radius(theme::PILL)
+    .on_press(message)
+    .style(theme::button_style::tonal(tokens))
+    .into()
+}
+
+fn time_label<'a>(hour: u8) -> Element<'a, Message> {
+    container(
+        text(format!("{hour:02}:00"))
+            .size(14)
+            .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+    )
+    .width(Length::Fixed(48.0))
+    .align_x(Alignment::Center)
+    .into()
+}
+
+fn over_row_custom<'a>(label: &'static str, value: Element<'a, Message>) -> Element<'a, Message> {
     container(
         row![
             text(label).size(13).style(|t: &Theme| iced::widget::text::Style { color: Some(theme::color::muted(t)) }),
             theme::space(Length::Fill, Length::Shrink),
-            text(value).size(13).font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT }),
+            value,
         ]
         .spacing(16)
         .align_y(Alignment::Center),
@@ -907,4 +981,13 @@ fn over_row<'a>(label: &'static str, value: impl Into<String>) -> Element<'a, Me
     .width(Length::Fill)
     .padding(theme::padding4(9.0, 0.0, 9.0, 0.0))
     .into()
+}
+
+fn over_row<'a>(label: &'static str, value: impl Into<String>) -> Element<'a, Message> {
+    let value: String = value.into();
+    let content: Element<'a, Message> = text(value)
+        .size(13)
+        .font(iced::Font { weight: iced::font::Weight::Medium, ..iced::Font::DEFAULT })
+        .into();
+    over_row_custom(label, content)
 }

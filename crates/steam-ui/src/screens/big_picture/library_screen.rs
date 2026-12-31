@@ -70,7 +70,7 @@ fn grid<'a>(
     focus_row: usize,
     focus_col: usize,
 ) -> Element<'a, Message> {
-    let focused_grid_row = if focus_row >= 2 { focus_row - 2 } else { usize::MAX };
+    let focused_grid_row = if focus_row >= 2 { focus_row - 2 } else { 0 };
     let first_row = focused_grid_row.saturating_sub(1);
     let first_index = first_row * COLS;
     let last_index = (first_index + 2 * COLS).min(list.len());

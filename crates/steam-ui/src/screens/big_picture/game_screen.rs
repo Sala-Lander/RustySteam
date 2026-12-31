@@ -1,8 +1,8 @@
 use iced::widget::{column, container, row, stack, Row};
 use iced::widget::Column;
-use iced::{Alignment, Background, Color, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
-use super::parts::{self, RightHint, Variant, MUTED, SIDE, WHITE};
+use super::parts::{self, RightHint, Variant, MUTED, SIDE, TEXT, WHITE};
 use super::{game_badge, play_label, Ctx, Message, State, Tab};
 
 const BG_H: f32 = 760.0;
@@ -166,6 +166,39 @@ pub(super) fn view<'a>(ui: parts::Ui, state: &'a State, ctx: &Ctx<'a>) -> Elemen
     .spacing(ui.f(24.0))
     .align_y(Alignment::Start);
 
+    let description = game.description.trim();
+    let description = if description.is_empty() {
+        "No description available for this game.".to_string()
+    } else {
+        shorten_description(description, 900)
+    };
+    let about = container(
+        container(
+            column![
+                parts::label(ui, "ABOUT THIS GAME", 12.0, 600, MUTED),
+                parts::label(ui, description, 17.0, 400, TEXT).width(Length::Fill),
+            ]
+            .spacing(ui.f(10.0))
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .clip(true)
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(ui.pad(24.0, 28.0, 24.0, 28.0))
+    .style(move |_t: &Theme| container::Style {
+        background: Some(Background::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.62 })),
+        border: Border {
+            color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 },
+            width: ui.f(1.0),
+            radius: ui.f(24.0).into(),
+        },
+        ..container::Style::default()
+    });
+
     let info = column![
         row![back].align_y(Alignment::Center),
         parts::gap(Length::Fill, Length::Fixed(ui.f(220.0))),
@@ -174,15 +207,18 @@ pub(super) fn view<'a>(ui: parts::Ui, state: &'a State, ctx: &Ctx<'a>) -> Elemen
         actions,
         parts::gap(Length::Fill, Length::Fixed(ui.f(36.0))),
         cards,
+        parts::gap(Length::Fill, Length::Fixed(ui.f(24.0))),
+        about,
     ]
     .spacing(0)
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     let overlay = column![
         container(info)
             .padding(ui.pad(32.0, SIDE, 0.0, SIDE))
-            .width(Length::Fill),
-        parts::gap(Length::Fill, Length::Fill),
+            .width(Length::Fill)
+            .height(Length::Fill),
         parts::hints(
             ui,
             &[
@@ -205,4 +241,15 @@ pub(super) fn view<'a>(ui: parts::Ui, state: &'a State, ctx: &Ctx<'a>) -> Elemen
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn shorten_description(text: &str, max_chars: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
 }

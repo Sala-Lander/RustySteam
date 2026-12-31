@@ -290,6 +290,7 @@ impl App {
                     self.start_with_windows,
                     self.read_only,
                     self.developer_mode,
+                    self.advanced_settings,
                     &self.update,
                     tokens,
                 )

@@ -252,8 +252,8 @@ pub fn tab<'a>(label: String, active: bool, message: Message, tokens: Tokens) ->
         .into()
 }
 
-pub fn sort_chip<'a>(label: &'static str, active: bool, message: Message, tokens: Tokens) -> Element<'a, Message> {
-    AnimatedButton::new(text(label).size(13).font(if active { semibold() } else { medium() }))
+pub fn sort_chip<'a>(label: impl Into<String>, active: bool, message: Message, tokens: Tokens) -> Element<'a, Message> {
+    AnimatedButton::new(text(label.into()).size(13).font(if active { semibold() } else { medium() }))
         .padding(theme::padding4(8.0, 14.0, 8.0, 14.0))
         .clip_radius(theme::PILL)
         .on_press(message)
